@@ -144,7 +144,16 @@ oxidenes --headless --diagnostic-rom --frames 20 --render-mode both \
 oxidenes --headless --headless-menu --frames 25 \
   --input-script "wait:2; tap:menu:down; tap:menu:enter; wait:5" \
   --screenshot-frames 1,10,25 --screenshot-dir target/val/menu --render-mode cabinet
+
+# Play or verify the built-in OXIDE RUNNER test game cartridge (or export a .nes copy)
+oxidenes --test-game
+oxidenes --headless --test-game --frames 62 \
+  --input-script "wait:8; tap:start; wait:8; hold:28:right; hold:4:a+right; hold:6:right" \
+  --render-mode cabinet --screenshot target/val/oxide_runner.png --watch-ram 0x0010..=0x0024
+oxidenes --export-test-rom /tmp/oxide_runner.nes
 ```
+
+See [docs/TEST_GAME_CARTRIDGE.md](docs/TEST_GAME_CARTRIDGE.md) for the test cartridge controls, modes, zero-page telemetry map, and Battery SRAM contract.
 
 OxideNES can also generate and run the full diagnostic cartridge telemetry suite:
 

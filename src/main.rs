@@ -2731,6 +2731,8 @@ fn print_cli_help() {
     println!("    --headless                   Run without opening a GUI window");
     println!("    --headless-menu              Run MetaOS menu UI headlessly");
     println!("    --diagnostic-rom             Boot the built-in diagnostic cartridge");
+    println!("    --test-game                  Boot the built-in OXIDE RUNNER test cartridge");
+    println!("    --export-test-rom <FILE>     Write the OXIDE RUNNER test cartridge .nes file");
     println!("    --frames <N>                 Number of frames to execute in headless mode (default: 60)");
     println!(
         "    --input-script <SPEC>        Inline input script (wait:N; tap:A; hold:N:B; S..E:ACT)"
@@ -2767,6 +2769,8 @@ struct ParsedCliArgs {
     headless: bool,
     headless_menu: bool,
     diagnostic_rom: bool,
+    test_game: bool,
+    export_test_rom: Option<String>,
     frames: u32,
     input_script: Option<String>,
     input_script_file: Option<String>,
@@ -2808,6 +2812,8 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCliArgs, String> {
         headless: false,
         headless_menu: false,
         diagnostic_rom: false,
+        test_game: false,
+        export_test_rom: None,
         frames: 60,
         input_script: None,
         input_script_file: None,
@@ -2846,6 +2852,13 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCliArgs, String> {
             "--diagnostic-rom" => {
                 parsed.diagnostic_rom = true;
                 i += 1;
+            }
+            "--test-game" => {
+                parsed.test_game = true;
+                i += 1;
+            }
+            "--export-test-rom" => {
+                parsed.export_test_rom = Some(take_cli_value(args, &mut i, arg)?.to_string());
             }
             "--no-crt" => {
                 parsed.no_crt = true;
@@ -2933,8 +2946,13 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCliArgs, String> {
         }
     }
 
-    if parsed.diagnostic_rom && parsed.rom_path.is_some() {
-        return Err("--diagnostic-rom cannot be combined with <ROM_FILE>".to_string());
+    let source_count = (parsed.diagnostic_rom as u8)
+        + (parsed.test_game as u8)
+        + (parsed.rom_path.is_some() as u8);
+    if source_count > 1 {
+        return Err(
+            "specify at most one of --diagnostic-rom, --test-game, or <ROM_FILE>".to_string(),
+        );
     }
 
     Ok(parsed)
@@ -3854,7 +3872,8 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
         Ok((bus, cpu, display, m_id, battery))
     }
 
-    let start_in_menu = opts.headless_menu || (!opts.diagnostic_rom && opts.rom_path.is_none());
+    let start_in_menu =
+        opts.headless_menu || (!opts.diagnostic_rom && !opts.test_game && opts.rom_path.is_none());
     let mode_label = if start_in_menu { "metaos" } else { "game" }.to_string();
 
     if !start_in_menu {
@@ -3863,10 +3882,22 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                 "oxidenes-diagnostic".to_string(),
                 oxidenes::diagnostic::build_diagnostic_cartridge()?,
             )
+        } else if opts.test_game {
+            (
+                oxidenes::test_game::TEST_GAME_TITLE.to_string(),
+                oxidenes::test_game::build_test_game_rom(),
+            )
         } else if let Some(ref rom_path) = opts.rom_path {
-            let bytes =
-                fs::read(rom_path).map_err(|e| format!("failed to read ROM '{rom_path}': {e}"))?;
-            (rom_path.clone(), bytes)
+            if oxidenes::test_game::is_builtin_test_game_path(rom_path) {
+                (
+                    oxidenes::test_game::TEST_GAME_TITLE.to_string(),
+                    oxidenes::test_game::build_test_game_rom(),
+                )
+            } else {
+                let bytes = fs::read(rom_path)
+                    .map_err(|e| format!("failed to read ROM '{rom_path}': {e}"))?;
+                (rom_path.clone(), bytes)
+            }
         } else {
             return Err("no ROM source provided".to_string());
         };
@@ -4191,6 +4222,36 @@ fn main() {
         }
     };
 
+    if let Some(ref export_path) = cli_opts.export_test_rom {
+        let out_path = Path::new(export_path);
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Err(err) = fs::create_dir_all(parent) {
+                eprintln!("failed to create directory '{}': {err}", parent.display());
+                std::process::exit(1);
+            }
+        }
+        let rom_bytes = oxidenes::test_game::build_test_game_rom();
+        if let Err(err) = fs::write(out_path, &rom_bytes) {
+            eprintln!("failed to write '{}': {err}", out_path.display());
+            std::process::exit(1);
+        }
+        if !cli_opts.quiet {
+            println!(
+                "Exported {} test ROM ({} bytes) to {}",
+                oxidenes::test_game::TEST_GAME_TITLE,
+                rom_bytes.len(),
+                out_path.display()
+            );
+        }
+        if !cli_opts.headless
+            && !cli_opts.test_game
+            && !cli_opts.diagnostic_rom
+            && cli_opts.rom_path.is_none()
+        {
+            std::process::exit(0);
+        }
+    }
+
     if cli_opts.headless {
         run_headless_cli(&cli_opts);
     }
@@ -4439,12 +4500,26 @@ fn main() {
                 None
             }
         }
+    } else if cli_opts.test_game {
+        Some((
+            oxidenes::test_game::TEST_GAME_VIRTUAL_PATH.to_string(),
+            oxidenes::test_game::build_test_game_rom(),
+            false,
+        ))
     } else if let Some(ref rom_path) = cli_opts.rom_path {
-        match fs::read(rom_path) {
-            Ok(bytes) => Some((rom_path.clone(), bytes, true)),
-            Err(e) => {
-                eprintln!("Error reading file '{}': {}", rom_path, e);
-                None
+        if oxidenes::test_game::is_builtin_test_game_path(rom_path) {
+            Some((
+                oxidenes::test_game::TEST_GAME_VIRTUAL_PATH.to_string(),
+                oxidenes::test_game::build_test_game_rom(),
+                false,
+            ))
+        } else {
+            match fs::read(rom_path) {
+                Ok(bytes) => Some((rom_path.clone(), bytes, true)),
+                Err(e) => {
+                    eprintln!("Error reading file '{}': {}", rom_path, e);
+                    None
+                }
             }
         }
     } else {
@@ -4473,10 +4548,14 @@ fn main() {
                 emulator_state = EmulatorState::Game;
                 println!("Loaded: {}", rom_path);
                 let game_name = rom_title.unwrap_or_else(|| {
-                    Path::new(&rom_path)
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "Unknown".to_string())
+                    if oxidenes::test_game::is_builtin_test_game_path(&rom_path) {
+                        oxidenes::test_game::TEST_GAME_TITLE.to_string()
+                    } else {
+                        Path::new(&rom_path)
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "Unknown".to_string())
+                    }
                 });
                 window_title = format!("OxideNES — {}", game_name);
                 window.set_title(&window_title);
