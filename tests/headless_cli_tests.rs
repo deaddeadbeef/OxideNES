@@ -138,7 +138,7 @@ fn headless_menu_scripts_navigation_and_captures_distinct_cabinet_frames() {
             "--frames",
             "25",
             "--input-script",
-            "wait:2; tap:menu:down; tap:menu:enter; wait:5",
+            "wait:2; tap:menu:down; tap:menu:down; tap:menu:down; tap:menu:down; tap:menu:enter; wait:5",
             "--screenshot-frames",
             "1,10,25",
             "--screenshot-dir",

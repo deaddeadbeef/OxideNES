@@ -35,20 +35,26 @@ sudo apt-get install -y libudev-dev pkg-config libasound2-dev libxkbcommon-dev l
 
 Runtime packages vary by distribution, but audio, gamepad, X11, Wayland, cursor, and keyboard-common libraries must be available.
 
-## First Run
+## First Run & MetaOS Home
 
-When OxideNES starts without a configured ROM directory, it opens a first-run folder setup screen. The browser starts from `~/.nes-emulator/roms` if it exists, then falls back to the user's Downloads folder, then the current directory.
+OxideNES boots directly to the **MetaOS Home** screen without blocking on a folder setup screen. On Home you will find your pinned **Favorites**, **Recent** cartridges, and the 5-item launcher block:
 
-Use the folder setup screen to choose the folder that contains your legally obtained `.nes` files:
+- **PLAY OXIDE RUNNER** — Launches the built-in synthetic NES test game immediately (or opens Cartridge Inspector when save states exist).
+- **ROM SHELF / SEARCH** — Recursively indexes `.nes` files across favorites, recents, `~/.nes-emulator/roms`, and the active ROM directory with live keyboard search (`Backspace` edits, letter/number typing filters live) and `Tab` to toggle favorites.
+- **OPEN ROM FILE...** — Opens the OS-native file picker (`Ctrl+O`), falling back to the CRT file browser if cancelled or unavailable.
+- **BROWSE FOLDERS** — Opens the folder navigator with `Tab` bookmark cycling across Home, Downloads, Desktop, `~/.nes-emulator/roms`, and your active ROM directory.
+- **SETTINGS** — Audio, video/CRT filters, input remapping, and ROM Library management.
+
+Selecting a `.nes` file with saved slots or choosing it from **ROM Shelf** opens the **Cartridge Inspector**, displaying iNES/RomDB metadata (mapper, PRG/CHR sizes, mirroring, battery flag), a framed `64x60` thumbnail preview of the selected save slot (`.thumb`), and actions to **RESUME SAVE [SLOT N]** (cycle slots with Left/Right), **START FRESH**, **FAVORITE**, or **BACK**.
 
 | Action | Keyboard | Controller |
 | --- | --- | --- |
 | Move selection | Arrow keys | D-pad or left stick |
-| Open folder | Enter | South/A button |
-| Go to parent folder | Backspace or Escape | East/B button |
-| Use current folder | Tab | Select |
-
-Files are shown for context in folder setup, but selecting the ROM folder chooses the current directory. After setup, the normal file browser lists `.nes` files and folders from the saved ROM directory.
+| Open / Inspect / Launch | Enter | South/A button or Start |
+| Go back | Backspace (Browser) / Escape | East/B button |
+| Open native ROM picker | Ctrl+O | — |
+| Toggle Favorite | F (Home/Inspector/Browser) / Tab (ROM Shelf) | West/X button |
+| Cycle folder bookmarks (Browse Folders) | Tab | Select |
 
 You can also launch a specific ROM directly:
 
@@ -172,13 +178,13 @@ User metadata overrides live in `romdb.json` and are keyed by CRC. Keep entries 
 
 ## Troubleshooting
 
-### The App Opens To Folder Setup Every Time
+### Changing Or Resetting The Active ROM Folder
 
-Choose a folder with Tab/Select from the folder setup screen. If `config.json` cannot be written, check permissions on the base directory listed above.
+Open **Settings > ROM Library** and choose **Choose Active Folder** to pick a folder via your OS file dialog or fallback browser, or pass `--import-roms` from the command line. Inside **Browse Folders**, press `Tab` to cycle across bookmarked ROM locations.
 
-### No ROMs Appear In The Browser
+### No ROMs Appear In The Browser Or ROM Shelf
 
-The browser shows `.nes` files only. Confirm the selected folder contains files with a `.nes` extension and that OxideNES has permission to read the folder.
+Both **Browse Folders** and **ROM Shelf / Search** index `.nes` files (ROM Shelf scans subfolders recursively and always lists the built-in `OXIDE RUNNER`). Confirm your active ROM directory contains `.nes` files and clear any active search filter with `Backspace`.
 
 ### Audio Does Not Play On Linux
 
