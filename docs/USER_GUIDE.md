@@ -10,9 +10,9 @@ Download the latest release from the GitHub Releases page. Current release artif
 
 | Platform | Artifact |
 | --- | --- |
-| Windows x64 | `oxidenes-windows-x64.exe` and, when published, `oxidenes-windows-installer` |
+| Windows x64 | `oxidenes-windows-x64.exe` and `oxidenes-windows-installer` (`.msi`) |
 | Linux x64 | `oxidenes-linux-x64` |
-| macOS Apple Silicon | `oxidenes-macos-arm64` |
+| macOS Apple Silicon | `OxideNES-macos-arm64.dmg`, `OxideNES-macos-arm64.app.zip`, and standalone `oxidenes-macos-arm64` |
 
 ### Build From Source
 
@@ -23,6 +23,17 @@ cargo build --release
 ```
 
 The release binary is written to `target/release/oxidenes` on Linux/macOS or `target/release/oxidenes.exe` on Windows.
+
+On macOS, assemble the native `OxideNES.app` bundle (with AppKit Menu Bar, `.nes` Finder registration, multi-resolution `OxideNES.icns`, and `.dmg` image):
+
+```bash
+python3 scripts/build_macos_bundle.py \
+  --binary target/release/oxidenes \
+  --output-dir target/macos-bundle \
+  --arch arm64 \
+  --build-dmg \
+  --verify
+```
 
 ### Linux Dependencies
 
@@ -35,13 +46,28 @@ sudo apt-get install -y libudev-dev pkg-config libasound2-dev libxkbcommon-dev l
 
 Runtime packages vary by distribution, but audio, gamepad, X11, Wayland, cursor, and keyboard-common libraries must be available.
 
+## Windows & macOS Feature Parity
+
+OxideNES maintains full feature parity across its Windows (Win32 / MSI) and macOS (AppKit `.app` / `.dmg`) desktop builds:
+
+| Feature | Windows (`oxidenes.exe` / `.msi`) | macOS (`OxideNES.app` / `.dmg`) |
+| --- | --- | --- |
+| Live window drag-and-drop (`.nes` & folder, Menu + Game) | Win32 `WM_DROPFILES` (`DragAcceptFiles`) | AppKit `NSDraggingDestination` on window & `MTKView` |
+| Native file & folder open dialogs | WinForms `OpenFileDialog` / `FolderBrowserDialog` | AppKit `NSOpenPanel` (in-process) |
+| Desktop Menu Bar / Shell actions | Matching `Ctrl+*` shortcuts everywhere | Native AppKit Menu Bar + `Cmd+*` shortcuts |
+| Fullscreen display resolution & toggle | `GetSystemMetrics` + `F11` / `Alt+Enter` | `NSScreen` + `F11` / `Alt+Enter` / `Ctrl+Cmd+F` |
+| High-precision 60 Hz frame pacing | `timeBeginPeriod(1)` | `NSActivityLatencyCritical` (App Nap suppressed) |
+| Application icon & `.nes` launch integration | Procedural CRT `.ico` in `build.rs` + MSI `.nes` ProgId | Multi-size `OxideNES.icns` + `Info.plist` + AppleEvent `odoc` |
+| Auto-updater & Release URL opening | Prefers `.msi` / `.exe` + `cmd /C start` | Prefers `.dmg` / `.app.zip` + `NSWorkspace openURL` |
+| Installer packaging & CI smoke checks | WiX `.msi` + `windows-installer` smoke job | `OxideNES.app` / `.dmg` + `macos-installer` smoke job |
+
 ## First Run & MetaOS Home
 
 OxideNES boots directly to the **MetaOS Home** screen without blocking on a folder setup screen. On Home you will find your pinned **Favorites**, **Recent** cartridges, and the 5-item launcher block:
 
 - **PLAY OXIDE RUNNER** — Launches the built-in synthetic NES test game immediately (or opens Cartridge Inspector when save states exist).
 - **ROM SHELF / SEARCH** — Recursively indexes `.nes` files across favorites, recents, `~/.nes-emulator/roms`, and the active ROM directory with live keyboard search (`Backspace` edits, letter/number typing filters live) and `Tab` to toggle favorites.
-- **OPEN ROM FILE...** — Opens the OS-native file picker (`Ctrl+O`), falling back to the CRT file browser if cancelled or unavailable.
+- **OPEN ROM FILE...** — Opens the OS-native file picker (`Ctrl+O` / `Cmd+O`), falling back to the CRT file browser if cancelled or unavailable.
 - **BROWSE FOLDERS** — Opens the folder navigator with `Tab` bookmark cycling across Home, Downloads, Desktop, `~/.nes-emulator/roms`, and your active ROM directory.
 - **SETTINGS** — Audio, video/CRT filters, input remapping, and ROM Library management.
 
@@ -52,7 +78,7 @@ Selecting a `.nes` file with saved slots or choosing it from **ROM Shelf** opens
 | Move selection | Arrow keys | D-pad or left stick |
 | Open / Inspect / Launch | Enter | South/A button or Start |
 | Go back | Backspace (Browser) / Escape | East/B button |
-| Open native ROM picker | Ctrl+O | — |
+| Open native ROM picker | Ctrl+O / Cmd+O | — |
 | Toggle Favorite | F (Home/Inspector/Browser) / Tab (ROM Shelf) | West/X button |
 | Cycle folder bookmarks (Browse Folders) | Tab | Select |
 
@@ -115,19 +141,27 @@ Menu controls:
 | Favorite selected ROM | F | West/X button |
 | Select current folder in setup | Tab | Select |
 
-Gameplay shortcuts:
+Desktop & gameplay shortcuts (Windows `Ctrl` and macOS `Cmd` / Menu Bar):
 
-| Key | Action |
+| Key / Shortcut | Action |
 | --- | --- |
 | Escape | Pause/menu |
+| Ctrl+O / Cmd+O | Open ROM via native picker |
+| Ctrl+Shift+O / Cmd+Shift+O | Open ROM folder via native picker |
+| Ctrl+T / Cmd+T | Launch `OXIDE RUNNER` |
+| Ctrl+L / Cmd+L | Open ROM Shelf / Search |
+| Ctrl+W / Cmd+W | Return to MetaOS Home (auto-saves SRAM) |
+| Ctrl+P / Cmd+P | Toggle Pause / Resume |
+| Ctrl+R / Cmd+R / F7 | Reset loaded game |
+| Ctrl+S / Cmd+S / F8 | Save PNG screenshot |
+| Ctrl+, / Cmd+, | Open Settings |
+| Ctrl+Q / Cmd+Q | Quit application |
 | F1 | Toggle CRT filter |
 | F2/F3/F4/F6 | Select save slot 1/2/3/4 |
 | F5 | Save state to current slot |
-| F7 | Reset loaded game |
-| F8 | Save screenshot |
 | F9 | Load state from current slot |
 | F10 | Cycle performance overlay |
-| F11 | Toggle fullscreen |
+| F11 / Alt+Enter / Ctrl+Cmd+F | Toggle fullscreen |
 | F12 | Toggle help overlay |
 | Backspace | Rewind while held |
 | Tab | Fast forward while held |

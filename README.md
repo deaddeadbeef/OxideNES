@@ -39,6 +39,14 @@ Download the latest release from the [Releases](../../releases) page. See the [u
 ```bash
 # Prerequisites: Rust toolchain (https://rustup.rs)
 cargo build --release
+
+# Optional on macOS: package OxideNES.app, OxideNES.icns, .app.zip, and .dmg
+python3 scripts/build_macos_bundle.py \
+  --binary target/release/oxidenes \
+  --output-dir target/macos-bundle \
+  --arch arm64 \
+  --build-dmg \
+  --verify
 ```
 
 ### Run
@@ -56,7 +64,7 @@ cargo build --release
 ./target/release/oxidenes --import-roms path/to/rom-folder --import-mode symlink
 ```
 
-On first launch, OxideNES opens directly to the MetaOS **Home** screen with 1-click access to the built-in `OXIDE RUNNER` cartridge, **ROM Shelf / Search** (recursive folder indexing + live typing filter), **Open ROM File...** (native OS picker or `Ctrl+O`), **Browse Folders**, and **Settings** — no mandatory folder setup wizard required.
+On first launch, OxideNES opens directly to the MetaOS **Home** screen with 1-click access to the built-in `OXIDE RUNNER` cartridge, **ROM Shelf / Search** (recursive folder indexing + live typing filter), **Open ROM File...** (native OS picker or `Ctrl+O` / `Cmd+O`), **Browse Folders**, and **Settings** — no mandatory folder setup wizard required. Drag and drop any `.nes` file or ROM folder onto the window at any time (Home, menus, or active gameplay) on Windows or macOS to load it immediately.
 
 To import or switch folders at any time, open **Settings > ROM Library** or press `Tab` inside **Browse Folders** to jump across bookmarked ROM roots.
 
@@ -74,18 +82,25 @@ The table below lists default gameplay bindings. Menu controls, save slots, scre
 | Turbo A | Z | Semicolon | East Button |
 | Turbo B | X | Apostrophe | North Button |
 
-### System Shortcuts
-| Key | Action |
-|-----|--------|
+### Desktop & System Shortcuts (Windows / macOS / Linux)
+| Shortcut | Action |
+|----------|--------|
 | Escape | Pause / Menu |
-| F5 | Quick Save |
-| F9 | Quick Load |
-| F11 | Toggle Fullscreen |
+| Ctrl+O / Cmd+O | Open ROM File (Native Picker) |
+| Ctrl+Shift+O / Cmd+Shift+O | Open ROM Folder (Native Picker) |
+| Ctrl+T / Cmd+T | Play Built-in `OXIDE RUNNER` |
+| Ctrl+L / Cmd+L | Open ROM Shelf / Search |
+| Ctrl+W / Cmd+W | Return to MetaOS Home (auto-saves SRAM) |
+| Ctrl+P / Cmd+P | Toggle Pause / Resume |
+| Ctrl+R / Cmd+R / F7 | Reset Cartridge |
+| Ctrl+S / Cmd+S / F8 | Save PNG Screenshot |
+| Ctrl+, / Cmd+, | Open Settings |
+| F11 / Alt+Enter / Ctrl+Cmd+F | Toggle Fullscreen |
+| Ctrl+Q / Cmd+Q | Quit (auto-saves SRAM) |
+| F5 / F9 | Quick Save / Quick Load |
 | Backspace | Rewind (hold) |
 | Tab | Fast Forward (hold) |
-| Shift+R | Toggle Recording |
-| Shift+P | Toggle Playback |
-| Ctrl+R | Reset |
+| Shift+R / Shift+P | Toggle Recording / Playback |
 | F10 | Performance Overlay (Off → Basic → Detailed) |
 
 ## Configuration

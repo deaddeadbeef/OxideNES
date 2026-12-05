@@ -206,6 +206,15 @@ jobs:
           mkdir -p target/release-assets
           cp "target/${{ matrix.target }}/release/${{ matrix.artifact }}" "target/release-assets/${{ matrix.asset_name }}"
 
+      - name: Verify macOS .app bundle packaging
+        if: matrix.os == 'macos-latest'
+        run: |
+          python3 scripts/build_macos_bundle.py \
+            --binary "target/${{ matrix.target }}/release/${{ matrix.artifact }}" \
+            --output-dir target/macos-bundle \
+            --arch arm64 \
+            --verify
+
       - name: Validate staged artifact
         run: python scripts/check_release_assets.py --asset-dir target/release-assets --expected-asset-name ${{ matrix.asset_name }}
 

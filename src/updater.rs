@@ -57,24 +57,38 @@ impl Updater {
         Self::parse_latest_release(&body, current_version)
     }
 
-    fn parse_latest_release(body: &str, current_version: &str) -> Option<UpdateInfo> {
+    pub fn parse_latest_release(body: &str, current_version: &str) -> Option<UpdateInfo> {
+        Self::parse_latest_release_for_platform(body, current_version, std::env::consts::OS)
+    }
+
+    pub fn parse_latest_release_for_platform(
+        body: &str,
+        current_version: &str,
+        target_os: &str,
+    ) -> Option<UpdateInfo> {
         let json: serde_json::Value = serde_json::from_str(body).ok()?;
         let tag = json.get("tag_name")?.as_str()?;
         let latest = semver::Version::parse(tag.trim_start_matches('v')).ok()?;
         let current = semver::Version::parse(current_version).ok()?;
 
         if latest > current {
-            let download_url = json
+            let urls: Vec<&str> = json
                 .get("assets")
                 .and_then(|assets| assets.as_array())
-                .and_then(|assets| {
-                    assets.iter().find_map(|asset| {
-                        asset
-                            .get("browser_download_url")
-                            .and_then(|url| url.as_str())
-                            .filter(|url| !url.is_empty())
-                    })
+                .map(|assets| {
+                    assets
+                        .iter()
+                        .filter_map(|asset| {
+                            asset
+                                .get("browser_download_url")
+                                .and_then(|url| url.as_str())
+                                .filter(|url| !url.is_empty())
+                        })
+                        .collect()
                 })
+                .unwrap_or_default();
+
+            let download_url = select_asset_url_for_platform(&urls, target_os)
                 .unwrap_or("")
                 .to_string();
 
@@ -94,6 +108,26 @@ impl Updater {
 
     pub fn get_update(&self) -> Option<UpdateInfo> {
         self.update_available.lock().ok()?.clone()
+    }
+}
+
+fn select_asset_url_for_platform<'a>(urls: &[&'a str], target_os: &str) -> Option<&'a str> {
+    let find_matching = |predicate: fn(&str) -> bool| -> Option<&'a str> {
+        urls.iter()
+            .copied()
+            .find(|url| predicate(&url.to_ascii_lowercase()))
+    };
+
+    match target_os {
+        "windows" => find_matching(|u| u.ends_with(".msi"))
+            .or_else(|| find_matching(|u| u.contains("windows") || u.ends_with(".exe")))
+            .or_else(|| urls.first().copied()),
+        "macos" => find_matching(|u| u.ends_with(".dmg"))
+            .or_else(|| find_matching(|u| u.ends_with(".app.zip")))
+            .or_else(|| find_matching(|u| u.contains("macos")))
+            .or_else(|| urls.first().copied()),
+        "linux" => find_matching(|u| u.contains("linux")).or_else(|| urls.first().copied()),
+        _ => urls.first().copied(),
     }
 }
 
@@ -144,5 +178,32 @@ mod tests {
         let info = Updater::parse_latest_release(body, "0.3.1").expect("new version");
 
         assert_eq!(info.download_url, "https://example.invalid/oxidenes.exe");
+    }
+
+    #[test]
+    fn parse_latest_release_for_platform_selects_os_appropriate_asset() {
+        let body = r#"{
+            "tag_name":"v0.4.0",
+            "body":"multi-platform release",
+            "assets":[
+                {"browser_download_url":"https://github.com/deaddeadbeef/OxideNES/releases/download/v0.4.0/oxidenes-linux-x64"},
+                {"browser_download_url":"https://github.com/deaddeadbeef/OxideNES/releases/download/v0.4.0/oxidenes-windows-x64.exe"},
+                {"browser_download_url":"https://github.com/deaddeadbeef/OxideNES/releases/download/v0.4.0/oxidenes-windows-x64.msi"},
+                {"browser_download_url":"https://github.com/deaddeadbeef/OxideNES/releases/download/v0.4.0/OxideNES-macos-arm64.app.zip"},
+                {"browser_download_url":"https://github.com/deaddeadbeef/OxideNES/releases/download/v0.4.0/OxideNES-macos-arm64.dmg"}
+            ]
+        }"#;
+
+        let win = Updater::parse_latest_release_for_platform(body, "0.3.52", "windows")
+            .expect("windows update");
+        assert!(win.download_url.ends_with(".msi"));
+
+        let mac = Updater::parse_latest_release_for_platform(body, "0.3.52", "macos")
+            .expect("macos update");
+        assert!(mac.download_url.ends_with(".dmg"));
+
+        let lin = Updater::parse_latest_release_for_platform(body, "0.3.52", "linux")
+            .expect("linux update");
+        assert!(lin.download_url.ends_with("oxidenes-linux-x64"));
     }
 }
