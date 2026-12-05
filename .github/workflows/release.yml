@@ -213,6 +213,20 @@ jobs:
         shell: pwsh
         run: .\scripts\smoke_windows_installer.ps1
 
+      - name: Build macOS app bundle and DMG
+        if: matrix.os == 'macos-latest'
+        run: |
+          python3 scripts/build_macos_bundle.py \
+            --binary "target/${{ matrix.target }}/release/${{ matrix.artifact_name }}" \
+            --output-dir target/macos-bundle \
+            --arch arm64 \
+            --build-dmg \
+            --verify
+
+      - name: Validate macOS DMG package
+        if: matrix.os == 'macos-latest'
+        run: python3 scripts/check_release_assets.py --asset-dir target/release-assets --expected-asset-name ${{ matrix.asset_name }} --installer-glob "target/macos-bundle/*.dmg"
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
@@ -225,6 +239,15 @@ jobs:
         with:
           name: oxidenes-windows-installer
           path: target/wix/*.msi
+
+      - name: Upload macOS bundle and DMG
+        if: matrix.os == 'macos-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: oxidenes-macos-installer
+          path: |
+            target/macos-bundle/*.dmg
+            target/macos-bundle/*.app.zip
 
   release:
     needs: [build, diagnostic-bundle]
@@ -243,3 +266,4 @@ jobs:
             artifacts/oxidenes-linux-x64/*
             artifacts/oxidenes-macos-arm64/*
             artifacts/oxidenes-windows-installer/*
+            artifacts/oxidenes-macos-installer/*

@@ -33,6 +33,10 @@ use oxidenes::input_mapping::{
     AnalogStickState,
 };
 use oxidenes::joypad::JoypadButton;
+use oxidenes::macos_app::{
+    attach_window_file_drop, init_platform_app, open_external_url, poll_platform_events,
+    primary_screen_size, DesktopMenuAction,
+};
 use oxidenes::metaos::{
     discover_folder_bookmarks, discover_save_slots, filter_shelf_entries, is_valid_rom_reference,
     load_rom_slot_thumbnail, rom_display_label, save_state_slot_path, scan_rom_shelf,
@@ -3031,7 +3035,8 @@ fn poll_menu_input(
         || window.is_key_down(Key::RightCtrl)
         || window.is_key_down(Key::LeftSuper)
         || window.is_key_down(Key::RightSuper);
-    let open_dialog = mod_held && window.is_key_pressed(Key::O, KeyRepeat::No);
+    let shift_held = window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift);
+    let open_dialog = mod_held && !shift_held && window.is_key_pressed(Key::O, KeyRepeat::No);
     let confirm = window.is_key_pressed(Key::Enter, KeyRepeat::No);
     let back = window.is_key_pressed(Key::Escape, KeyRepeat::No);
     let backspace = window.is_key_pressed(Key::Backspace, KeyRepeat::No);
@@ -3161,24 +3166,41 @@ fn play_menu_sound<P: ringbuf::traits::Producer<Item = f32>>(
 // Main function
 // =====================================================================
 
-#[cfg(windows)]
 fn get_screen_resolution() -> (usize, usize) {
-    extern "system" {
-        fn GetSystemMetrics(nIndex: i32) -> i32;
-    }
-    const SM_CXSCREEN: i32 = 0;
-    const SM_CYSCREEN: i32 = 1;
-    unsafe {
-        (
-            GetSystemMetrics(SM_CXSCREEN) as usize,
-            GetSystemMetrics(SM_CYSCREEN) as usize,
-        )
-    }
+    primary_screen_size().unwrap_or((1920, 1080))
 }
 
-#[cfg(not(windows))]
-fn get_screen_resolution() -> (usize, usize) {
-    (1920, 1080)
+fn toggle_fullscreen_window(window: &mut Window, is_fullscreen: &mut bool, title: &str) {
+    *is_fullscreen = !*is_fullscreen;
+    if *is_fullscreen {
+        let (sw, sh) = get_screen_resolution();
+        *window = Window::new(
+            title,
+            sw,
+            sh,
+            WindowOptions {
+                borderless: true,
+                scale: Scale::X1,
+                scale_mode: ScaleMode::AspectRatioStretch,
+                ..WindowOptions::default()
+            },
+        )
+        .expect("Failed to create fullscreen window");
+        window.set_position(0, 0);
+    } else {
+        *window = Window::new(
+            title,
+            WINDOW_WIDTH,
+            WINDOW_HEIGHT,
+            WindowOptions {
+                scale: Scale::X1,
+                ..WindowOptions::default()
+            },
+        )
+        .expect("Failed to create window");
+    }
+    window.set_target_fps(0); // Disabled: custom hybrid pacer handles timing
+    attach_window_file_drop(window.get_window_handle());
 }
 
 fn oxidenes_version() -> &'static str {
@@ -5264,6 +5286,9 @@ fn main() {
     )
     .expect("Failed to create window");
 
+    init_platform_app(oxidenes_version());
+    attach_window_file_drop(window.get_window_handle());
+
     let target_fps = if config.region == "pal" { 50 } else { 60 };
     let frame_duration_ns: u64 = 1_000_000_000 / target_fps as u64;
     window.set_target_fps(0); // Disabled: custom hybrid pacer handles timing
@@ -5387,6 +5412,7 @@ fn main() {
 
     // State machine
     let mut emulator_state = EmulatorState::Menu(MenuState::new());
+    let mut pending_menu_load: Option<MenuAction> = None;
     let mut game_bus: Option<Bus> = None;
     let mut game_cpu: Option<Cpu> = None;
     let mut frame_counter: u32 = 0;
@@ -5572,8 +5598,95 @@ fn main() {
 
     while window.is_open() {
         let mut next_state: Option<EmulatorState> = None;
+        let mut should_quit = false;
 
         sound_cooldown = sound_cooldown.saturating_sub(1);
+
+        let ctrl_held = window.is_key_down(Key::LeftCtrl) || window.is_key_down(Key::RightCtrl);
+        let super_held = window.is_key_down(Key::LeftSuper) || window.is_key_down(Key::RightSuper);
+        let alt_held = window.is_key_down(Key::LeftAlt) || window.is_key_down(Key::RightAlt);
+        let shift_held = window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift);
+        let mod_held = ctrl_held || super_held;
+
+        let mut frame_actions = poll_platform_events();
+        let mut push_unique_action = |act: DesktopMenuAction| {
+            if !frame_actions.contains(&act) {
+                frame_actions.push(act);
+            }
+        };
+
+        let fullscreen_shortcut = window.is_key_pressed(Key::F11, KeyRepeat::No)
+            || (alt_held && window.is_key_pressed(Key::Enter, KeyRepeat::No))
+            || (ctrl_held && super_held && window.is_key_pressed(Key::F, KeyRepeat::No));
+        if fullscreen_shortcut {
+            push_unique_action(DesktopMenuAction::ToggleFullscreen);
+        }
+
+        if mod_held
+            && !(matches!(emulator_state, EmulatorState::Game)
+                && paused
+                && (cheat_input_mode || netplay_ip_editing || netplay_editing_port))
+        {
+            if window.is_key_pressed(Key::O, KeyRepeat::No) {
+                if shift_held {
+                    push_unique_action(DesktopMenuAction::OpenRomFolder);
+                } else {
+                    push_unique_action(DesktopMenuAction::OpenRomFile);
+                }
+            }
+            if window.is_key_pressed(Key::T, KeyRepeat::No) {
+                push_unique_action(DesktopMenuAction::PlayOxideRunner);
+            }
+            if window.is_key_pressed(Key::L, KeyRepeat::No) {
+                push_unique_action(DesktopMenuAction::OpenRomShelf);
+            }
+            if window.is_key_pressed(Key::W, KeyRepeat::No) {
+                push_unique_action(DesktopMenuAction::CloseRomToMetaOs);
+            }
+            if !shift_held && window.is_key_pressed(Key::P, KeyRepeat::No) {
+                push_unique_action(DesktopMenuAction::TogglePause);
+            }
+            if !shift_held && window.is_key_pressed(Key::R, KeyRepeat::No) {
+                push_unique_action(DesktopMenuAction::ResetCartridge);
+            }
+            if window.is_key_pressed(Key::S, KeyRepeat::No) {
+                push_unique_action(DesktopMenuAction::SaveScreenshot);
+            }
+            if window.is_key_pressed(Key::Comma, KeyRepeat::No) {
+                push_unique_action(DesktopMenuAction::OpenSettings);
+            }
+            if window.is_key_pressed(Key::Q, KeyRepeat::No) {
+                push_unique_action(DesktopMenuAction::QuitApp);
+            }
+        }
+
+        for &act in &frame_actions {
+            match act {
+                DesktopMenuAction::QuitApp => {
+                    if let Some(ref bus) = game_bus {
+                        auto_save_sram(bus, &config);
+                    }
+                    should_quit = true;
+                }
+                DesktopMenuAction::ToggleFullscreen => {
+                    toggle_fullscreen_window(&mut window, &mut is_fullscreen, &window_title);
+                    if matches!(emulator_state, EmulatorState::Game) {
+                        overlay_message = Some(
+                            if is_fullscreen {
+                                "FULLSCREEN"
+                            } else {
+                                "WINDOWED"
+                            }
+                            .to_string(),
+                        );
+                        overlay_timer = 60;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let queued_paths = drain_open_paths();
 
         match emulator_state {
             EmulatorState::Menu(ref mut menu) => {
@@ -5587,8 +5700,9 @@ fn main() {
                 let saves_dir = save_state_dir();
                 let mut action: Option<MenuAction> = None;
                 let mut input_back_crt = false;
+                let mut handled_open_dialog = false;
 
-                if let Some(queued_path) = drain_open_paths().into_iter().next() {
+                if let Some(queued_path) = queued_paths.into_iter().next() {
                     match resolve_picked_or_dropped_path(queued_path, &mut config, None, true) {
                         SubMenuStepResult::Action(act) => action = Some(act),
                         SubMenuStepResult::ToSubMenu(sub) => {
@@ -5606,6 +5720,109 @@ fn main() {
                     }
                 }
 
+                for act in &frame_actions {
+                    match act {
+                        DesktopMenuAction::OpenRomFile => {
+                            handled_open_dialog = true;
+                            if action.is_none() {
+                                match open_rom_dialog_or_browser(&mut config, None, true, true) {
+                                    SubMenuStepResult::Action(load_act) => action = Some(load_act),
+                                    SubMenuStepResult::ToSubMenu(sub) => {
+                                        menu.submenu = Some(sub);
+                                        menu.cursor_timer = 0;
+                                        menu.cursor_visible = true;
+                                        menu.transition_timer = 6;
+                                        menu.transition_out = false;
+                                    }
+                                    SubMenuStepResult::ToHome => {
+                                        menu.submenu = None;
+                                        menu.transition_timer = 6;
+                                    }
+                                    SubMenuStepResult::Stay => {}
+                                }
+                            }
+                        }
+                        DesktopMenuAction::OpenRomFolder => {
+                            if let Some(folder) =
+                                pick_rom_folder(config.rom_directory.as_deref().map(Path::new))
+                            {
+                                config.rom_directory = Some(folder.to_string_lossy().to_string());
+                                save_config(&config);
+                                menu.submenu = Some(SubMenu::RomShelf(RomShelfState::open(
+                                    &config, &romdb, &saves_dir,
+                                )));
+                            } else {
+                                menu.submenu = Some(SubMenu::FolderSetup {
+                                    browser: FileBrowser::new(config.rom_directory.as_deref()),
+                                    return_to: FolderSetupReturn::RomLibrary,
+                                });
+                            }
+                            menu.cursor_timer = 0;
+                            menu.cursor_visible = true;
+                            menu.transition_timer = 6;
+                            menu.transition_out = false;
+                        }
+                        DesktopMenuAction::PlayOxideRunner => {
+                            if action.is_none() {
+                                if !discover_save_slots(&saves_dir, TEST_GAME_VIRTUAL_PATH)
+                                    .is_empty()
+                                {
+                                    if let Ok(inspector) = CartridgeInspectorState::open(
+                                        TEST_GAME_VIRTUAL_PATH,
+                                        None,
+                                        &config,
+                                        &romdb,
+                                        &saves_dir,
+                                    ) {
+                                        menu.submenu = Some(SubMenu::CartridgeInspector(inspector));
+                                        menu.cursor_timer = 0;
+                                        menu.cursor_visible = true;
+                                        menu.transition_timer = 6;
+                                        menu.transition_out = false;
+                                    }
+                                } else {
+                                    action = Some(MenuAction::LoadRom {
+                                        path: TEST_GAME_VIRTUAL_PATH.to_string(),
+                                        resume_slot: None,
+                                    });
+                                }
+                            }
+                        }
+                        DesktopMenuAction::OpenRomShelf => {
+                            menu.submenu = Some(SubMenu::RomShelf(RomShelfState::open(
+                                &config, &romdb, &saves_dir,
+                            )));
+                            menu.cursor_timer = 0;
+                            menu.cursor_visible = true;
+                            menu.transition_timer = 6;
+                            menu.transition_out = false;
+                        }
+                        DesktopMenuAction::CloseRomToMetaOs => {
+                            if menu.submenu.is_some() {
+                                menu.submenu = None;
+                                menu.transition_timer = 6;
+                            }
+                        }
+                        DesktopMenuAction::OpenSettings | DesktopMenuAction::ToggleHelp => {
+                            menu.submenu = Some(SubMenu::Settings {
+                                selected: 0,
+                                value_flash: 0,
+                            });
+                            menu.cursor_timer = 0;
+                            menu.cursor_visible = true;
+                            menu.transition_timer = 6;
+                            menu.transition_out = false;
+                        }
+                        DesktopMenuAction::SaveScreenshot => {
+                            let _ = save_screenshot(&menu_framebuffer);
+                        }
+                        DesktopMenuAction::TogglePause
+                        | DesktopMenuAction::ResetCartridge
+                        | DesktopMenuAction::ToggleFullscreen
+                        | DesktopMenuAction::QuitApp => {}
+                    }
+                }
+
                 let input = poll_menu_input(
                     &window,
                     &mut gilrs,
@@ -5614,7 +5831,7 @@ fn main() {
                     &mut stick_state_menu,
                 );
 
-                if action.is_none() && input.open_dialog {
+                if action.is_none() && input.open_dialog && !handled_open_dialog {
                     match open_rom_dialog_or_browser(&mut config, None, true, true) {
                         SubMenuStepResult::Action(act) => action = Some(act),
                         SubMenuStepResult::ToSubMenu(sub) => {
@@ -5697,25 +5914,7 @@ fn main() {
                                     } else {
                                         info.download_url.clone()
                                     };
-                                    // Validate URL before opening to prevent command injection
-                                    if url.starts_with("https://github.com/")
-                                        || url.starts_with("https://api.github.com/")
-                                    {
-                                        #[cfg(target_os = "windows")]
-                                        {
-                                            let _ = std::process::Command::new("cmd")
-                                                .args(["/C", "start", "", &url])
-                                                .spawn();
-                                        }
-                                        #[cfg(not(target_os = "windows"))]
-                                        {
-                                            let _ = std::process::Command::new("xdg-open")
-                                                .arg(&url)
-                                                .spawn();
-                                        }
-                                    } else {
-                                        eprintln!("Suspicious update URL rejected: {}", url);
-                                    }
+                                    open_external_url(&url);
                                     update_dismissed = true;
                                 }
                             }
@@ -7271,6 +7470,11 @@ fn main() {
                 }
 
                 // Process actions
+                if action.is_none() {
+                    if let Some(pending) = pending_menu_load.take() {
+                        action = Some(pending);
+                    }
+                }
                 match action {
                     Some(MenuAction::LoadRom {
                         path: path_str,
@@ -7642,7 +7846,183 @@ fn main() {
             }
 
             EmulatorState::Game => {
+                let mut exit_game_for_menu: Option<MenuState> = None;
+
+                if let Some(queued_path) = queued_paths.into_iter().next() {
+                    let mut m = MenuState::new();
+                    match resolve_picked_or_dropped_path(queued_path, &mut config, None, true) {
+                        SubMenuStepResult::Action(act) => {
+                            pending_menu_load = Some(act);
+                        }
+                        SubMenuStepResult::ToSubMenu(sub) => {
+                            m.submenu = Some(sub);
+                        }
+                        SubMenuStepResult::ToHome | SubMenuStepResult::Stay => {}
+                    }
+                    exit_game_for_menu = Some(m);
+                }
+
+                if exit_game_for_menu.is_none() {
+                    let saves_dir = save_state_dir();
+                    for act in &frame_actions {
+                        match act {
+                            DesktopMenuAction::OpenRomFile => {
+                                if let Some(picked) =
+                                    pick_rom_file(config.rom_directory.as_deref().map(Path::new))
+                                {
+                                    let mut m = MenuState::new();
+                                    match resolve_picked_or_dropped_path(
+                                        picked,
+                                        &mut config,
+                                        None,
+                                        true,
+                                    ) {
+                                        SubMenuStepResult::Action(load_act) => {
+                                            pending_menu_load = Some(load_act);
+                                        }
+                                        SubMenuStepResult::ToSubMenu(sub) => {
+                                            m.submenu = Some(sub);
+                                        }
+                                        SubMenuStepResult::ToHome | SubMenuStepResult::Stay => {}
+                                    }
+                                    exit_game_for_menu = Some(m);
+                                    break;
+                                }
+                            }
+                            DesktopMenuAction::OpenRomFolder => {
+                                if let Some(folder) =
+                                    pick_rom_folder(config.rom_directory.as_deref().map(Path::new))
+                                {
+                                    config.rom_directory =
+                                        Some(folder.to_string_lossy().to_string());
+                                    save_config(&config);
+                                    let mut m = MenuState::new();
+                                    m.submenu = Some(SubMenu::RomShelf(RomShelfState::open(
+                                        &config, &romdb, &saves_dir,
+                                    )));
+                                    exit_game_for_menu = Some(m);
+                                    break;
+                                }
+                            }
+                            DesktopMenuAction::PlayOxideRunner => {
+                                let mut m = MenuState::new();
+                                if !discover_save_slots(&saves_dir, TEST_GAME_VIRTUAL_PATH)
+                                    .is_empty()
+                                {
+                                    if let Ok(inspector) = CartridgeInspectorState::open(
+                                        TEST_GAME_VIRTUAL_PATH,
+                                        None,
+                                        &config,
+                                        &romdb,
+                                        &saves_dir,
+                                    ) {
+                                        m.submenu = Some(SubMenu::CartridgeInspector(inspector));
+                                    } else {
+                                        pending_menu_load = Some(MenuAction::LoadRom {
+                                            path: TEST_GAME_VIRTUAL_PATH.to_string(),
+                                            resume_slot: None,
+                                        });
+                                    }
+                                } else {
+                                    pending_menu_load = Some(MenuAction::LoadRom {
+                                        path: TEST_GAME_VIRTUAL_PATH.to_string(),
+                                        resume_slot: None,
+                                    });
+                                }
+                                exit_game_for_menu = Some(m);
+                                break;
+                            }
+                            DesktopMenuAction::OpenRomShelf => {
+                                let mut m = MenuState::new();
+                                m.submenu = Some(SubMenu::RomShelf(RomShelfState::open(
+                                    &config, &romdb, &saves_dir,
+                                )));
+                                exit_game_for_menu = Some(m);
+                                break;
+                            }
+                            DesktopMenuAction::CloseRomToMetaOs => {
+                                exit_game_for_menu = Some(MenuState::new());
+                                break;
+                            }
+                            DesktopMenuAction::OpenSettings => {
+                                let mut m = MenuState::new();
+                                m.submenu = Some(SubMenu::Settings {
+                                    selected: 0,
+                                    value_flash: 0,
+                                });
+                                exit_game_for_menu = Some(m);
+                                break;
+                            }
+                            DesktopMenuAction::TogglePause
+                            | DesktopMenuAction::ResetCartridge
+                            | DesktopMenuAction::SaveScreenshot
+                            | DesktopMenuAction::ToggleFullscreen
+                            | DesktopMenuAction::QuitApp
+                            | DesktopMenuAction::ToggleHelp => {}
+                        }
+                    }
+                }
+
+                if let Some(menu_state) = exit_game_for_menu {
+                    netplay.disconnect();
+                    script_engine = None;
+                    if let Some(ref bus) = game_bus {
+                        auto_save_sram(bus, &config);
+                    }
+                    game_bus = None;
+                    game_cpu = None;
+                    paused = false;
+                    quick_overlay = false;
+                    cheats_submenu = false;
+                    cheat_input_mode = false;
+                    cheat_input_buffer.clear();
+                    netplay_submenu = false;
+                    netplay_ip_editing = false;
+                    netplay_editing_port = false;
+                    achievement_submenu = false;
+                    controls_submenu = false;
+                    show_help = false;
+                    quit_hold_frames = 0;
+                    achievement_engine = AchievementEngine::new();
+                    recorder = InputRecording::new([0u8; 32]);
+                    emulator_state = EmulatorState::Menu(menu_state);
+                    window_title = version_banner();
+                    window.set_title(&window_title);
+                    continue;
+                }
+
                 if let (Some(ref mut bus), Some(ref mut cpu)) = (&mut game_bus, &mut game_cpu) {
+                    for act in &frame_actions {
+                        match act {
+                            DesktopMenuAction::TogglePause => {
+                                paused = !paused;
+                                pause_selected = 0;
+                                quick_overlay = false;
+                                overlay_message =
+                                    Some(if paused { "PAUSED" } else { "RESUMED" }.to_string());
+                                overlay_timer = 45;
+                            }
+                            DesktopMenuAction::ResetCartridge => {
+                                cpu.reset(bus);
+                                paused = false;
+                                quick_overlay = false;
+                                overlay_message = Some("GAME RESET".to_string());
+                                overlay_timer = 90;
+                            }
+                            DesktopMenuAction::SaveScreenshot => {
+                                if save_screenshot(&bus.ppu.frame_data).is_some() {
+                                    overlay_message = Some("SCREENSHOT SAVED".to_string());
+                                } else {
+                                    overlay_message = Some("SCREENSHOT FAILED".to_string());
+                                }
+                                overlay_timer = 90;
+                            }
+                            DesktopMenuAction::ToggleHelp => {
+                                show_help = !show_help;
+                            }
+                            _ => {}
+                        }
+                    }
                     // Handle pause menu input
                     if paused && cheats_submenu {
                         // Cheats submenu input handling
@@ -8870,44 +9250,7 @@ fn main() {
                             }
                         }
 
-                        // F11 fullscreen toggle
-                        if window.is_key_pressed(Key::F11, KeyRepeat::No) {
-                            is_fullscreen = !is_fullscreen;
-                            if is_fullscreen {
-                                let (sw, sh) = get_screen_resolution();
-                                window = Window::new(
-                                    &window_title,
-                                    sw,
-                                    sh,
-                                    WindowOptions {
-                                        borderless: true,
-                                        scale: Scale::X1,
-                                        scale_mode: ScaleMode::AspectRatioStretch,
-                                        ..WindowOptions::default()
-                                    },
-                                )
-                                .expect("Failed to create fullscreen window");
-                                window.set_position(0, 0);
-                            } else {
-                                window = Window::new(
-                                    &window_title,
-                                    WINDOW_WIDTH,
-                                    WINDOW_HEIGHT,
-                                    WindowOptions {
-                                        scale: Scale::X1,
-                                        ..WindowOptions::default()
-                                    },
-                                )
-                                .expect("Failed to create window");
-                            }
-                            window.set_target_fps(0); // Disabled: custom hybrid pacer handles timing
-                            overlay_message = Some(if is_fullscreen {
-                                "FULLSCREEN".to_string()
-                            } else {
-                                "WINDOWED".to_string()
-                            });
-                            overlay_timer = 60;
-                        }
+                        // Fullscreen toggles (F11 / Alt+Enter / Ctrl+Cmd+F) are handled by frame_actions above.
 
                         // F12 help overlay
                         if window.is_key_pressed(Key::F12, KeyRepeat::No) {
@@ -11579,6 +11922,9 @@ fn main() {
         // Apply deferred state transitions
         if let Some(new_state) = next_state {
             emulator_state = new_state;
+        }
+        if should_quit {
+            break;
         }
 
         // === Hybrid frame pacer: sleep coarse + spin-wait precise ===

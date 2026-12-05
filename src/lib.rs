@@ -11,6 +11,7 @@ pub mod file_browser;
 pub mod headless;
 pub mod input_mapping;
 pub mod joypad;
+pub mod macos_app;
 pub mod mapper;
 pub mod metaos;
 pub mod netplay;

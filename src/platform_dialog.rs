@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "macos"))]
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
@@ -64,59 +65,12 @@ pub fn pick_rom_folder(initial_dir: Option<&Path>) -> Option<PathBuf> {
 
 #[cfg(target_os = "macos")]
 fn pick_rom_file_platform(initial_dir: Option<&Path>) -> Option<PathBuf> {
-    let mut script = String::from(
-        "try\nPOSIX path of (choose file with prompt \"Select NES ROM\" of type {\"nes\"}",
-    );
-    if let Some(dir) = initial_dir.filter(|d| d.exists()) {
-        let escaped = dir
-            .to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"");
-        script.push_str(&format!(" default location (POSIX file \"{escaped}\")"));
-    }
-    script.push_str(")\non error number -128\nreturn \"\"\nend try");
-    let out = Command::new("osascript")
-        .arg("-e")
-        .arg(script)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let path_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if path_str.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(path_str))
-    }
+    crate::macos_app::macos_pick_rom_file(initial_dir)
 }
 
 #[cfg(target_os = "macos")]
 fn pick_rom_folder_platform(initial_dir: Option<&Path>) -> Option<PathBuf> {
-    let mut script =
-        String::from("try\nPOSIX path of (choose folder with prompt \"Select NES ROM Folder\"");
-    if let Some(dir) = initial_dir.filter(|d| d.exists()) {
-        let escaped = dir
-            .to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"");
-        script.push_str(&format!(" default location (POSIX file \"{escaped}\")"));
-    }
-    script.push_str(")\non error number -128\nreturn \"\"\nend try");
-    let out = Command::new("osascript")
-        .arg("-e")
-        .arg(script)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let path_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if path_str.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(path_str))
-    }
+    crate::macos_app::macos_pick_rom_folder(initial_dir)
 }
 
 #[cfg(target_os = "windows")]
