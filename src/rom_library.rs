@@ -69,6 +69,9 @@ impl Error for RomImportError {
 }
 
 pub fn default_rom_library_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("OXIDENES_LIBRARY_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
     config_dir().join("roms")
 }
 
@@ -218,6 +221,173 @@ fn create_file_symlink(_source: &Path, _target: &Path) -> io::Result<()> {
     ))
 }
 
+pub const NES_LINK_SUFFIX: &str = ".nes.link";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultLinkKind {
+    Symlink,
+    HardLink,
+    PointerFile,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PointerLinkPayload {
+    target: String,
+}
+
+pub fn is_nes_link_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            name.len() > NES_LINK_SUFFIX.len()
+                && name.to_ascii_lowercase().ends_with(NES_LINK_SUFFIX)
+        })
+}
+
+pub fn is_nes_or_link_file(path: &Path) -> bool {
+    is_nes_link_file(path)
+        || path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("nes"))
+}
+
+pub fn strip_nes_suffix(name: &str) -> &str {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(NES_LINK_SUFFIX) && name.len() > NES_LINK_SUFFIX.len() {
+        &name[..name.len() - NES_LINK_SUFFIX.len()]
+    } else if lower.ends_with(".nes") && name.len() > 4 {
+        &name[..name.len() - 4]
+    } else {
+        name
+    }
+}
+
+pub fn pointer_path_for_nes_target(target_nes_path: &Path) -> PathBuf {
+    if is_nes_link_file(target_nes_path) {
+        return target_nes_path.to_path_buf();
+    }
+    PathBuf::from(format!("{}.link", target_nes_path.display()))
+}
+
+pub fn write_pointer_link_file(pointer_path: &Path, target: &Path) -> io::Result<()> {
+    if let Some(parent) = pointer_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let payload = PointerLinkPayload {
+        target: target.to_string_lossy().to_string(),
+    };
+    let json = serde_json::to_string_pretty(&payload)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    fs::write(pointer_path, json)
+}
+
+pub fn read_pointer_link_target(pointer_path: &Path) -> io::Result<PathBuf> {
+    let raw = fs::read_to_string(pointer_path)?;
+    let target_str = if let Ok(payload) = serde_json::from_str::<PointerLinkPayload>(&raw) {
+        payload.target
+    } else {
+        raw.lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("empty .nes.link target in {}", pointer_path.display()),
+                )
+            })?
+            .to_string()
+    };
+    if target_str.trim().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("empty .nes.link target in {}", pointer_path.display()),
+        ));
+    }
+    let candidate = PathBuf::from(target_str);
+    if candidate.is_relative() {
+        if let Some(parent) = pointer_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            return Ok(parent.join(candidate));
+        }
+    }
+    Ok(candidate)
+}
+
+fn force_pointer_links_enabled() -> bool {
+    std::env::var_os("OXIDENES_FORCE_POINTER_LINKS")
+        .is_some_and(|v| !v.is_empty() && v != "0" && v != "false")
+}
+
+pub fn create_managed_rom_link(
+    source: &Path,
+    target_nes_path: &Path,
+) -> io::Result<(PathBuf, VaultLinkKind)> {
+    if let Some(parent) = target_nes_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    if force_pointer_links_enabled() {
+        let pointer_path = pointer_path_for_nes_target(target_nes_path);
+        write_pointer_link_file(&pointer_path, source)?;
+        return Ok((pointer_path, VaultLinkKind::PointerFile));
+    }
+
+    match create_file_symlink(source, target_nes_path) {
+        Ok(()) => Ok((target_nes_path.to_path_buf(), VaultLinkKind::Symlink)),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported
+            ) =>
+        {
+            if fs::hard_link(source, target_nes_path).is_ok() {
+                Ok((target_nes_path.to_path_buf(), VaultLinkKind::HardLink))
+            } else {
+                let pointer_path = pointer_path_for_nes_target(target_nes_path);
+                write_pointer_link_file(&pointer_path, source)?;
+                Ok((pointer_path, VaultLinkKind::PointerFile))
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub fn resolve_rom_target(path: &Path) -> Option<(PathBuf, bool)> {
+    if is_nes_link_file(path) {
+        if let Ok(target) = read_pointer_link_target(path) {
+            let broken = !target.is_file();
+            return Some((target, broken));
+        }
+        return Some((PathBuf::new(), true));
+    }
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() {
+        let raw_target = fs::read_link(path).ok()?;
+        let resolved = if raw_target.is_relative() {
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.join(&raw_target))
+                .unwrap_or(raw_target)
+        } else {
+            raw_target
+        };
+        let broken = !path.is_file();
+        return Some((resolved, broken));
+    }
+    None
+}
+
+pub fn read_rom_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    if is_nes_link_file(path) {
+        let target = read_pointer_link_target(path)?;
+        fs::read(target)
+    } else {
+        fs::read(path)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,5 +515,27 @@ mod tests {
         if let Some(root) = missing_source.parent() {
             let _ = fs::remove_dir_all(root);
         }
+    }
+
+    #[test]
+    fn pointer_link_file_round_trips_and_detects_missing_targets() {
+        let root = temp_dir("pointer_roundtrip");
+        let source = root.join("source_dir").join("alpha_quest.nes");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, b"NES\x1Atestpayload").unwrap();
+
+        let pointer = pointer_path_for_nes_target(&root.join("vault").join("alpha_quest.nes"));
+        assert!(is_nes_link_file(&pointer));
+        assert!(is_nes_or_link_file(&pointer));
+        assert_eq!(strip_nes_suffix("alpha_quest.nes.link"), "alpha_quest");
+        assert_eq!(strip_nes_suffix("BETA.NES"), "BETA");
+
+        write_pointer_link_file(&pointer, &source).unwrap();
+        assert_eq!(resolve_rom_target(&pointer), Some((source.clone(), false)));
+        assert_eq!(read_rom_bytes(&pointer).unwrap(), b"NES\x1Atestpayload");
+
+        fs::remove_file(&source).unwrap();
+        assert_eq!(resolve_rom_target(&pointer), Some((source, true)));
+        let _ = fs::remove_dir_all(root);
     }
 }

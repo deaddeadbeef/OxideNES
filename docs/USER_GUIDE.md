@@ -52,7 +52,8 @@ OxideNES maintains full feature parity across its Windows (Win32 / MSI) and macO
 
 | Feature | Windows (`oxidenes.exe` / `.msi`) | macOS (`OxideNES.app` / `.dmg`) |
 | --- | --- | --- |
-| Live window drag-and-drop (`.nes` & folder, Menu + Game) | Win32 `WM_DROPFILES` (`DragAcceptFiles`) | AppKit `NSDraggingDestination` on window & `MTKView` |
+| Live window drag-and-drop (`.nes`, `.nes.link` & folder, Menu + Game) | Win32 `WM_DROPFILES` (`DragAcceptFiles`) | AppKit `NSDraggingDestination` on window & `MTKView` |
+| Central ROM Vault (`~/.nes-emulator/roms`) | Symlink -> HardLink -> `.nes.link` fallback + `explorer.exe` reveal | APFS symlinks + Finder reveal (`Cmd+Shift+L`) |
 | Native file & folder open dialogs | WinForms `OpenFileDialog` / `FolderBrowserDialog` | AppKit `NSOpenPanel` (in-process) |
 | Desktop Menu Bar / Shell actions | Matching `Ctrl+*` shortcuts everywhere | Native AppKit Menu Bar + `Cmd+*` shortcuts |
 | Fullscreen display resolution & toggle | `GetSystemMetrics` + `F11` / `Alt+Enter` | `NSScreen` + `F11` / `Alt+Enter` / `Ctrl+Cmd+F` |
@@ -66,12 +67,12 @@ OxideNES maintains full feature parity across its Windows (Win32 / MSI) and macO
 OxideNES boots directly to the **MetaOS Home** screen without blocking on a folder setup screen. On Home you will find your pinned **Favorites**, **Recent** cartridges, and the 5-item launcher block:
 
 - **PLAY OXIDE RUNNER** — Launches the built-in synthetic NES test game immediately (or opens Cartridge Inspector when save states exist).
-- **ROM SHELF / SEARCH** — Recursively indexes `.nes` files across favorites, recents, `~/.nes-emulator/roms`, and the active ROM directory with live keyboard search (`Backspace` edits, letter/number typing filters live) and `Tab` to toggle favorites.
+- **ROM SHELF / SEARCH** — Combines the central `~/.nes-emulator/roms` vault and active/watched folders with live keyboard search (`Backspace` edits, letter/number typing filters live, or filter by `LINK`/`COPY`/`BROKEN`), `Tab` to toggle favorites, and `Del` to unlink a symlinked ROM directly while leaving the source `.nes` file untouched. Entries show provenance badges (`[B]` built-in, `[L]` symlink/pointer, `[C]` vault copy, `[!]` broken link).
 - **OPEN ROM FILE...** — Opens the OS-native file picker (`Ctrl+O` / `Cmd+O`), falling back to the CRT file browser if cancelled or unavailable.
-- **BROWSE FOLDERS** — Opens the folder navigator with `Tab` bookmark cycling across Home, Downloads, Desktop, `~/.nes-emulator/roms`, and your active ROM directory.
+- **BROWSE FOLDERS** — Opens the folder navigator with `Tab` bookmark cycling across Home, Downloads, Desktop, `~/.nes-emulator/roms`, and your active ROM directory. Press `L` on a file inside Browse Folders to link a single `.nes` cartridge into the vault.
 - **SETTINGS** — Audio, video/CRT filters, input remapping, and ROM Library management.
 
-Selecting a `.nes` file with saved slots or choosing it from **ROM Shelf** opens the **Cartridge Inspector**, displaying iNES/RomDB metadata (mapper, PRG/CHR sizes, mirroring, battery flag), a framed `64x60` thumbnail preview of the selected save slot (`.thumb`), and actions to **RESUME SAVE [SLOT N]** (cycle slots with Left/Right), **START FRESH**, **FAVORITE**, or **BACK**.
+Selecting a `.nes` file with saved slots or choosing it from **ROM Shelf** opens the **Cartridge Inspector**, displaying iNES/RomDB metadata (mapper, PRG/CHR sizes, mirroring, battery flag), link provenance (`SRC: SYMLINK -> ...`, `SRC: VAULT COPY`, or `BROKEN LINK`), a framed `64x60` thumbnail preview of the selected save slot (`.thumb`), and actions to **RESUME SAVE [SLOT N]** (cycle slots with Left/Right), **START FRESH**, **FAVORITE**, **UNLINK (KEEP ROM)** / **CONSOLIDATE COPY** (turns a symlink into a standalone vault copy), **HEAL LINK** / **REMOVE BROKEN LINK** (on broken links), or **DELETE COPY** (requires confirmation).
 
 | Action | Keyboard | Controller |
 | --- | --- | --- |
@@ -80,41 +81,49 @@ Selecting a `.nes` file with saved slots or choosing it from **ROM Shelf** opens
 | Go back | Backspace (Browser) / Escape | East/B button |
 | Open native ROM picker | Ctrl+O / Cmd+O | — |
 | Toggle Favorite | F (Home/Inspector/Browser) / Tab (ROM Shelf) | West/X button |
+| Unlink symlink / open Delete prompt | Del (ROM Shelf) | — |
 | Cycle folder bookmarks (Browse Folders) | Tab | Select |
 
-You can also launch a specific ROM directly:
+You can also launch a specific ROM directly (including symlinks and `.nes.link` pointers):
 
 ```bash
 oxidenes path/to/game.nes
 ```
 
-To manage ROM folders inside OxideNES, open **Settings > ROM Library**. The
-screen displays the fixed default library root and the currently active root.
-Available actions are:
+To manage ROM discovery and the `~/.nes-emulator/roms` vault inside OxideNES, open **Settings > ROM Library**. The screen displays the vault path, active folder, watched roots, and counts of linked / copied / broken entries.
 
 | Action | Result |
 | --- | --- |
-| Import Folder: Copy | Copies `.nes` files from the selected source folder into the fixed default library and makes it active |
-| Import Folder: Symlink | Creates file links in the fixed default library and makes it active |
+| Auto-Discover ROMs | Toggles automatic startup/periodic scanning of watched folders, `rom_directory`, Desktop, and user ROM folders |
+| Scan & Link ROMs Now | Validates headers (`NES\x1A`), deduplicates by CRC32, heals broken links if source files moved, and links new `.nes` files (`Ctrl+Shift+R` / `Cmd+Shift+R`) |
+| Add Watch Folder | Adds an extra source folder to watch during discovery scans (`Del` clears custom watch folders) |
+| Import Folder: Symlink | Creates links in the vault (OS symlink, hard link, or `.nes.link` fallback) and makes the vault active |
+| Import Folder: Copy | Copies `.nes` files from the selected source folder into the vault and makes the vault active |
+| Open Vault in OS | Reveals `~/.nes-emulator/roms` in Finder or File Explorer (`Ctrl+Shift+L` / `Cmd+Shift+L`) |
+| Clean Broken Links | Removes dangling vault symlinks whose target files no longer exist |
+| Restore Dismissed | Clears the `dismissed` flag in `.library_index.json` so previously unlinked ROMs can be discovered again |
 | Choose Active Folder | Uses the selected folder directly without copying or linking its files |
 
-In either import picker, navigate with the arrow keys and Enter, use Backspace
-to move to the parent folder, and press Tab to import the current folder. Escape
-cancels the import and returns to ROM Library settings. Existing target files
-are left untouched.
+Whenever you unlink a ROM via `Del` / `Unlink (Keep ROM)` or delete a managed symlink externally in Finder / File Explorer, OxideNES records its path and CRC32 as `dismissed` in `.library_index.json` so background scans never re-create deleted links behind your back. Adding a single file explicitly with `L` in Browse Folders clears its dismissal automatically.
 
-The equivalent command-line import is:
+In either import or folder picker, navigate with the arrow keys and Enter, use Backspace
+to move to the parent folder, and press Tab to select or import the current folder. Escape
+cancels and returns to ROM Library settings.
+
+The equivalent command-line tools are:
 
 ```bash
+oxidenes --discover-roms
+oxidenes --discover-roms path/to/rom-folder
+oxidenes --clean-broken-links
+oxidenes --restore-dismissed-roms
 oxidenes --import-roms path/to/rom-folder --import-mode copy
+oxidenes --import-roms path/to/rom-folder --import-mode symlink
 ```
 
-The import command copies only `.nes` files into `~/.nes-emulator/roms`, skips
-non-ROM entries, leaves existing target files untouched, and updates
-`config.json` so the built-in browser opens that default library. Use
-`--import-mode symlink` to leave ROM files in the source folder and create links
-in the default library instead. Symlink mode depends on the operating system's
-permissions for creating file links.
+On Windows without Developer Mode enabled, OxideNES automatically falls back from
+symlinks to same-volume hard links and finally to cross-platform `.nes.link` pointer
+files so every discovery and MetaOS vault feature works identically to macOS and Linux.
 
 ## Controls
 
@@ -138,7 +147,7 @@ Menu controls:
 | Confirm/open | Enter | South/A button or Start |
 | Back | Escape | East/B button |
 | Page | Page Up / Page Down | Left/right trigger |
-| Favorite selected ROM | F | West/X button |
+| Favorite / Remove selected ROM link | F (or Tab / Del on ROM Shelf) | West/X button |
 | Select current folder in setup | Tab | Select |
 
 Desktop & gameplay shortcuts (Windows `Ctrl` and macOS `Cmd` / Menu Bar):
@@ -150,6 +159,8 @@ Desktop & gameplay shortcuts (Windows `Ctrl` and macOS `Cmd` / Menu Bar):
 | Ctrl+Shift+O / Cmd+Shift+O | Open ROM folder via native picker |
 | Ctrl+T / Cmd+T | Launch `OXIDE RUNNER` |
 | Ctrl+L / Cmd+L | Open ROM Shelf / Search |
+| Ctrl+Shift+L / Cmd+Shift+L | Show ROM Library Folder in Explorer / Finder |
+| Ctrl+Shift+R / Cmd+Shift+R | Scan & Link ROMs into Library |
 | Ctrl+W / Cmd+W | Return to MetaOS Home (auto-saves SRAM) |
 | Ctrl+P / Cmd+P | Toggle Pause / Resume |
 | Ctrl+R / Cmd+R / F7 | Reset loaded game |
@@ -185,7 +196,8 @@ Important files and folders:
 
 | Path under base directory | Purpose |
 | --- | --- |
-| `config.json` | Settings, input bindings, recent games, favorites, selected ROM directory |
+| `config.json` | Settings, input bindings, recent games, favorites, selected & watched ROM folders, `auto_discover_roms` |
+| `roms/` | Central ROM vault storing copies, OS symlinks, `.nes.link` pointers, and `.library_index.json` (CRC32 + dismissal index) |
 | `romdb.json` | Optional user ROM metadata overrides |
 | `saves/` | Save states, thumbnails, and battery-backed SRAM files |
 | `screenshots/` | PNG screenshots saved with F8 |
@@ -195,16 +207,24 @@ Important files and folders:
 
 ## Headless CLI Automation
 
-Run OxideNES without opening a GUI window for automated validation and screenshot capture:
+Run OxideNES without opening a GUI window for automated validation, library discovery, and screenshot capture:
 
 ```bash
 oxidenes --headless --diagnostic-rom --frames 20 --render-mode both \
   --screenshot out/final.png --report-json out/report.json
+
+# Scan configured/user folders and link discovered .nes files into ~/.nes-emulator/roms
+oxidenes --discover-roms
+oxidenes --discover-roms path/to/rom-folder
+
+# Clean dangling links or clear dismissal markers so unlinked ROMs can be linked again
+oxidenes --clean-broken-links
+oxidenes --restore-dismissed-roms
 ```
 
-Useful options include `--test-game`, `--export-test-rom`, `--headless-menu`, `--input-script`, `--input-script-file`, `--screenshot-dir`, `--screenshot-frames`, `--screenshot-every`, `--watch-ram`, `--load-state-in`, `--save-state-out`, and `--sram-path`. Run `oxidenes --help` for the complete flag reference or read [TEST_GAME_CARTRIDGE.md](TEST_GAME_CARTRIDGE.md) for the built-in test cartridge guide.
+Useful options include `--test-game`, `--export-test-rom`, `--headless-menu`, `--input-script`, `--input-script-file`, `--screenshot-dir`, `--screenshot-frames`, `--screenshot-every`, `--watch-ram`, `--load-state-in`, `--save-state-out`, and `--sram-path`. Both interactive and `--headless` modes accept `.nes` symlinks and `.nes.link` pointers directly. Run `oxidenes --help` for the complete flag reference or read [TEST_GAME_CARTRIDGE.md](TEST_GAME_CARTRIDGE.md) for the built-in test cartridge guide.
 
-Save-state and SRAM filenames are based on the loaded ROM file stem. If you rename or move a ROM, old saves may not appear until the file stem matches again.
+Save-state and SRAM filenames are based on the canonical ROM file stem (resolving through vault symlinks so healing or moving a target preserves save slots).
 
 ## ROM Metadata
 
@@ -214,11 +234,11 @@ User metadata overrides live in `romdb.json` and are keyed by CRC. Keep entries 
 
 ### Changing Or Resetting The Active ROM Folder
 
-Open **Settings > ROM Library** and choose **Choose Active Folder** to pick a folder via your OS file dialog or fallback browser, or pass `--import-roms` from the command line. Inside **Browse Folders**, press `Tab` to cycle across bookmarked ROM locations.
+Open **Settings > ROM Library** to toggle **Auto-Discover ROMs**, trigger **Scan & Link ROMs Now**, add watch folders via **Add Watch Folder** (`Del` clears extra watch folders), or choose **Choose Active Folder** to pick a folder via your OS file dialog or fallback browser. Inside **Browse Folders**, press `Tab` to cycle across bookmarked ROM locations.
 
-### No ROMs Appear In The Browser Or ROM Shelf
+### No ROMs Appear Or A Moved ROM Shows `[!]` BROKEN
 
-Both **Browse Folders** and **ROM Shelf / Search** index `.nes` files (ROM Shelf scans subfolders recursively and always lists the built-in `OXIDE RUNNER`). Confirm your active ROM directory contains `.nes` files and clear any active search filter with `Backspace`.
+Both **Browse Folders** and **ROM Shelf / Search** index `.nes` files and `.nes.link` pointers (ROM Shelf scans the `~/.nes-emulator/roms` vault and active folder recursively, and always lists `OXIDE RUNNER`). If a source `.nes` file moved to another watched folder, press **Scan & Link ROMs Now** (`Ctrl+Shift+R` / `Cmd+Shift+R`) or open **HEAL LINK** in Cartridge Inspector to relink automatically while keeping your saves intact. If a ROM was previously unlinked (`dismissed` in `.library_index.json`), select **Restore Dismissed** in Settings or run `oxidenes --restore-dismissed-roms`. Clear any active ROM Shelf search filter with `Backspace`.
 
 ### Audio Does Not Play On Linux
 
