@@ -87,6 +87,10 @@ pub struct EmulatorConfig {
     pub favorite_games: Vec<String>,
     #[serde(default)]
     pub rom_directory: Option<String>,
+    #[serde(default)]
+    pub auto_discover_roms: bool,
+    #[serde(default)]
+    pub watch_directories: Vec<String>,
 }
 
 impl Default for KeyBindings {
@@ -175,6 +179,8 @@ impl Default for EmulatorConfig {
             check_for_updates: true,
             favorite_games: Vec::new(),
             rom_directory: None,
+            auto_discover_roms: false,
+            watch_directories: Vec::new(),
         }
     }
 }
@@ -362,6 +368,38 @@ mod tests {
 
         assert_eq!(cfg.config_version, 3);
         assert!(path.exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn discovery_fields_default_on_old_json_and_round_trip() {
+        let path = temp_config_path("discovery_roundtrip");
+        let dir = path.parent().expect("config dir").to_path_buf();
+        fs::create_dir_all(&dir).unwrap();
+
+        let legacy_json = r#"{
+            "recent_games": [],
+            "crt_enabled": true,
+            "barrel_distortion": false,
+            "audio_volume": 80,
+            "config_version": 3
+        }"#;
+        fs::write(&path, legacy_json).unwrap();
+        let loaded = load_config_from_path(&path);
+        assert!(!loaded.auto_discover_roms);
+        assert!(loaded.watch_directories.is_empty());
+
+        let mut updated = loaded;
+        updated.auto_discover_roms = true;
+        updated.watch_directories = vec!["/tmp/homebrew".to_string()];
+        save_config_to_path(&updated, &path);
+
+        let reloaded = load_config_from_path(&path);
+        assert!(reloaded.auto_discover_roms);
+        assert_eq!(
+            reloaded.watch_directories,
+            vec!["/tmp/homebrew".to_string()]
+        );
         let _ = fs::remove_dir_all(dir);
     }
 }

@@ -27,6 +27,8 @@ enum {
     OXIDE_ACTION_TOGGLE_FULLSCREEN = 10,
     OXIDE_ACTION_QUIT_APP = 11,
     OXIDE_ACTION_TOGGLE_HELP = 12,
+    OXIDE_ACTION_SCAN_LIBRARY = 13,
+    OXIDE_ACTION_REVEAL_LIBRARY = 14,
 };
 
 static pthread_mutex_t g_queue_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -89,7 +91,7 @@ static bool is_supported_drop_url(NSURL *url) {
         return true;
     }
     NSString *ext = [[path pathExtension] lowercaseString];
-    return [ext isEqualToString:@"nes"];
+    return [ext isEqualToString:@"nes"] || [[path lowercaseString] hasSuffix:@".nes.link"];
 }
 
 static NSDragOperation oxidenes_dragging_entered(id self, SEL _cmd, id<NSDraggingInfo> sender) {
@@ -308,6 +310,16 @@ void oxidenes_macos_init_after_window(const char *version_utf8) {
             @"Play OXIDE RUNNER", @"t", NSEventModifierFlagCommand, OXIDE_ACTION_PLAY_OXIDE_RUNNER)];
         [fileMenu addItem:make_action_item(
             @"ROM Shelf / Search", @"l", NSEventModifierFlagCommand, OXIDE_ACTION_OPEN_ROM_SHELF)];
+        [fileMenu addItem:make_action_item(
+            @"Scan & Link ROMs",
+            @"R",
+            (NSEventModifierFlagCommand | NSEventModifierFlagShift),
+            OXIDE_ACTION_SCAN_LIBRARY)];
+        [fileMenu addItem:make_action_item(
+            @"Show ROM Library Folder",
+            @"L",
+            (NSEventModifierFlagCommand | NSEventModifierFlagShift),
+            OXIDE_ACTION_REVEAL_LIBRARY)];
         [fileMenu addItem:[NSMenuItem separatorItem]];
         [fileMenu addItem:make_action_item(
             @"Close ROM to MetaOS", @"w", NSEventModifierFlagCommand, OXIDE_ACTION_CLOSE_TO_METAOS)];
@@ -535,6 +547,23 @@ bool oxidenes_macos_open_url(const char *url_utf8) {
             return false;
         }
         NSURL *url = [NSURL URLWithString:str];
+        if (!url) {
+            return false;
+        }
+        return [[NSWorkspace sharedWorkspace] openURL:url] ? true : false;
+    }
+}
+
+bool oxidenes_macos_reveal_folder(const char *path_utf8) {
+    if (!path_utf8 || path_utf8[0] == '\0') {
+        return false;
+    }
+    @autoreleasepool {
+        NSString *str = [NSString stringWithUTF8String:path_utf8];
+        if (!str) {
+            return false;
+        }
+        NSURL *url = [NSURL fileURLWithPath:str isDirectory:YES];
         if (!url) {
             return false;
         }

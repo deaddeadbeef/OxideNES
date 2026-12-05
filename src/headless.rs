@@ -47,6 +47,7 @@ pub enum HeadlessMenuEvent {
     PageDown,
     Favorite,
     Select,
+    Delete,
     OpenDialog,
     TypeText(String),
 }
@@ -237,6 +238,7 @@ fn parse_actions(actions_raw: &str) -> Result<HeadlessFrameInput, String> {
                 "pgdn" | "pagedown" => HeadlessMenuEvent::PageDown,
                 "fav" | "favorite" | "f" => HeadlessMenuEvent::Favorite,
                 "tab" | "select" | "sel" => HeadlessMenuEvent::Select,
+                "del" | "delete" => HeadlessMenuEvent::Delete,
                 "open" | "opendialog" => HeadlessMenuEvent::OpenDialog,
                 other => return Err(format!("unknown menu action 'menu:{other}'")),
             };

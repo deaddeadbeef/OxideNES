@@ -67,5 +67,11 @@
             </dict>
         </dict>
     </array>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>OxideNES scans this folder when Auto-Discover is enabled to link your personal .nes homebrew and cartridge backups into the ROM Library.</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>OxideNES scans this folder when Auto-Discover is enabled to link your personal .nes homebrew and cartridge backups into the ROM Library.</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>OxideNES scans this folder when Auto-Discover is enabled to link your personal .nes homebrew and cartridge backups into the ROM Library.</string>
 </dict>
 </plist>

@@ -20,6 +20,7 @@ pub mod png;
 pub mod ppu;
 pub mod recording;
 pub mod rendering;
+pub mod rom_discovery;
 pub mod rom_library;
 pub mod romdb;
 pub mod scripting;

@@ -5,7 +5,11 @@ use std::path::{Path, PathBuf};
 
 use crate::config::EmulatorConfig;
 use crate::file_browser::home_dir;
-use crate::rom_library::default_rom_library_dir;
+use crate::rom_discovery::{is_path_inside_library, LibraryIndex};
+use crate::rom_library::{
+    default_rom_library_dir, is_nes_link_file, is_nes_or_link_file, read_rom_bytes,
+    resolve_rom_target, strip_nes_suffix,
+};
 use crate::romdb::RomDatabase;
 use crate::test_game::{
     build_test_game_rom, is_builtin_test_game_path, TEST_GAME_FILE_STEM, TEST_GAME_TITLE,
@@ -14,6 +18,14 @@ use crate::test_game::{
 
 pub const MAX_SHELF_SCAN_DEPTH: usize = 4;
 pub const MAX_SHELF_SCAN_ENTRIES: usize = 2000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RomProvenance {
+    Builtin,
+    Symlink { target: PathBuf, broken: bool },
+    VaultCopy,
+    ExternalFile,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InesSummary {
@@ -32,6 +44,8 @@ pub struct ShelfEntry {
     pub is_builtin: bool,
     pub is_favorite: bool,
     pub is_recent: bool,
+    pub provenance: RomProvenance,
+    pub is_broken_link: bool,
     pub existing_slots: Vec<u8>,
     pub mapper: Option<u16>,
     pub mirroring: Option<String>,
@@ -47,6 +61,8 @@ pub struct CartridgeInspectorInfo {
     pub file_name: String,
     pub is_builtin: bool,
     pub is_favorite: bool,
+    pub provenance: RomProvenance,
+    pub is_broken_link: bool,
     pub mapper: Option<u16>,
     pub mirroring: String,
     pub prg_kb: usize,
@@ -56,8 +72,30 @@ pub struct CartridgeInspectorInfo {
     pub existing_slots: Vec<u8>,
 }
 
+pub fn classify_rom_provenance(rom_path: &str, library_dir: &Path) -> RomProvenance {
+    if is_builtin_test_game_path(rom_path) {
+        return RomProvenance::Builtin;
+    }
+    let p = Path::new(rom_path);
+    if let Some((target, broken)) = resolve_rom_target(p) {
+        return RomProvenance::Symlink { target, broken };
+    }
+    if is_path_inside_library(p, library_dir) {
+        RomProvenance::VaultCopy
+    } else {
+        RomProvenance::ExternalFile
+    }
+}
+
 pub fn is_valid_rom_reference(path: &str) -> bool {
-    is_builtin_test_game_path(path) || Path::new(path).exists()
+    if is_builtin_test_game_path(path) {
+        return true;
+    }
+    let p = Path::new(path);
+    if is_nes_link_file(p) {
+        return resolve_rom_target(p).is_some_and(|(_, broken)| !broken);
+    }
+    p.is_file()
 }
 
 pub fn rom_save_stem(rom_path: &str) -> Option<String> {
@@ -65,9 +103,17 @@ pub fn rom_save_stem(rom_path: &str) -> Option<String> {
         Some(TEST_GAME_FILE_STEM.to_string())
     } else {
         Path::new(rom_path)
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(strip_nes_suffix)
+            .map(ToString::to_string)
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                Path::new(rom_path)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .filter(|s| !s.is_empty())
+            })
     }
 }
 
@@ -80,7 +126,7 @@ pub fn rom_display_label(rom_path: &str) -> String {
             .map(|f| f.to_string_lossy().to_string())
             .unwrap_or_else(|| rom_path.to_string());
         let upper = filename.to_uppercase();
-        upper.strip_suffix(".NES").unwrap_or(&upper).to_string()
+        strip_nes_suffix(&upper).to_string()
     }
 }
 
@@ -152,7 +198,12 @@ pub fn parse_ines_header(header: &[u8]) -> Option<InesSummary> {
 }
 
 fn read_ines_header_from_file(path: &Path) -> Option<InesSummary> {
-    let mut file = File::open(path).ok()?;
+    let actual = if is_nes_link_file(path) {
+        crate::rom_library::read_pointer_link_target(path).ok()?
+    } else {
+        path.to_path_buf()
+    };
+    let mut file = File::open(actual).ok()?;
     let mut buf = [0u8; 16];
     if file.read_exact(&mut buf).is_err() {
         return None;
@@ -164,8 +215,17 @@ fn canonical_dedup_key(path: &str) -> String {
     if is_builtin_test_game_path(path) {
         return TEST_GAME_VIRTUAL_PATH.to_string();
     }
-    fs::canonicalize(path)
-        .map(|p| p.to_string_lossy().to_string())
+    let p = Path::new(path);
+    if let Some((target, broken)) = resolve_rom_target(p) {
+        if !broken && !target.as_os_str().is_empty() {
+            return fs::canonicalize(&target)
+                .map(|t| t.to_string_lossy().to_string())
+                .unwrap_or_else(|_| target.to_string_lossy().to_string());
+        }
+        return format!("broken:{path}");
+    }
+    fs::canonicalize(p)
+        .map(|cp| cp.to_string_lossy().to_string())
         .unwrap_or_else(|_| path.to_string())
 }
 
@@ -195,10 +255,7 @@ fn collect_nes_files_recursive(
         }
         if path.is_dir() {
             subdirs.push(path);
-        } else if path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("nes"))
-        {
+        } else if is_nes_or_link_file(&path) {
             files.push(path);
         }
     }
@@ -227,24 +284,41 @@ pub fn scan_rom_shelf(
 ) -> Vec<ShelfEntry> {
     let mut entries = Vec::new();
     let mut seen_keys = HashSet::new();
+    let default_lib = default_rom_library_dir();
+    let library_index = LibraryIndex::load(&default_lib);
 
-    let mut push_candidate = |raw_path: String| {
-        if !is_valid_rom_reference(&raw_path) {
+    let fav_keys: HashSet<String> = config
+        .favorite_games
+        .iter()
+        .map(|p| canonical_dedup_key(p))
+        .collect();
+    let recent_keys: HashSet<String> = config
+        .recent_games
+        .iter()
+        .map(|p| canonical_dedup_key(p))
+        .collect();
+
+    let mut push_candidate = |raw_path: String, allow_broken: bool| {
+        let provenance = classify_rom_provenance(&raw_path, &default_lib);
+        let is_broken_link = matches!(provenance, RomProvenance::Symlink { broken: true, .. });
+        if !is_valid_rom_reference(&raw_path) && !(allow_broken && is_broken_link) {
             return;
         }
         let key = canonical_dedup_key(&raw_path);
-        if !seen_keys.insert(key) {
+        if !seen_keys.insert(key.clone()) {
             return;
         }
         let is_builtin = is_builtin_test_game_path(&raw_path);
-        let is_favorite = config
-            .favorite_games
-            .iter()
-            .any(|p| p == &raw_path || (is_builtin && is_builtin_test_game_path(p)));
-        let is_recent = config
-            .recent_games
-            .iter()
-            .any(|p| p == &raw_path || (is_builtin && is_builtin_test_game_path(p)));
+        let is_favorite = fav_keys.contains(&key)
+            || config
+                .favorite_games
+                .iter()
+                .any(|p| p == &raw_path || (is_builtin && is_builtin_test_game_path(p)));
+        let is_recent = recent_keys.contains(&key)
+            || config
+                .recent_games
+                .iter()
+                .any(|p| p == &raw_path || (is_builtin && is_builtin_test_game_path(p)));
         let existing_slots = discover_save_slots(saves_dir, &raw_path);
 
         if is_builtin {
@@ -256,6 +330,8 @@ pub fn scan_rom_shelf(
                 is_builtin: true,
                 is_favorite,
                 is_recent,
+                provenance: RomProvenance::Builtin,
+                is_broken_link: false,
                 existing_slots,
                 mapper: summary.as_ref().map(|s| s.mapper),
                 mirroring: summary.as_ref().map(|s| s.mirroring.clone()),
@@ -272,23 +348,34 @@ pub fn scan_rom_shelf(
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| raw_path.clone());
         let mut display_title = rom_display_label(&raw_path);
-        let mut summary = read_ines_header_from_file(p);
+        let mut summary = if is_broken_link {
+            None
+        } else {
+            read_ines_header_from_file(p)
+        };
 
         // Quick CRC title lookup for small/typical NES cartridges (<= 2 MB)
-        if let Ok(meta) = fs::metadata(p) {
-            if meta.len() > 16 && meta.len() <= 2 * 1024 * 1024 {
-                if let Ok(bytes) = fs::read(p) {
-                    if summary.is_none() {
-                        summary = parse_ines_header(&bytes);
-                    }
-                    let payload = if bytes.len() > 16 && &bytes[0..4] == b"NES\x1A" {
-                        &bytes[16..]
-                    } else {
-                        &bytes[..]
-                    };
-                    let crc = crc32fast::hash(payload);
-                    if let Some(db_entry) = romdb.lookup(crc) {
-                        display_title = db_entry.title.to_uppercase();
+        if !is_broken_link {
+            let target_path = if is_nes_link_file(p) {
+                crate::rom_library::read_pointer_link_target(p).unwrap_or_else(|_| p.to_path_buf())
+            } else {
+                p.to_path_buf()
+            };
+            if let Ok(meta) = fs::metadata(&target_path) {
+                if meta.len() > 16 && meta.len() <= 2 * 1024 * 1024 {
+                    if let Ok(bytes) = read_rom_bytes(p) {
+                        if summary.is_none() {
+                            summary = parse_ines_header(&bytes);
+                        }
+                        let payload = if bytes.len() > 16 && &bytes[0..4] == b"NES\x1A" {
+                            &bytes[16..]
+                        } else {
+                            &bytes[..]
+                        };
+                        let crc = crc32fast::hash(payload);
+                        if let Some(db_entry) = romdb.lookup(crc) {
+                            display_title = db_entry.title.to_uppercase();
+                        }
                     }
                 }
             }
@@ -301,6 +388,8 @@ pub fn scan_rom_shelf(
             is_builtin: false,
             is_favorite,
             is_recent,
+            provenance,
+            is_broken_link,
             existing_slots,
             mapper: summary.as_ref().map(|s| s.mapper),
             mirroring: summary.as_ref().map(|s| s.mirroring.clone()),
@@ -311,25 +400,49 @@ pub fn scan_rom_shelf(
     };
 
     // Always include built-in test cartridge
-    push_candidate(TEST_GAME_VIRTUAL_PATH.to_string());
+    push_candidate(TEST_GAME_VIRTUAL_PATH.to_string(), false);
+
+    // Prioritize central ROM vault (~/.nes-emulator/roms), including broken links so users can clean/heal them
+    let mut visited_dirs = HashSet::new();
+    let mut vault_files = Vec::new();
+    collect_nes_files_recursive(&default_lib, 0, &mut visited_dirs, &mut vault_files);
+    for path in vault_files {
+        push_candidate(path.to_string_lossy().to_string(), true);
+    }
 
     for fav in &config.favorite_games {
-        push_candidate(fav.clone());
+        push_candidate(fav.clone(), false);
     }
     for rec in &config.recent_games {
-        push_candidate(rec.clone());
+        if library_index.is_source_dismissed(Path::new(rec), None) {
+            continue;
+        }
+        push_candidate(rec.clone(), false);
     }
 
-    let mut visited_dirs = HashSet::new();
-    let mut found_files = Vec::new();
+    let mut found_external = Vec::new();
     if let Some(ref rom_dir) = config.rom_directory {
-        collect_nes_files_recursive(Path::new(rom_dir), 0, &mut visited_dirs, &mut found_files);
+        collect_nes_files_recursive(
+            Path::new(rom_dir),
+            0,
+            &mut visited_dirs,
+            &mut found_external,
+        );
     }
-    let default_lib = default_rom_library_dir();
-    collect_nes_files_recursive(&default_lib, 0, &mut visited_dirs, &mut found_files);
+    for watch_dir in &config.watch_directories {
+        collect_nes_files_recursive(
+            Path::new(watch_dir),
+            0,
+            &mut visited_dirs,
+            &mut found_external,
+        );
+    }
 
-    for path in found_files {
-        push_candidate(path.to_string_lossy().to_string());
+    for path in found_external {
+        if library_index.is_source_dismissed(&path, None) {
+            continue;
+        }
+        push_candidate(path.to_string_lossy().to_string(), false);
     }
 
     entries.sort_by(|a, b| {
@@ -375,13 +488,20 @@ pub fn filter_shelf_entries(entries: &[ShelfEntry], query: &str) -> Vec<usize> {
             } else {
                 "SAVE"
             };
+            let link_tag = match &entry.provenance {
+                RomProvenance::Symlink { broken: true, .. } => "LINK SYMLINK BROKEN MISSING",
+                RomProvenance::Symlink { broken: false, .. } => "LINK SYMLINK",
+                RomProvenance::VaultCopy => "VAULT COPY",
+                _ => "",
+            };
             let haystack = format!(
-                "{} {} {} {} {}",
+                "{} {} {} {} {} {}",
                 entry.display_title.to_ascii_uppercase(),
                 entry.file_name.to_ascii_uppercase(),
                 mapper_tag,
                 builtin_tag,
-                save_tag
+                save_tag,
+                link_tag
             );
             terms
                 .iter()
@@ -399,10 +519,50 @@ impl CartridgeInspectorInfo {
         saves_dir: &Path,
     ) -> Result<Self, String> {
         let is_builtin = is_builtin_test_game_path(rom_path);
+        let default_lib = default_rom_library_dir();
+        let provenance = classify_rom_provenance(rom_path, &default_lib);
+        let is_broken_link = matches!(provenance, RomProvenance::Symlink { broken: true, .. });
+
+        let file_name = if is_builtin {
+            "OXIDE_RUNNER [BUILT-IN]".to_string()
+        } else {
+            Path::new(rom_path)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| rom_path.to_string())
+        };
+        let key = canonical_dedup_key(rom_path);
+        let is_favorite = config.favorite_games.iter().any(|p| {
+            p == rom_path
+                || (is_builtin && is_builtin_test_game_path(p))
+                || canonical_dedup_key(p) == key
+        });
+        let existing_slots = discover_save_slots(saves_dir, rom_path);
+
+        if is_broken_link {
+            return Ok(Self {
+                path: rom_path.to_string(),
+                display_title: rom_display_label(rom_path),
+                file_name,
+                is_builtin: false,
+                is_favorite,
+                provenance,
+                is_broken_link: true,
+                mapper: None,
+                mirroring: "MISSING".to_string(),
+                prg_kb: 0,
+                chr_kb: 0,
+                has_battery: false,
+                region: None,
+                existing_slots,
+            });
+        }
+
         let bytes = if is_builtin {
             build_test_game_rom()
         } else {
-            fs::read(rom_path).map_err(|e| format!("failed to read ROM '{rom_path}': {e}"))?
+            read_rom_bytes(Path::new(rom_path))
+                .map_err(|e| format!("failed to read ROM '{rom_path}': {e}"))?
         };
         let header = parse_ines_header(&bytes);
         let payload = if bytes.len() > 16 && &bytes[0..4] == b"NES\x1A" {
@@ -414,14 +574,6 @@ impl CartridgeInspectorInfo {
             .then(|| romdb.lookup(crc32fast::hash(payload)))
             .flatten();
 
-        let file_name = if is_builtin {
-            "OXIDE_RUNNER [BUILT-IN]".to_string()
-        } else {
-            Path::new(rom_path)
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| rom_path.to_string())
-        };
         let display_title = if is_builtin {
             TEST_GAME_TITLE.to_string()
         } else if let Some(entry) = db_entry {
@@ -454,11 +606,6 @@ impl CartridgeInspectorInfo {
         } else {
             db_entry.map(|e| e.region.to_uppercase())
         };
-        let is_favorite = config
-            .favorite_games
-            .iter()
-            .any(|p| p == rom_path || (is_builtin && is_builtin_test_game_path(p)));
-        let existing_slots = discover_save_slots(saves_dir, rom_path);
 
         Ok(Self {
             path: if is_builtin {
@@ -470,6 +617,8 @@ impl CartridgeInspectorInfo {
             file_name,
             is_builtin,
             is_favorite,
+            provenance,
+            is_broken_link: false,
             mapper,
             mirroring,
             prg_kb,
@@ -495,10 +644,13 @@ pub fn discover_folder_bookmarks(config: &EmulatorConfig) -> Vec<(String, PathBu
         }
     };
 
+    try_push("LIBRARY", default_rom_library_dir());
     if let Some(ref configured) = config.rom_directory {
         try_push("ROM DIR", PathBuf::from(configured));
     }
-    try_push("LIBRARY", default_rom_library_dir());
+    for watched in &config.watch_directories {
+        try_push("WATCHED", PathBuf::from(watched));
+    }
     let home = home_dir();
     try_push("DOWNLOADS", home.join("Downloads"));
     try_push("DESKTOP", home.join("Desktop"));

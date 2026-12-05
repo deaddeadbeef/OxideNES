@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +18,8 @@ pub enum DesktopMenuAction {
     ToggleFullscreen = 10,
     QuitApp = 11,
     ToggleHelp = 12,
+    ScanRomLibrary = 13,
+    RevealRomLibrary = 14,
 }
 
 impl DesktopMenuAction {
@@ -34,6 +37,8 @@ impl DesktopMenuAction {
             10 => Some(Self::ToggleFullscreen),
             11 => Some(Self::QuitApp),
             12 => Some(Self::ToggleHelp),
+            13 => Some(Self::ScanRomLibrary),
+            14 => Some(Self::RevealRomLibrary),
             _ => None,
         }
     }
@@ -84,6 +89,7 @@ mod imp {
         ) -> bool;
         fn oxidenes_macos_primary_screen_size(out_w: *mut u32, out_h: *mut u32) -> bool;
         fn oxidenes_macos_open_url(url_utf8: *const c_char) -> bool;
+        fn oxidenes_macos_reveal_folder(path_utf8: *const c_char) -> bool;
     }
 
     pub fn init_platform_app(version: &str) {
@@ -140,6 +146,14 @@ mod imp {
     pub fn open_external_url_platform(url: &str) -> bool {
         if let Ok(c_url) = CString::new(url) {
             unsafe { oxidenes_macos_open_url(c_url.as_ptr()) }
+        } else {
+            false
+        }
+    }
+
+    pub fn reveal_folder_platform(path: &Path) -> bool {
+        if let Ok(c_path) = CString::new(path.to_string_lossy().as_ref()) {
+            unsafe { oxidenes_macos_reveal_folder(c_path.as_ptr()) }
         } else {
             false
         }
@@ -253,12 +267,7 @@ mod imp {
                     if written > 0 {
                         buf.truncate(written as usize);
                         let path = PathBuf::from(OsString::from_wide(&buf));
-                        let is_nes = path
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .map(|e| e.eq_ignore_ascii_case("nes"))
-                            .unwrap_or(false);
-                        if path.is_dir() || is_nes {
+                        if path.is_dir() || crate::rom_library::is_nes_or_link_file(&path) {
                             crate::platform_dialog::enqueue_open_path(path);
                         }
                     }
@@ -318,12 +327,20 @@ mod imp {
             .spawn()
             .is_ok()
     }
+
+    pub fn reveal_folder_platform(path: &super::Path) -> bool {
+        std::process::Command::new("explorer.exe")
+            .arg(path)
+            .spawn()
+            .is_ok()
+    }
 }
 
 #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 mod imp {
     use super::DesktopMenuAction;
     use std::ffi::c_void;
+    use std::path::Path;
 
     pub fn init_platform_app(_version: &str) {}
 
@@ -338,6 +355,18 @@ mod imp {
     pub fn open_external_url_platform(url: &str) -> bool {
         std::process::Command::new("xdg-open")
             .arg(url)
+            .spawn()
+            .is_ok()
+    }
+
+    pub fn reveal_folder_platform(path: &Path) -> bool {
+        let has_gui = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        if !has_gui {
+            return false;
+        }
+        std::process::Command::new("xdg-open")
+            .arg(path)
             .spawn()
             .is_ok()
     }
@@ -374,6 +403,14 @@ pub fn open_external_url(url: &str) -> bool {
     imp::open_external_url_platform(url)
 }
 
+pub fn reveal_local_folder(path: &Path) -> bool {
+    let _ = std::fs::create_dir_all(path);
+    if let Some(log_path) = std::env::var_os("OXIDENES_MOCK_REVEAL_LOG").filter(|v| !v.is_empty()) {
+        return std::fs::write(log_path, path.to_string_lossy().as_bytes()).is_ok();
+    }
+    imp::reveal_folder_platform(path)
+}
+
 #[cfg(target_os = "macos")]
 pub fn macos_pick_rom_file(initial_dir: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
     imp::macos_pick_rom_file(initial_dir)
@@ -399,15 +436,27 @@ mod tests {
             DesktopMenuAction::from_tag(10),
             Some(DesktopMenuAction::ToggleFullscreen)
         );
+        assert_eq!(
+            DesktopMenuAction::from_tag(13),
+            Some(DesktopMenuAction::ScanRomLibrary)
+        );
+        assert_eq!(
+            DesktopMenuAction::from_tag(14),
+            Some(DesktopMenuAction::RevealRomLibrary)
+        );
         assert_eq!(DesktopMenuAction::from_tag(999), None);
 
         enqueue_desktop_action(DesktopMenuAction::PlayOxideRunner);
         enqueue_desktop_action(DesktopMenuAction::OpenRomShelf);
+        enqueue_desktop_action(DesktopMenuAction::ScanRomLibrary);
+        enqueue_desktop_action(DesktopMenuAction::RevealRomLibrary);
         assert_eq!(
             poll_platform_events(),
             vec![
                 DesktopMenuAction::PlayOxideRunner,
-                DesktopMenuAction::OpenRomShelf
+                DesktopMenuAction::OpenRomShelf,
+                DesktopMenuAction::ScanRomLibrary,
+                DesktopMenuAction::RevealRomLibrary,
             ]
         );
         assert!(poll_platform_events().is_empty());
