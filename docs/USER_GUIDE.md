@@ -162,7 +162,7 @@ oxidenes --headless --diagnostic-rom --frames 20 --render-mode both \
   --screenshot out/final.png --report-json out/report.json
 ```
 
-Useful options include `--headless-menu`, `--input-script`, `--input-script-file`, `--screenshot-dir`, `--screenshot-frames`, `--screenshot-every`, `--watch-ram`, `--load-state-in`, `--save-state-out`, and `--sram-path`. Run `oxidenes --help` for the complete flag reference.
+Useful options include `--test-game`, `--export-test-rom`, `--headless-menu`, `--input-script`, `--input-script-file`, `--screenshot-dir`, `--screenshot-frames`, `--screenshot-every`, `--watch-ram`, `--load-state-in`, `--save-state-out`, and `--sram-path`. Run `oxidenes --help` for the complete flag reference or read [TEST_GAME_CARTRIDGE.md](TEST_GAME_CARTRIDGE.md) for the built-in test cartridge guide.
 
 Save-state and SRAM filenames are based on the loaded ROM file stem. If you rename or move a ROM, old saves may not appear until the file stem matches again.
 
