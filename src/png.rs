@@ -317,7 +317,7 @@ mod tests {
 
     #[test]
     fn multi_deflate_block_nes_and_cabinet_sizes_round_trip() {
-        for (w, h) in [(256usize, 240usize), (1240usize, 994usize)] {
+        for (w, h) in [(256usize, 240usize), (1092usize, 880usize)] {
             let pixels: Vec<u32> = (0..w * h)
                 .map(|i| {
                     let r = ((i * 7) % 251) as u32;

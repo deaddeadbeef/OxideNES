@@ -65,14 +65,18 @@ use oxidenes::test_game::{
 use oxidenes::updater::Updater;
 
 // Single source of truth for all screen/window dimensions
-const TV_WIDTH: usize = 1240;
-const TV_HEIGHT: usize = 884;
-const CONSOLE_HEIGHT: usize = 110;
+const TV_WIDTH: usize = SCREEN_W + SCREEN_X * 2; // 1092
+const TV_HEIGHT: usize = 880;
 const WINDOW_WIDTH: usize = TV_WIDTH;
-const WINDOW_HEIGHT: usize = TV_HEIGHT + CONSOLE_HEIGHT;
-const SCREEN_CURVE_SRC_BITS: u32 = 20;
-const SCREEN_CURVE_SRC_MASK: u32 = (1 << SCREEN_CURVE_SRC_BITS) - 1;
+const WINDOW_HEIGHT: usize = TV_HEIGHT;
+const SCREEN_CURVE_SHADE_MASK: u32 = 0xFFFF;
+const SCREEN_CURVE_COV_SHIFT: u32 = 16;
 const SCREEN_CURVE_CORNER_R: usize = 18;
+const DEFAULT_CURVATURE_STRENGTH: f32 = 28.0;
+const TUBE_BOW_X: f32 = 0.032; // ~14px horizontal convex bow at equator vs corners
+const TUBE_BOW_Y: f32 = 0.036; // ~12px vertical convex arch at center vs corners
+const TUBE_RADIAL_BULGE: f32 = 0.008;
+const TUBE_CORNER_R_UV: f32 = 0.064; // ~21.6px smooth 1990s CRT corner radius in curved UV space
 
 // Software UI palette: restrained enough for the cabinet, clear through the CRT pass.
 const MENU_BG: u32 = 0x091017;
@@ -933,6 +937,7 @@ enum MenuAction {
 struct CabinetCompositor {
     crt_buffer: Vec<u32>,
     ca_temp: Vec<u32>,
+    tv_frame_bg: Vec<u32>,
     composite_buffer: Vec<u32>,
     vignette_table: Vec<u16>,
     sv_table: Vec<u8>,
@@ -950,7 +955,7 @@ impl CabinetCompositor {
     fn new(config: &EmulatorConfig) -> Self {
         let mut tv_frame_bg = Vec::new();
         build_tv_frame(&mut tv_frame_bg);
-        build_console_overlay(&mut tv_frame_bg, TV_HEIGHT, WINDOW_WIDTH, WINDOW_HEIGHT);
+        let composite_buffer = tv_frame_bg.clone();
 
         let vignette_table =
             build_vignette_table_with_strength(config.crt_config.vignette_strength);
@@ -971,7 +976,8 @@ impl CabinetCompositor {
         Self {
             crt_buffer: vec![0; SCREEN_W * SCREEN_H],
             ca_temp: vec![0; SCREEN_W * SCREEN_H],
-            composite_buffer: tv_frame_bg,
+            tv_frame_bg,
+            composite_buffer,
             vignette_table,
             sv_table,
             distortion_table,
@@ -1071,6 +1077,7 @@ impl CabinetCompositor {
         );
         composite_screen_fast(
             &mut self.composite_buffer,
+            &self.tv_frame_bg,
             &self.crt_buffer,
             &self.screen_curve_table,
             WINDOW_WIDTH,
@@ -2475,11 +2482,10 @@ fn render_crt_settings(
 }
 
 fn format_slider_bar(value: u8) -> String {
-    let filled = (value as usize * 20) / 100;
-    let empty = 20 - filled;
-    // Use simple ASCII chars for the bar (compatible with 8x8 font)
+    let filled = (value as usize * 8 + 50) / 100;
+    let empty = 8usize.saturating_sub(filled);
     let bar: String = "#".repeat(filled) + &"-".repeat(empty);
-    format!("[{}] {}%", bar, value)
+    format!("[{}]{:>3}%", bar, value)
 }
 
 fn render_input_settings(fb: &mut [u32], state: &InputSettingsState, cursor_visible: bool) {
@@ -2984,24 +2990,64 @@ fn apply_vignette_strength_change(
     *sv_table = build_sv_table(vignette_table, scanline_intensity);
 }
 
+#[inline]
+fn crt_tube_uv_with_bow(nx: f32, ny: f32, bow_x: f32, bow_y: f32, radial: f32) -> (f32, f32) {
+    let r2 = nx * nx + ny * ny;
+    let denom = 1.0 + radial;
+    let u = nx * (1.0 + bow_x * ny * ny + radial * r2) / denom;
+    let v = ny * (1.0 + bow_y * nx * nx + radial * r2) / denom;
+    (u, v)
+}
+
+#[inline]
+fn crt_tube_sdf_px(win_x: f32, win_y: f32) -> f32 {
+    let hx = SCREEN_W as f32 * 0.5;
+    let hy = SCREEN_H as f32 * 0.5;
+    let nx = ((win_x - SCREEN_X as f32) / SCREEN_W as f32) * 2.0 - 1.0;
+    let ny = ((win_y - SCREEN_Y as f32) / SCREEN_H as f32) * 2.0 - 1.0;
+    let (u, v) = crt_tube_uv_with_bow(nx, ny, TUBE_BOW_X, TUBE_BOW_Y, TUBE_RADIAL_BULGE);
+    let px = u * hx;
+    let py = v * hy;
+    let r_px = TUBE_CORNER_R_UV * hy;
+    let qx = px.abs() - (hx - r_px);
+    let qy = py.abs() - (hy - r_px);
+    let out_dist = qx.max(0.0).hypot(qy.max(0.0));
+    let in_dist = qx.max(qy).min(0.0);
+    out_dist + in_dist - r_px
+}
+
+#[inline]
+fn crt_tube_sdf_and_grad(win_x: f32, win_y: f32) -> (f32, f32, f32) {
+    let d = crt_tube_sdf_px(win_x, win_y);
+    let dx = crt_tube_sdf_px(win_x + 0.5, win_y) - crt_tube_sdf_px(win_x - 0.5, win_y);
+    let dy = crt_tube_sdf_px(win_x, win_y + 0.5) - crt_tube_sdf_px(win_x, win_y - 0.5);
+    let len = (dx * dx + dy * dy).sqrt().max(1e-5);
+    (d, dx / len, dy / len)
+}
+
 fn build_distortion_table_with_curvature(curvature: u8) -> Vec<(u32, u32)> {
+    if curvature == 0 {
+        return build_flat_distortion_table();
+    }
     let mut table = Vec::with_capacity(SCREEN_W * SCREEN_H);
-    let amount = curvature as f32 / 3333.0;
+    let scale = curvature as f32 / DEFAULT_CURVATURE_STRENGTH;
+    let bow_x = TUBE_BOW_X * scale;
+    let bow_y = TUBE_BOW_Y * scale;
+    let radial = TUBE_RADIAL_BULGE * scale;
     for dst_y in 0..SCREEN_H {
+        let ny = ((dst_y as f32 + 0.5) / SCREEN_H as f32) * 2.0 - 1.0;
         for dst_x in 0..SCREEN_W {
-            let nx = (dst_x as f32 / SCREEN_W as f32) * 2.0 - 1.0;
-            let ny = (dst_y as f32 / SCREEN_H as f32) * 2.0 - 1.0;
-            let r2 = nx * nx + ny * ny;
-            let distortion = 1.0 + amount * r2;
-            let dx = nx / distortion;
-            let dy = ny / distortion;
-            let src_x = ((dx + 1.0) / 2.0) * 256.0;
-            let src_y = ((dy + 1.0) / 2.0) * 240.0;
-            let src_x = src_x.clamp(0.0, 255.98);
-            let src_y = src_y.clamp(0.0, 239.98);
-            let src_xf = (src_x * 256.0) as u32;
-            let src_yf = (src_y * 256.0) as u32;
-            table.push((src_xf, src_yf));
+            let nx = ((dst_x as f32 + 0.5) / SCREEN_W as f32) * 2.0 - 1.0;
+            let (u, v) = crt_tube_uv_with_bow(nx, ny, bow_x, bow_y, radial);
+            if u.abs() > 1.004 || v.abs() > 1.004 {
+                table.push((0xFFFFFFFF, 0));
+            } else {
+                let src_x = ((u + 1.0) * 0.5 * 256.0).clamp(0.0, 255.98);
+                let src_y = ((v + 1.0) * 0.5 * 240.0).clamp(0.0, 239.98);
+                let src_xf = (src_x * 256.0) as u32;
+                let src_yf = (src_y * 256.0) as u32;
+                table.push((src_xf, src_yf));
+            }
         }
     }
     table
@@ -3009,29 +3055,21 @@ fn build_distortion_table_with_curvature(curvature: u8) -> Vec<(u32, u32)> {
 
 fn build_screen_curve_table() -> Vec<u32> {
     let mut table = Vec::with_capacity(SCREEN_W * SCREEN_H);
-    let max_src_idx = (1usize << SCREEN_CURVE_SRC_BITS) - 1;
-    debug_assert!(SCREEN_W * SCREEN_H <= max_src_idx);
-
     for dst_y in 0..SCREEN_H {
-        let ny = ((dst_y as f32 + 0.5) / SCREEN_H as f32) * 2.0 - 1.0;
+        let win_y = SCREEN_Y as f32 + dst_y as f32 + 0.5;
         for dst_x in 0..SCREEN_W {
-            let nx = ((dst_x as f32 + 0.5) / SCREEN_W as f32) * 2.0 - 1.0;
-            let src_idx = dst_y * SCREEN_W + dst_x;
-
-            let edge = nx.abs().max(ny.abs());
-            let edge_t = ((edge - 0.82) / 0.18).clamp(0.0, 1.0);
-            let corner_t = (nx.abs() * ny.abs()).powf(1.65);
-            let shade =
-                if rounded_rect_contains(dst_x, dst_y, SCREEN_W, SCREEN_H, SCREEN_CURVE_CORNER_R) {
-                    (256.0 - edge_t * edge_t * 18.0 - corner_t * 10.0).clamp(210.0, 256.0) as u32
-                } else {
-                    0
-                };
-
-            table.push((src_idx as u32) | (shade << SCREEN_CURVE_SRC_BITS));
+            let win_x = SCREEN_X as f32 + dst_x as f32 + 0.5;
+            let d_px = crt_tube_sdf_px(win_x, win_y);
+            let t = ((0.65 - d_px) / 1.30).clamp(0.0, 1.0);
+            let coverage = ((t * t * (3.0 - 2.0 * t)) * 256.0).round() as u32;
+            let inner_d = (-d_px).max(0.0);
+            let collar_t = ((22.0 - inner_d) / 22.0).clamp(0.0, 1.0);
+            let lip_t = ((3.5 - inner_d) / 3.5).clamp(0.0, 1.0);
+            let shade = (256.0 - collar_t * collar_t * 36.0 - lip_t * lip_t * 68.0)
+                .clamp(132.0, 256.0) as u32;
+            table.push((shade & SCREEN_CURVE_SHADE_MASK) | (coverage << SCREEN_CURVE_COV_SHIFT));
         }
     }
-
     table
 }
 
@@ -5958,7 +5996,6 @@ fn main() {
     // Build static TV frame once at startup (zero per-frame cost)
     let mut tv_frame_bg = Vec::new();
     build_tv_frame(&mut tv_frame_bg);
-    build_console_overlay(&mut tv_frame_bg, TV_HEIGHT, WINDOW_WIDTH, WINDOW_HEIGHT);
     let mut composite_buffer = tv_frame_bg.clone();
 
     // Pre-compute vignette lookup table (configurable strength)
@@ -8176,6 +8213,7 @@ fn main() {
                                 }
                                 composite_screen_fast(
                                     &mut composite_buffer,
+                                    &tv_frame_bg,
                                     &crt_buffer,
                                     &screen_curve_table,
                                     WINDOW_WIDTH,
@@ -8470,6 +8508,7 @@ fn main() {
                 }
                 composite_screen_fast(
                     &mut composite_buffer,
+                    &tv_frame_bg,
                     &crt_buffer,
                     &screen_curve_table,
                     WINDOW_WIDTH,
@@ -10335,6 +10374,7 @@ fn main() {
                         };
                         composite_screen_fast(
                             &mut composite_buffer,
+                            &tv_frame_bg,
                             &crt_buffer,
                             &screen_curve_table,
                             WINDOW_WIDTH,
@@ -12203,6 +12243,7 @@ fn main() {
                         }
                         composite_screen_fast(
                             &mut composite_buffer,
+                            &tv_frame_bg,
                             &crt_buffer,
                             &screen_curve_table,
                             WINDOW_WIDTH,
@@ -12548,6 +12589,7 @@ fn main() {
                         }
                         composite_screen_fast(
                             &mut composite_buffer,
+                            &tv_frame_bg,
                             &crt_buffer,
                             &screen_curve_table,
                             WINDOW_WIDTH,
@@ -12858,16 +12900,6 @@ fn blend_color(color: u32, target: u32, alpha: f32) -> u32 {
 }
 
 #[inline]
-fn write_pixel(frame: &mut [u32], x: usize, y: usize, color: u32) {
-    if x < WINDOW_WIDTH {
-        let idx = y * WINDOW_WIDTH + x;
-        if idx < frame.len() {
-            frame[idx] = color;
-        }
-    }
-}
-
-#[inline]
 fn rounded_rect_contains(lx: usize, ly: usize, w: usize, h: usize, radius: usize) -> bool {
     let radius = radius.min(w / 2).min(h / 2);
     if radius == 0 {
@@ -12906,20 +12938,6 @@ where
     }
 }
 
-fn darken_rounded_rect(frame: &mut [u32], rect: PixelRect, radius: usize, alpha: f32) {
-    let height = frame.len() / WINDOW_WIDTH;
-    let y_end = rect.y2().min(height);
-    let x_end = rect.x2().min(WINDOW_WIDTH);
-    for y in rect.y..y_end {
-        for x in rect.x..x_end {
-            if rounded_rect_contains(x - rect.x, y - rect.y, rect.w, rect.h, radius) {
-                let idx = y * WINDOW_WIDTH + x;
-                frame[idx] = blend_color(frame[idx], 0x000000, alpha);
-            }
-        }
-    }
-}
-
 fn draw_hline(frame: &mut [u32], x1: usize, x2: usize, y: usize, color: u32) {
     if y >= frame.len() / WINDOW_WIDTH {
         return;
@@ -12929,111 +12947,189 @@ fn draw_hline(frame: &mut [u32], x1: usize, x2: usize, y: usize, color: u32) {
     }
 }
 
-fn draw_vline(frame: &mut [u32], x: usize, y1: usize, y2: usize, color: u32) {
-    if x >= WINDOW_WIDTH {
-        return;
-    }
-    let height = frame.len() / WINDOW_WIDTH;
-    for y in y1..y2.min(height) {
-        frame[y * WINDOW_WIDTH + x] = color;
-    }
+#[inline]
+fn tv_outer_sdf_px(x: f32, y: f32) -> f32 {
+    let half_w = 530.0f32;
+    let cx = WINDOW_WIDTH as f32 * 0.5; // 546.0
+    let nx_cab = ((x - cx) / half_w).clamp(-1.2, 1.2);
+    let crown = 7.0 * (1.0 - nx_cab * nx_cab).max(0.0);
+    let y_top = 19.0 - crown;
+    let y_bot = 860.0;
+    let y_center = (y_top + y_bot) * 0.5;
+    let half_h = (y_bot - y_top) * 0.5;
+    let r = if y < y_center { 22.0 } else { 16.0 };
+    let qx = (x - cx).abs() - (half_w - r);
+    let qy = (y - y_center).abs() - (half_h - r);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
 }
 
-fn draw_speaker_grille(frame: &mut [u32], rect: PixelRect) {
+fn draw_perforated_speaker_grille(frame: &mut [u32], rect: PixelRect) {
     let well = PixelRect {
-        x: rect.x.saturating_sub(8),
-        y: rect.y.saturating_sub(6),
-        w: rect.w + 16,
-        h: rect.h + 12,
+        x: rect.x.saturating_sub(6),
+        y: rect.y.saturating_sub(4),
+        w: rect.w + 12,
+        h: rect.h + 8,
     };
     draw_rounded_rect(frame, well, 5, |x, y| {
         let lx = x - well.x;
         let ly = y - well.y;
-        let edge_x = (lx.min(well.w.saturating_sub(1) - lx)) as f32;
-        let edge_y = (ly.min(well.h.saturating_sub(1) - ly)) as f32;
-        let edge = edge_x.min(edge_y);
-        let lip = ((5.0 - edge).max(0.0) * 3.0) as i32;
-        let top_light = if ly < 3 { 18 } else { 0 };
-        let bottom_shadow = if ly + 4 >= well.h { -18 } else { 0 };
-        adjust_color(0x181A1B, top_light + lip + bottom_shadow)
+        let top_shadow = if ly < 2 { -11 } else { 0 };
+        let bottom_catch = if ly + 2 >= well.h { 14 } else { 0 };
+        let left_shadow = if lx < 2 { -8 } else { 0 };
+        let right_catch = if lx + 2 >= well.w { 10 } else { 0 };
+        adjust_color(
+            0x1E2127,
+            top_shadow + bottom_catch + left_shadow + right_catch,
+        )
     });
-    draw_hline(frame, well.x + 8, well.x2() - 8, well.y + 1, 0x3B3E40);
-    draw_hline(frame, well.x + 8, well.x2() - 8, well.y2() - 2, 0x050606);
 
+    let cone_cx = rect.x as f32 + rect.w as f32 * 0.5;
+    let cone_cy = rect.y as f32 + rect.h as f32 * 0.5;
     let mirror = rect.x > WINDOW_WIDTH / 2;
-    for y in rect.y..rect.y2().min(frame.len() / WINDOW_WIDTH) {
+    let height = frame.len() / WINDOW_WIDTH;
+
+    for y in rect.y..rect.y2().min(height) {
         let ly = y - rect.y;
-        let taper = ly * 28 / rect.h.max(1);
+        let taper = ly * 18 / rect.h.max(1);
         let x1 = if mirror { rect.x + taper } else { rect.x };
         let x2 = if mirror {
             rect.x2()
         } else {
             rect.x2().saturating_sub(taper)
         };
-        for x in x1..x2.min(WINDOW_WIDTH) {
-            let shade = if ly < 2 {
-                0x2F3234
-            } else if ly + 2 >= rect.h {
-                0x070809
-            } else {
-                0x1F2224
-            };
-            frame[y * WINDOW_WIDTH + x] = shade;
-        }
-    }
+        let row_slot = ly % 6;
+        let col_offset = if (ly / 6).is_multiple_of(2) { 0 } else { 3 };
 
-    for row in 0..8usize {
-        let y = rect.y + 5 + row * 4;
-        let taper = (y - rect.y) * 28 / rect.h.max(1);
-        let x1 = if mirror {
-            rect.x + taper + 4
-        } else {
-            rect.x + 5
-        };
-        let x2 = if mirror {
-            rect.x2() - 5
-        } else {
-            rect.x2().saturating_sub(taper + 4)
-        };
-        draw_hline(frame, x1, x2, y, 0x0B0C0D);
-        draw_hline(frame, x1, x2, y + 1, 0x17191A);
-        if y > rect.y {
-            draw_hline(frame, x1, x2, y - 1, 0x3A3C3E);
+        for x in x1..x2.min(WINDOW_WIDTH) {
+            let dist_cone =
+                ((x as f32 - cone_cx).powi(2) * 0.25 + (y as f32 - cone_cy).powi(2)).sqrt();
+            let driver_shade = if dist_cone < 19.0 { -6 } else { 0 };
+            let in_hole = (1..=3).contains(&row_slot) && ((x + col_offset) % 6) < 3;
+            let color = if in_hole {
+                if row_slot == 1 {
+                    adjust_color(0x0B0D10, driver_shade)
+                } else if row_slot == 3 {
+                    adjust_color(0x181B21, driver_shade)
+                } else {
+                    0x07080A
+                }
+            } else if row_slot == 0 {
+                adjust_color(0x363A42, driver_shade / 2)
+            } else {
+                adjust_color(0x282C33, driver_shade / 2)
+            };
+            frame[y * WINDOW_WIDTH + x] = color;
         }
     }
 }
 
-fn draw_front_button(frame: &mut [u32], rect: PixelRect, base: u32) {
-    let cx = rect.x as f32 + rect.w as f32 * 0.5;
-    let cy = rect.y as f32 + rect.h as f32 * 0.5;
-    let outer_radius = rect.w.min(rect.h) as f32 * 0.5;
-    let inner_radius = outer_radius - 1.15;
+fn draw_rca_jack(frame: &mut [u32], cx: usize, cy: usize, ring_color: u32) {
+    let fcx = cx as f32 + 0.5;
+    let fcy = cy as f32 + 0.5;
     let height = frame.len() / WINDOW_WIDTH;
+    let max_r = 9.0f32;
+    let min_x = cx.saturating_sub(10);
+    let max_x = (cx + 11).min(WINDOW_WIDTH);
+    let min_y = cy.saturating_sub(10);
+    let max_y = (cy + 11).min(height);
 
-    for y in rect.y.saturating_sub(1)..(rect.y2() + 1).min(height) {
-        for x in rect.x.saturating_sub(1)..(rect.x2() + 1).min(WINDOW_WIDTH) {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-            let dx = px - cx;
-            let dy = py - cy;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let outer_alpha = (outer_radius + 0.5 - dist).clamp(0.0, 1.0);
-            if outer_alpha <= 0.0 {
+    for y in min_y..max_y {
+        for x in min_x..max_x {
+            let dx = (x as f32 + 0.5) - fcx;
+            let dy = (y as f32 + 0.5) - fcy;
+            let dist = dx.hypot(dy);
+            if dist > max_r {
                 continue;
             }
-
+            let light = (-dx - dy) * 0.14;
+            let target = if dist < 2.2 {
+                0x050608
+            } else if dist < 3.6 {
+                adjust_color(0xAEB6C2, (light * 38.0) as i32)
+            } else if dist < 6.4 {
+                adjust_color(ring_color, (light * 30.0) as i32)
+            } else if dist < 7.8 {
+                adjust_color(0x838B96, (light * 32.0) as i32)
+            } else {
+                0x0E1014
+            };
+            let cov = (max_r - dist).clamp(0.0, 1.0);
             let idx = y * WINDOW_WIDTH + x;
-            frame[idx] = blend_color(frame[idx], 0x0D0F10, outer_alpha);
-
-            let inner_alpha = (inner_radius + 0.5 - dist).clamp(0.0, 1.0);
-            if inner_alpha > 0.0 {
-                let top_lift = ((cy - py).max(0.0) * 4.0) as i32;
-                let rim = (dist / inner_radius.max(0.1) * 10.0) as i32;
-                let button = adjust_color(base, top_lift - rim);
-                frame[idx] = blend_color(frame[idx], button, inner_alpha);
-            }
+            frame[idx] = blend_color(frame[idx], target, cov);
         }
     }
+}
+
+fn draw_tactile_button(frame: &mut [u32], rect: PixelRect, base: u32, is_power: bool) {
+    let well = PixelRect {
+        x: rect.x.saturating_sub(2),
+        y: rect.y.saturating_sub(2),
+        w: rect.w + 4,
+        h: rect.h + 4,
+    };
+    draw_rounded_rect(frame, well, 4, |_, y| {
+        if y == well.y {
+            0x0B0C0F
+        } else if y + 1 == well.y2() {
+            0x454A54
+        } else {
+            0x121418
+        }
+    });
+    draw_rounded_rect(frame, rect, 3, |x, y| {
+        let lx = x - rect.x;
+        let ly = y - rect.y;
+        let top_lip = if ly < 2 { 18 } else { 0 };
+        let bottom_lip = if ly + 2 >= rect.h { -14 } else { 0 };
+        let concave = -(((ly as f32 / rect.h.max(1) as f32) - 0.5).abs() * -6.0) as i32;
+        let power_mark = if is_power
+            && lx >= rect.w / 2 - 1
+            && lx <= rect.w / 2
+            && ly >= 3
+            && ly + 4 <= rect.h
+        {
+            26
+        } else {
+            0
+        };
+        adjust_color(base, top_lip + bottom_lip + concave + power_mark)
+    });
+}
+
+fn draw_ir_window(frame: &mut [u32], rect: PixelRect) {
+    let bezel = PixelRect {
+        x: rect.x.saturating_sub(2),
+        y: rect.y.saturating_sub(2),
+        w: rect.w + 4,
+        h: rect.h + 4,
+    };
+    draw_rounded_rect(frame, bezel, 3, |_, y| {
+        if y == bezel.y {
+            0x0A0B0E
+        } else if y + 1 == bezel.y2() {
+            0x3E434D
+        } else {
+            0x111317
+        }
+    });
+    draw_rounded_rect(frame, rect, 2, |x, y| {
+        let lx = x - rect.x;
+        let ly = y - rect.y;
+        let sheen = if ly < 4 && (4..24).contains(&lx) && (lx + ly * 2) < 26 {
+            16
+        } else {
+            0
+        };
+        let diode_dist = ((lx as f32 - rect.w as f32 * 0.56).powi(2)
+            + (ly as f32 - rect.h as f32 * 0.5).powi(2))
+        .sqrt();
+        let diode_tint = if diode_dist < 4.5 { 10 } else { 0 };
+        rgb(
+            (32 + sheen + diode_tint) as u32,
+            (8 + sheen / 2) as u32,
+            (13 + sheen / 2) as u32,
+        )
+    });
 }
 
 fn draw_led(frame: &mut [u32], cx: usize, cy: usize) {
@@ -13056,9 +13152,9 @@ fn draw_led(frame: &mut [u32], cx: usize, cy: usize) {
             let dy = py - cy;
             let dist = (dx * dx + dy * dy).sqrt();
             if dist < glow_radius {
-                let glow = (1.0 - dist / glow_radius).powf(1.7) * 0.28;
+                let glow = (1.0 - dist / glow_radius).powf(1.7) * 0.30;
                 let idx = y * WINDOW_WIDTH + x;
-                frame[idx] = blend_color(frame[idx], 0x19E35A, glow);
+                frame[idx] = blend_color(frame[idx], 0x22EE66, glow);
             }
         }
     }
@@ -13081,11 +13177,11 @@ fn draw_led(frame: &mut [u32], cx: usize, cy: usize) {
             let lens_alpha = (lens_radius + 0.5 - dist).clamp(0.0, 1.0);
             if lens_alpha > 0.0 {
                 let intensity = (1.0 - dist / lens_radius).clamp(0.0, 1.0);
-                let highlight = if px < cx && py < cy { 18 } else { 0 };
+                let highlight = if px < cx && py < cy { 22 } else { 0 };
                 let lens = rgb(
-                    (32.0 + 82.0 * intensity) as u32 + highlight,
-                    (172.0 + 68.0 * intensity) as u32 + highlight,
-                    (76.0 + 48.0 * intensity) as u32 + highlight / 2,
+                    (36.0 + 88.0 * intensity) as u32 + highlight,
+                    (182.0 + 66.0 * intensity) as u32 + highlight,
+                    (82.0 + 48.0 * intensity) as u32 + highlight / 2,
                 );
                 frame[idx] = blend_color(frame[idx], lens, lens_alpha);
             }
@@ -13093,474 +13189,338 @@ fn draw_led(frame: &mut [u32], cx: usize, cy: usize) {
     }
 }
 
-fn draw_scaled_text(
-    frame: &mut [u32],
-    text: &str,
-    start_x: usize,
-    start_y: usize,
-    color: u32,
-    stride: usize,
-    scale: usize,
-) {
-    let mut cursor_x = start_x;
-    for ch in text.chars() {
-        let glyph = get_small_glyph(ch);
-        for (row, &bits) in glyph.iter().enumerate() {
-            for col in 0..3usize {
-                if bits & (0b100 >> col) != 0 {
-                    let px = cursor_x + col * scale;
-                    let py = start_y + row * scale;
-                    for sy in 0..scale {
-                        for sx in 0..scale {
-                            let x = px + sx;
-                            let y = py + sy;
-                            if x < stride && y * stride + x < frame.len() {
-                                frame[y * stride + x] = color;
-                            }
+fn draw_chrome_emblem(frame: &mut [u32], text: &str, center_x: usize, top_y: usize) {
+    let char_stride = 16usize;
+    let total_w = text.len() * char_stride - 2;
+    let start_x = center_x.saturating_sub(total_w / 2);
+    let height = frame.len() / WINDOW_WIDTH;
+
+    for (ci, ch) in text.chars().enumerate() {
+        let glyph = get_font_glyph(ch);
+        let gx0 = start_x + ci * char_stride;
+        for (row, &bits) in glyph.iter().take(7).enumerate() {
+            let metal = match row {
+                0..=1 => 0xECF0F6,
+                2..=3 => 0xCED5DF,
+                4..=5 => 0xA8B1BE,
+                _ => 0x868F9C,
+            };
+            for col in 0..8usize {
+                if bits & (0x80 >> col) == 0 {
+                    continue;
+                }
+                let px = gx0 + col * 2;
+                let py = top_y + row * 2;
+                for sy in 0..2usize {
+                    for sx in 0..2usize {
+                        let sxp = px + sx + 1;
+                        let syp = py + sy + 1;
+                        if sxp < WINDOW_WIDTH && syp < height {
+                            frame[syp * WINDOW_WIDTH + sxp] = 0x0A0C0F;
+                        }
+                    }
+                }
+                for sy in 0..2usize {
+                    for sx in 0..2usize {
+                        let x = px + sx;
+                        let y = py + sy;
+                        if x < WINDOW_WIDTH && y < height {
+                            frame[y * WINDOW_WIDTH + x] = metal;
                         }
                     }
                 }
             }
         }
-        cursor_x += 4 * scale;
     }
 }
 
 fn build_tv_frame(frame: &mut Vec<u32>) {
     frame.resize(WINDOW_WIDTH * WINDOW_HEIGHT, 0);
 
-    for y in 0..TV_HEIGHT {
+    // Light direction coming from overhead + slightly left
+    let light_len = (-0.26f32 * -0.26 + -0.89f32 * -0.89 + 0.38f32 * 0.38).sqrt();
+    let (lx, ly_dir, lz) = (-0.26 / light_len, -0.89 / light_len, 0.38 / light_len);
+    let tv_cx = WINDOW_WIDTH as f32 * 0.5;
+
+    for y in 0..WINDOW_HEIGHT {
+        let py = y as f32 + 0.5;
+        let fy = y as f32 / WINDOW_HEIGHT as f32;
         for x in 0..WINDOW_WIDTH {
-            let nx = x as f32 / WINDOW_WIDTH as f32 - 0.5;
-            let ny = y as f32 / TV_HEIGHT as f32 - 0.38;
-            let vignette = ((nx * nx + ny * ny) * 28.0).min(18.0) as i32;
-            let vertical = (y as f32 / TV_HEIGHT as f32 * 10.0) as i32;
-            let noise =
-                ((x.wrapping_mul(7) ^ y.wrapping_mul(13) ^ (x + y).wrapping_mul(3)) % 5) as i32 - 2;
-            let shade = vignette + vertical;
-            let r = (196 - shade + noise).clamp(0, 255) as u32;
-            let g = (198 - shade + noise).clamp(0, 255) as u32;
-            let b = (193 - shade + noise).clamp(0, 255) as u32;
-            frame[y * WINDOW_WIDTH + x] = rgb(r, g, b);
+            let px = x as f32 + 0.5;
+            let fx = x as f32 / WINDOW_WIDTH as f32;
+
+            // Tight studio slate backdrop framing the TV drop shadow
+            let wx = fx - 0.5;
+            let wy = fy - 0.5;
+            let vig = ((wx * wx + wy * wy) * 12.0) as i32;
+            let mut backdrop_rgb = rgb(
+                (58 - vig).clamp(0, 255) as u32,
+                (64 - vig).clamp(0, 255) as u32,
+                (76 - vig).clamp(0, 255) as u32,
+            );
+
+            // Soft 2-stage ambient + cast shadow around arched-crown TV silhouette
+            let outer_d = tv_outer_sdf_px(px, py);
+            if outer_d > -1.0 {
+                let ao_d = tv_outer_sdf_px(px, py - 1.5).max(0.0);
+                let ao = if ao_d < 13.5 {
+                    let t = 1.0 - ao_d / 13.5;
+                    t * t * 0.78
+                } else {
+                    0.0
+                };
+                let cast_d = tv_outer_sdf_px(px - 3.0, py - 7.5).max(0.0);
+                let cast = if cast_d < 19.0 {
+                    let t = 1.0 - cast_d / 19.0;
+                    t * t * 0.62
+                } else {
+                    0.0
+                };
+                backdrop_rgb = blend_color(backdrop_rgb, 0x020305, (ao + cast).clamp(0.0, 0.94));
+            }
+
+            if outer_d > 0.65 {
+                frame[y * WINDOW_WIDTH + x] = backdrop_rgb;
+                continue;
+            }
+
+            // 1990s charcoal-anthracite molded ABS casing
+            let nx_cab = ((px - tv_cx) / 530.0).clamp(-1.0, 1.0);
+            let cyl = (1.0 - nx_cab * nx_cab) * 8.0;
+            let top_light = (1.0 - fy).powf(1.4) * 18.0;
+            let lower_drop = fy * 11.0;
+            let grain = ((x.wrapping_mul(29) ^ y.wrapping_mul(19) ^ (x / 7).wrapping_mul(13)) % 4)
+                as f32
+                - 1.5;
+
+            let mut cab_luma = 44.0 + cyl + top_light - lower_drop + grain;
+
+            // Smoothly tapered side-flank molding groove along left/right cabinet flanks
+            if (42.0..838.0).contains(&py) && ((px - 32.0).abs() < 1.6 || (px - 1060.0).abs() < 1.6)
+            {
+                let v_fade = ((py - 42.0) / 16.0)
+                    .min((838.0 - py) / 16.0)
+                    .clamp(0.0, 1.0);
+                let outer_side = px < 32.0 || px > 1060.0;
+                cab_luma += v_fade * if outer_side { -11.0 } else { 8.0 };
+            }
+
+            let mut tv_pixel = {
+                let l = cab_luma.clamp(12.0, 86.0);
+                rgb(l as u32, (l + 3.0) as u32, (l + 7.0) as u32)
+            };
+
+            // High-contrast sculpted outer metallic silver-slate TV border + dark inner reveal groove
+            if outer_d > -5.4 {
+                let ogx = tv_outer_sdf_px(px + 0.5, py) - tv_outer_sdf_px(px - 0.5, py);
+                let ogy = tv_outer_sdf_px(px, py + 0.5) - tv_outer_sdf_px(px, py - 0.5);
+                let olen = ogx.hypot(ogy).max(1e-5);
+                let onx = ogx / olen;
+                let ony = ogy / olen;
+                let rim_dot = (onx * -0.28 + ony * -0.96).clamp(-1.0, 1.0);
+                if outer_d > -0.85 {
+                    tv_pixel = 0x07090C;
+                } else if outer_d > -3.95 {
+                    let across = 1.0 - ((outer_d + 2.4).abs() / 1.55).clamp(0.0, 1.0);
+                    let border_l = (138.0 + rim_dot * 30.0 + across * 16.0).clamp(108.0, 196.0);
+                    tv_pixel = rgb(
+                        border_l as u32,
+                        (border_l + 5.0).min(255.0) as u32,
+                        (border_l + 12.0).min(255.0) as u32,
+                    );
+                } else {
+                    let groove_t = (1.0 - (outer_d + 4.65).abs() / 0.75).clamp(0.0, 1.0);
+                    tv_pixel = blend_color(tv_pixel, 0x101319, groove_t * 0.85);
+                }
+            }
+
+            // Curved CRT tube bezel funnel + rubber shadow-mask gasket
+            let (tube_d, gx, gy) = crt_tube_sdf_and_grad(px, py);
+            if tube_d < 30.0 {
+                if tube_d < 0.0 {
+                    // Unlit CRT dark green-charcoal phosphor base under screen
+                    tv_pixel = 0x0A0E10;
+                } else if tube_d < 4.5 {
+                    // Deep rubber CRT gasket hugging the curved tube glass
+                    let bead = if tube_d > 3.2 {
+                        let b = 1.0 - (tube_d - 3.85).abs() / 0.65;
+                        b.max(0.0) * 6.0
+                    } else {
+                        0.0
+                    };
+                    let gl = (8.0 + bead).clamp(6.0, 18.0) as u32;
+                    tv_pixel = rgb(gl, gl + 1, gl + 3);
+                } else if tube_d < 26.8 {
+                    // Inward-sloping dished 1990s curved bezel funnel
+                    let wall_t = ((tube_d - 4.5) / 22.3).clamp(0.0, 1.0);
+                    let n_len = (gx * gx + gy * gy + 0.58 * 0.58).sqrt().max(1e-5);
+                    let nx3 = -gx / n_len;
+                    let ny3 = -gy / n_len;
+                    let nz3 = 0.58 / n_len;
+                    let ndotl = (nx3 * lx + ny3 * ly_dir + nz3 * lz).clamp(0.0, 1.0);
+                    let rim_catch =
+                        ((wall_t - 0.88).max(0.0) / 0.12).clamp(0.0, 1.0) * 14.0 * ndotl;
+                    let funnel_l =
+                        (15.0 + wall_t * 15.0 + ndotl * (22.0 + wall_t * 22.0) + rim_catch)
+                            .clamp(11.0, 82.0);
+                    tv_pixel = rgb(
+                        funnel_l as u32,
+                        (funnel_l + 3.0) as u32,
+                        (funnel_l + 7.0) as u32,
+                    );
+                } else {
+                    // Molded curved bezel parting groove separating faceplate mask from funnel
+                    let groove_d = (tube_d - 28.0).abs();
+                    if groove_d < 1.1 {
+                        tv_pixel = adjust_color(tv_pixel, -22);
+                    } else if tube_d > 28.5 {
+                        tv_pixel = adjust_color(tv_pixel, 10);
+                    }
+                }
+            }
+
+            let out = if outer_d < -0.65 {
+                tv_pixel
+            } else {
+                let cov = ((0.65 - outer_d) / 1.30).clamp(0.0, 1.0);
+                blend_color(backdrop_rgb, tv_pixel, cov)
+            };
+            frame[y * WINDOW_WIDTH + x] = out;
         }
     }
 
-    let cabinet_w = 1054usize;
-    let cabinet_x = (WINDOW_WIDTH - cabinet_w) / 2;
-    let body = PixelRect {
-        x: cabinet_x,
-        y: 14,
-        w: cabinet_w,
-        h: TV_HEIGHT - 26,
-    };
-
-    for layer in (0..88usize).rev() {
-        let spread = layer / 2;
-        let shadow = PixelRect {
-            x: body.x + 26 + spread / 2,
-            y: body.y + 34 + spread / 3,
-            w: body.w + 64 + layer,
-            h: body.h + 36 + spread,
-        };
-        let alpha = 0.0005 + (88 - layer) as f32 * 0.00009;
-        darken_rounded_rect(frame, shadow, 54 + spread, alpha);
-    }
-
-    for layer in (0..38usize).rev() {
-        let spread = layer / 2;
-        let shadow = PixelRect {
-            x: body.x.saturating_sub(12 + spread),
-            y: body.y + 9 + spread / 2,
-            w: body.w + 24 + layer,
-            h: body.h + 18 + spread,
-        };
-        let alpha = 0.007 + (38 - layer) as f32 * 0.0018;
-        darken_rounded_rect(frame, shadow, 34 + spread, alpha);
-    }
-
-    for layer in (0..20usize).rev() {
-        let shadow = PixelRect {
-            x: body.x + 18 + layer,
-            y: body.y2().saturating_sub(14) + layer / 4,
-            w: body.w.saturating_sub(36 + layer * 2),
-            h: 14 + layer / 2,
-        };
-        let alpha = 0.015 + (20 - layer) as f32 * 0.003;
-        darken_rounded_rect(frame, shadow, 14 + layer / 2, alpha);
-    }
-
-    for layer in (0..18usize).rev() {
-        let shadow = PixelRect {
-            x: body.x + 2 + layer / 2,
-            y: body.y + 10 + layer,
-            w: body.w.saturating_sub(layer * 2),
-            h: body.h.saturating_sub(layer / 2),
-        };
-        let alpha = 0.015 + (18 - layer) as f32 * 0.006;
-        darken_rounded_rect(frame, shadow, 26 + layer, alpha);
-    }
-
-    draw_rounded_rect(frame, body, 27, |x, y| {
-        let lx = x - body.x;
-        let ly = y - body.y;
-        let fx = lx as f32 / body.w as f32;
-        let fy = ly as f32 / body.h as f32;
-        let edge = (fx - 0.5).abs() * 2.0;
-        let top_light = (1.0 - fy).max(0.0) * 18.0;
-        let center_lift = (1.0 - edge).max(0.0) * 7.0;
-        let lower_shadow = fy * 20.0;
-        let side_shadow = edge * 18.0;
-        let texture =
-            ((x.wrapping_mul(31) ^ y.wrapping_mul(17) ^ (x / 9).wrapping_mul(23)) % 4) as f32;
-        let base = (34.0 + top_light + center_lift - lower_shadow - side_shadow + texture)
-            .clamp(8.0, 68.0);
-        rgb(base as u32, (base + 1.0) as u32, (base + 2.0) as u32)
-    });
-
-    draw_hline(frame, body.x + 34, body.x2() - 34, body.y + 2, 0x65696A);
-    draw_hline(frame, body.x + 38, body.x2() - 38, body.y + 3, 0x4B4E50);
-    draw_hline(frame, body.x + 42, body.x2() - 42, body.y + 9, 0x252728);
-    draw_hline(frame, body.x + 36, body.x2() - 36, body.y2() - 4, 0x090A0A);
-    draw_hline(frame, body.x + 42, body.x2() - 42, body.y2() - 3, 0x202123);
-    draw_vline(frame, body.x + 2, body.y + 38, body.y2() - 40, 0x4C4F50);
-    draw_vline(frame, body.x + 3, body.y + 40, body.y2() - 42, 0x2A2C2D);
-    draw_vline(frame, body.x2() - 3, body.y + 38, body.y2() - 40, 0x070707);
-    draw_vline(frame, body.x2() - 4, body.y + 40, body.y2() - 42, 0x151617);
-    for inset in 0..5usize {
-        let shade = adjust_color(0x1A1D1E, -(inset as i32 * 3));
-        draw_vline(
-            frame,
-            body.x2().saturating_sub(11 + inset),
-            body.y + 52 + inset,
-            body.y2().saturating_sub(52 + inset),
-            shade,
-        );
-    }
-    draw_hline(frame, body.x + 54, body.x2() - 74, body.y + 18, 0x35393A);
-    draw_hline(frame, body.x + 78, body.x2() - 94, body.y + 19, 0x111314);
-    draw_hline(frame, body.x + 44, body.x2() - 58, body.y2() - 18, 0x040505);
-    draw_hline(frame, body.x + 82, body.x2() - 96, body.y2() - 17, 0x141617);
-
-    let top_hood = PixelRect {
-        x: SCREEN_X - 50,
-        y: body.y + 22,
-        w: SCREEN_W + 100,
-        h: SCREEN_Y.saturating_sub(body.y + 30).max(22),
-    };
-    draw_rounded_rect(frame, top_hood, 13, |x, y| {
-        let ly = y - top_hood.y;
-        let fx = (x - top_hood.x) as f32 / top_hood.w as f32;
-        let side_falloff = (fx - 0.5).abs() * 2.0;
-        let highlight = if ly < 3 { 22.0 - ly as f32 * 4.0 } else { 0.0 };
-        let base = (26.0 + highlight - side_falloff * 10.0 - ly as f32 * 0.45).clamp(6.0, 54.0);
-        rgb(base as u32, (base + 1.0) as u32, (base + 2.0) as u32)
-    });
-    draw_hline(
+    // Metallic brushed-chrome "OXIDENES" emblem centered directly beneath curved bezel groove
+    draw_chrome_emblem(frame, "OXIDENES", WINDOW_WIDTH / 2, 772);
+    draw_text(
         frame,
-        top_hood.x + 18,
-        top_hood.x2() - 18,
-        top_hood.y + 2,
-        0x53585A,
-    );
-    draw_hline(
-        frame,
-        top_hood.x + 34,
-        top_hood.x2() - 34,
-        top_hood.y2() - 2,
-        0x060707,
-    );
-
-    let left_cheek = PixelRect {
-        x: body.x + 12,
-        y: SCREEN_Y - 10,
-        w: SCREEN_X.saturating_sub(body.x + 28),
-        h: SCREEN_H + 58,
-    };
-    let right_cheek = PixelRect {
-        x: SCREEN_X + SCREEN_W + 16,
-        y: SCREEN_Y - 10,
-        w: body.x2().saturating_sub(SCREEN_X + SCREEN_W + 28),
-        h: SCREEN_H + 58,
-    };
-    for (cheek, mirror) in [(left_cheek, false), (right_cheek, true)] {
-        draw_rounded_rect(frame, cheek, 18, |x, y| {
-            let lx = x - cheek.x;
-            let ly = y - cheek.y;
-            let edge = if mirror {
-                lx as f32 / cheek.w.max(1) as f32
-            } else {
-                1.0 - lx as f32 / cheek.w.max(1) as f32
-            };
-            let vertical = ly as f32 / cheek.h.max(1) as f32;
-            let texture = ((x.wrapping_mul(11) ^ y.wrapping_mul(19)) % 3) as f32;
-            let base = (18.0 + edge * 15.0 - vertical * 8.0 + texture).clamp(4.0, 39.0);
-            rgb(base as u32, (base + 1.0) as u32, (base + 2.0) as u32)
-        });
-        let edge_x = if mirror {
-            cheek.x
-        } else {
-            cheek.x2().saturating_sub(2)
-        };
-        draw_vline(
-            frame,
-            edge_x,
-            cheek.y + 18,
-            cheek.y2().saturating_sub(18),
-            0x080909,
-        );
-        draw_vline(
-            frame,
-            if mirror {
-                cheek.x + 2
-            } else {
-                cheek.x2().saturating_sub(4)
-            },
-            cheek.y + 22,
-            cheek.y2().saturating_sub(22),
-            0x2E3234,
-        );
-    }
-
-    let bezel = PixelRect {
-        x: body.x + 25,
-        y: 31,
-        w: body.w - 50,
-        h: SCREEN_Y + SCREEN_H + 17 - 31,
-    };
-    draw_rounded_rect(frame, bezel, 13, |x, y| {
-        let lx = x - bezel.x;
-        let ly = y - bezel.y;
-        let fx = lx as f32 / bezel.w as f32;
-        let fy = ly as f32 / bezel.h as f32;
-        let edge = (fx - 0.5).abs() * 2.0;
-        let upper = (1.0 - fy).max(0.0) * 9.0;
-        let recess = if (SCREEN_X..SCREEN_X + SCREEN_W).contains(&x)
-            && (SCREEN_Y..SCREEN_Y + SCREEN_H).contains(&y)
-        {
-            -20.0
-        } else {
-            0.0
-        };
-        let base = (18.0 + upper - edge * 6.0 + recess).clamp(2.0, 34.0);
-        rgb(base as u32, (base + 1.0) as u32, (base + 2.0) as u32)
-    });
-
-    let tube_recess = PixelRect {
-        x: SCREEN_X - 24,
-        y: SCREEN_Y - 18,
-        w: SCREEN_W + 48,
-        h: SCREEN_H + 39,
-    };
-    draw_rounded_rect(frame, tube_recess, 12, |x, y| {
-        let lx = x - tube_recess.x;
-        let ly = y - tube_recess.y;
-        let fx = lx as f32 / tube_recess.w as f32;
-        let fy = ly as f32 / tube_recess.h as f32;
-        let top_lift = (1.0 - fy).max(0.0) * 8.0;
-        let side_lift = (1.0 - fx).max(0.0) * 4.0;
-        let sink = fy * 8.0 + fx * 3.0;
-        let base = (13.0 + top_lift + side_lift - sink).clamp(1.0, 27.0);
-        rgb(base as u32, (base + 1.0) as u32, (base + 2.0) as u32)
-    });
-    draw_hline(
-        frame,
-        tube_recess.x + 22,
-        tube_recess.x2() - 22,
-        tube_recess.y + 2,
-        0x303436,
-    );
-    draw_hline(
-        frame,
-        tube_recess.x + 22,
-        tube_recess.x2() - 22,
-        tube_recess.y2() - 3,
-        0x030303,
-    );
-
-    let glass_lip = PixelRect {
-        x: SCREEN_X - 8,
-        y: SCREEN_Y - 8,
-        w: SCREEN_W + 16,
-        h: SCREEN_H + 16,
-    };
-    draw_rounded_rect(frame, glass_lip, 8, |x, y| {
-        let lx = x - glass_lip.x;
-        let ly = y - glass_lip.y;
-        let fx = lx as f32 / glass_lip.w as f32;
-        let fy = ly as f32 / glass_lip.h as f32;
-        let top = if ly < 6 { (6 - ly) as f32 * 1.5 } else { 0.0 };
-        let left = if lx < 6 { (6 - lx) as f32 * 0.7 } else { 0.0 };
-        let base = (5.0 + top + left - fy * 6.0 - fx * 2.0).clamp(0.0, 18.0);
-        rgb(base as u32, base as u32, (base + 1.0) as u32)
-    });
-    draw_hline(
-        frame,
-        SCREEN_X + 8,
-        SCREEN_X + SCREEN_W - 8,
-        SCREEN_Y - 2,
-        0x181A1B,
-    );
-    draw_hline(
-        frame,
-        SCREEN_X + 10,
-        SCREEN_X + SCREEN_W - 10,
-        SCREEN_Y + SCREEN_H + 1,
-        0x010101,
-    );
-
-    for y in (SCREEN_Y + SCREEN_H + 13)..(SCREEN_Y + SCREEN_H + 18) {
-        let shade = 0x2A2D2E - ((y - (SCREEN_Y + SCREEN_H + 13)) as u32 * 0x020202);
-        draw_hline(frame, body.x + 16, body.x2() - 16, y, shade);
-    }
-
-    let panel = PixelRect {
-        x: body.x + 17,
-        y: SCREEN_Y + SCREEN_H + 19,
-        w: body.w - 34,
-        h: 75,
-    };
-    draw_rounded_rect(frame, panel, 8, |x, y| {
-        let ly = y - panel.y;
-        let fx = (x - panel.x) as f32 / panel.w as f32;
-        let center = (1.0 - (fx - 0.5).abs() * 2.0) * 5.0;
-        let top = if ly < 5 { 13.0 } else { 0.0 };
-        let bottom = if ly + 5 >= panel.h { -14.0 } else { 0.0 };
-        let base = (24.0 + center + top + bottom).clamp(9.0, 44.0);
-        rgb(base as u32, (base + 1.0) as u32, (base + 2.0) as u32)
-    });
-    draw_hline(frame, panel.x + 10, panel.x2() - 10, panel.y + 1, 0x4A4E50);
-    draw_hline(
-        frame,
-        panel.x + 10,
-        panel.x2() - 10,
-        panel.y2() - 2,
-        0x070707,
-    );
-    draw_hline(frame, panel.x + 16, panel.x2() - 16, panel.y + 7, 0x35383A);
-    draw_hline(frame, panel.x + 16, panel.x2() - 16, panel.y + 9, 0x090A0A);
-
-    let center_controls = PixelRect {
-        x: WINDOW_WIDTH / 2 - 96,
-        y: panel.y + 30,
-        w: 244,
-        h: 35,
-    };
-    draw_rounded_rect(frame, center_controls, 6, |x, y| {
-        let lx = x - center_controls.x;
-        let ly = y - center_controls.y;
-        let fx = lx as f32 / center_controls.w as f32;
-        let top = if ly < 3 { 10.0 } else { 0.0 };
-        let bottom = if ly + 3 >= center_controls.h {
-            -11.0
-        } else {
-            0.0
-        };
-        let side = (fx - 0.5).abs() * -4.0;
-        let base = (17.0 + top + bottom + side).clamp(5.0, 31.0);
-        rgb(base as u32, (base + 1.0) as u32, (base + 2.0) as u32)
-    });
-    draw_hline(
-        frame,
-        center_controls.x + 8,
-        center_controls.x2() - 8,
-        center_controls.y + 1,
-        0x323638,
-    );
-    draw_hline(
-        frame,
-        center_controls.x + 8,
-        center_controls.x2() - 8,
-        center_controls.y2() - 2,
-        0x060606,
-    );
-
-    draw_speaker_grille(
-        frame,
-        PixelRect {
-            x: panel.x + 2,
-            y: panel.y + 12,
-            w: 308,
-            h: 47,
-        },
-    );
-    draw_speaker_grille(
-        frame,
-        PixelRect {
-            x: panel.x2() - 310,
-            y: panel.y + 12,
-            w: 308,
-            h: 47,
-        },
-    );
-
-    let logo_scale = 2;
-    let logo_w = "OXIDENES".len() * 4 * logo_scale - logo_scale;
-    let logo_x = WINDOW_WIDTH / 2 - logo_w / 2;
-    draw_scaled_text(
-        frame,
-        "OXIDENES",
-        logo_x,
-        panel.y + 12,
-        0xBAC1C8,
+        "STEREO",
+        WINDOW_WIDTH / 2 + 80,
+        777,
+        0x8E98A6,
         WINDOW_WIDTH,
-        logo_scale,
     );
-    write_pixel(frame, logo_x + 28, panel.y + 16, 0x4E88D8);
-    write_pixel(frame, logo_x + 29, panel.y + 15, 0x9EC7FF);
 
-    for i in 0..6usize {
-        draw_front_button(
-            frame,
-            PixelRect {
-                x: WINDOW_WIDTH / 2 - 54 + i * 16,
-                y: panel.y + 42,
-                w: 9,
-                h: 9,
-            },
-            0x3B3F42,
-        );
-    }
+    // Horizontal lower-apron parting seam across the front housing
+    draw_hline(frame, 34, WINDOW_WIDTH - 34, 790, 0x0C0E11);
+    draw_hline(frame, 34, WINDOW_WIDTH - 34, 791, 0x4E5560);
 
+    // Lower front apron background strip (y = 792..848)
     draw_rounded_rect(
         frame,
         PixelRect {
-            x: WINDOW_WIDTH / 2 + 88,
-            y: panel.y + 38,
-            w: 48,
-            h: 17,
+            x: 34,
+            y: 792,
+            w: WINDOW_WIDTH - 68,
+            h: 56,
         },
-        2,
+        6,
         |x, y| {
-            let lx = x - (WINDOW_WIDTH / 2 + 88);
-            let ly = y - (panel.y + 38);
-            let shine = if ly < 3 && lx > 4 && lx < 24 { 10 } else { 0 };
-            adjust_color(0x050607, shine)
+            let nx_cab = ((x as f32 - 546.0) / 512.0).clamp(-1.0, 1.0);
+            let cyl = (1.0 - nx_cab * nx_cab) * 6.0;
+            let vert = (1.0 - (y - 792) as f32 / 56.0) * 6.0;
+            let base = (31.0 + cyl + vert).clamp(18.0, 48.0) as u32;
+            rgb(base, base + 2, base + 6)
         },
     );
-    draw_led(frame, WINDOW_WIDTH / 2 + 178, panel.y + 46);
 
-    let left_foot = PixelRect {
-        x: body.x + 35,
-        y: TV_HEIGHT - 21,
-        w: 210,
-        h: 13,
+    // Left & right perforated 1990s stereo speaker grilles
+    draw_perforated_speaker_grille(
+        frame,
+        PixelRect {
+            x: 48,
+            y: 799,
+            w: 266,
+            h: 43,
+        },
+    );
+    draw_perforated_speaker_grille(
+        frame,
+        PixelRect {
+            x: WINDOW_WIDTH - 48 - 266,
+            y: 799,
+            w: 266,
+            h: 43,
+        },
+    );
+
+    // Center recessed 1990s control & front-A/V bay (x = 328..764, y = 796..845)
+    let control_bay = PixelRect {
+        x: 328,
+        y: 796,
+        w: 436,
+        h: 49,
     };
-    let right_foot = PixelRect {
-        x: body.x2() - 245,
-        y: TV_HEIGHT - 21,
-        w: 210,
-        h: 13,
-    };
-    for foot in [left_foot, right_foot] {
-        draw_rounded_rect(frame, foot, 6, |_, y| {
-            let ly = y - foot.y;
-            if ly < 2 {
-                0x222324
-            } else {
-                0x050505
-            }
-        });
-        draw_hline(frame, foot.x + 12, foot.x2() - 12, foot.y + 1, 0x323334);
+    draw_rounded_rect(frame, control_bay, 6, |_, y| {
+        let ly = y - control_bay.y;
+        if ly < 2 {
+            0x0B0D10
+        } else if ly + 2 >= control_bay.h {
+            0x424751
+        } else {
+            0x181B21
+        }
+    });
+
+    // Front A/V RCA Jack pod (left side of bay): Yellow VIDEO, White L, Red R
+    draw_text(frame, "VIDEO", 350, 805, 0x8F98A5, WINDOW_WIDTH);
+    draw_text(frame, "L", 398, 805, 0x8F98A5, WINDOW_WIDTH);
+    draw_text(frame, "R", 438, 805, 0x8F98A5, WINDOW_WIDTH);
+    draw_rca_jack(frame, 360, 826, 0xE2B52B);
+    draw_rca_jack(frame, 400, 826, 0xDFE4EA);
+    draw_rca_jack(frame, 440, 826, 0xCC3535);
+
+    // Pod divider seams
+    for sep_x in [470usize, 602usize] {
+        for y in 803..839 {
+            frame[y * WINDOW_WIDTH + sep_x] = 0x0C0E12;
+            frame[y * WINDOW_WIDTH + sep_x + 1] = 0x2A2E37;
+        }
+    }
+
+    // Power push button + green LED + smoked-ruby IR remote sensor pod
+    draw_text(frame, "PWR", 495, 805, 0x8F98A5, WINDOW_WIDTH);
+    draw_tactile_button(
+        frame,
+        PixelRect {
+            x: 486,
+            y: 817,
+            w: 28,
+            h: 15,
+        },
+        0x363A43,
+        true,
+    );
+    draw_led(frame, 529, 824);
+    draw_text(frame, "IR", 563, 805, 0x7A8390, WINDOW_WIDTH);
+    draw_ir_window(
+        frame,
+        PixelRect {
+            x: 545,
+            y: 816,
+            w: 44,
+            h: 17,
+        },
+    );
+
+    // Tactile channel / volume / AV rocker pills (right side of bay)
+    draw_text(frame, "AV", 620, 805, 0x8F98A5, WINDOW_WIDTH);
+    draw_text(frame, "VOL -", 646, 805, 0x8F98A5, WINDOW_WIDTH);
+    draw_text(frame, "+", 679, 805, 0x8F98A5, WINDOW_WIDTH);
+    draw_text(frame, "CH -", 704, 805, 0x8F98A5, WINDOW_WIDTH);
+    draw_text(frame, "+", 735, 805, 0x8F98A5, WINDOW_WIDTH);
+    for (i, bx) in [614usize, 642, 670, 698, 726].into_iter().enumerate() {
+        let base = if i == 0 { 0x31353D } else { 0x393E47 };
+        draw_tactile_button(
+            frame,
+            PixelRect {
+                x: bx,
+                y: 818,
+                w: 22,
+                h: 14,
+            },
+            base,
+            false,
+        );
     }
 }
 
@@ -13573,31 +13533,53 @@ fn scale_pixel(pixel: u32, shade: u32) -> u32 {
     )
 }
 
+#[inline]
+fn blend_rgb_256(bg: u32, fg: u32, fg_cov: u32) -> u32 {
+    let inv = 256 - fg_cov;
+    let rb = ((((bg & 0x00FF00FF) * inv) + ((fg & 0x00FF00FF) * fg_cov)) >> 8) & 0x00FF00FF;
+    let g = ((((bg >> 8) & 0xFF) * inv) + (((fg >> 8) & 0xFF) * fg_cov)) >> 8;
+    rb | ((g & 0xFF) << 8)
+}
+
 fn composite_screen_fast(
     result: &mut [u32],
+    tv_frame_bg: &[u32],
     game_output: &[u32],
     screen_curve_table: &[u32],
     window_width: usize,
 ) {
     debug_assert!(screen_curve_table.len() >= SCREEN_W * SCREEN_H);
+    debug_assert!(tv_frame_bg.len() >= (SCREEN_Y + SCREEN_H) * window_width);
 
-    // Only touch the CRT screen area on the persistent composite buffer.
-    // The table gives the tube a slight convex-glass bow without moving the cabinet.
-    for src_y in 0..SCREEN_H {
-        let dst_row_start = (src_y + SCREEN_Y) * window_width + SCREEN_X;
-        let table_row_start = src_y * SCREEN_W;
-        for src_x in 0..SCREEN_W {
-            let sample = unsafe { *screen_curve_table.get_unchecked(table_row_start + src_x) };
-            let src_idx = (sample & SCREEN_CURVE_SRC_MASK) as usize;
-            let shade = sample >> SCREEN_CURVE_SRC_BITS;
+    for dst_y in 0..SCREEN_H {
+        let dst_row_start = (dst_y + SCREEN_Y) * window_width + SCREEN_X;
+        let table_row_start = dst_y * SCREEN_W;
+        for dst_x in 0..SCREEN_W {
+            let src_idx = table_row_start + dst_x;
+            let dst_idx = dst_row_start + dst_x;
+            let sample = unsafe { *screen_curve_table.get_unchecked(src_idx) };
+            let coverage = sample >> SCREEN_CURVE_COV_SHIFT;
+            if coverage == 0 {
+                unsafe {
+                    *result.get_unchecked_mut(dst_idx) = *tv_frame_bg.get_unchecked(dst_idx);
+                }
+                continue;
+            }
+            let shade = sample & SCREEN_CURVE_SHADE_MASK;
             let pixel = unsafe { *game_output.get_unchecked(src_idx) };
-            let out = if shade == 256 {
+            let shaded = if shade == 256 {
                 pixel
             } else {
                 scale_pixel(pixel, shade)
             };
+            let out = if coverage >= 256 {
+                shaded
+            } else {
+                let bg = unsafe { *tv_frame_bg.get_unchecked(dst_idx) };
+                blend_rgb_256(bg, shaded, coverage)
+            };
             unsafe {
-                *result.get_unchecked_mut(dst_row_start + src_x) = out;
+                *result.get_unchecked_mut(dst_idx) = out;
             }
         }
     }
@@ -13607,55 +13589,51 @@ fn build_glare_table() -> Vec<u8> {
     let mut table = vec![0u8; SCREEN_W * SCREEN_H];
 
     for y in 0..SCREEN_H {
+        let win_y = SCREEN_Y as f32 + y as f32 + 0.5;
+        let fy = y as f64 / SCREEN_H as f64;
+        let ny = fy * 2.0 - 1.0;
         for x in 0..SCREEN_W {
-            let fx = x as f64 / SCREEN_W as f64; // 0..1
-            let fy = y as f64 / SCREEN_H as f64; // 0..1
-            let nx = fx * 2.0 - 1.0; // -1..1
-            let ny = fy * 2.0 - 1.0; // -1..1
+            let win_x = SCREEN_X as f32 + x as f32 + 0.5;
+            let d_px = crt_tube_sdf_px(win_x, win_y);
+            if d_px > -3.0 {
+                table[y * SCREEN_W + x] = 0;
+                continue;
+            }
 
-            // Edge distance for Fresnel and fading
-            let edge_dist = nx.abs().max(ny.abs()).min(1.0);
+            let fx = x as f64 / SCREEN_W as f64;
+            let nx = fx * 2.0 - 1.0;
+            let inner_d = (-d_px) as f64;
 
-            let fresnel_t = ((edge_dist - 0.58).max(0.0) / 0.42).min(1.0);
-            let fresnel = fresnel_t.powi(3) * (24.0 + (1.0 - ny.abs()) * 10.0);
+            let perimeter_fresnel = if inner_d < 22.0 {
+                let ft = (1.0 - (inner_d - 3.0).max(0.0) / 19.0).clamp(0.0, 1.0);
+                ft * ft * (20.0 + (1.0 - fy * 0.45) * 14.0)
+            } else {
+                0.0
+            };
 
-            // Soft, asymmetric room reflections over convex CRT glass.
-            // The curve keeps the screen readable while avoiding a flat LCD-like band.
-            let top_curve = 0.115 + (fx - 0.44) * (fx - 0.44) * 0.105;
-            let top_width = 0.043 + (fx - 0.36).abs() * 0.018;
+            let top_curve = 0.12 + (fx - 0.40) * (fx - 0.40) * 0.16;
+            let top_width = 0.040 + (fx - 0.34).abs() * 0.018;
             let top_band = (-(((fy - top_curve) / top_width).powi(2)) / 2.0).exp();
-            let top_fade = (1.0 - ((fx - 0.40).abs() / 0.52).powi(4)).max(0.0);
-            let top_sheen = top_band * top_fade * 52.0;
+            let top_fade = (1.0 - ((fx - 0.38).abs() / 0.50).powi(4)).max(0.0);
+            let top_sheen = top_band * top_fade * 44.0;
 
-            let broad_curve = 0.255 - 0.072 * nx * nx;
-            let broad_band = (-(((fy - broad_curve) / 0.105).powi(2)) / 2.0).exp();
-            let broad_fade = (1.0 - (nx.abs() - 0.78).max(0.0) * 4.5).max(0.0);
-            let broad_sheen = broad_band * broad_fade * 18.0;
+            let broad_curve = 0.24 - 0.085 * nx * nx;
+            let broad_band = (-(((fy - broad_curve) / 0.098).powi(2)) / 2.0).exp();
+            let broad_fade = (1.0 - (nx.abs() - 0.76).max(0.0) * 4.5).max(0.0);
+            let broad_sheen = broad_band * broad_fade * 16.0;
 
-            let side_left = (-(((fx - 0.065) / 0.045).powi(2)) / 2.0).exp()
-                * (-(((fy - 0.42) / 0.50).powi(2)) / 2.0).exp()
+            let left_curve_x = 0.070 + ny * ny * 0.022;
+            let side_left = (-(((fx - left_curve_x) / 0.042).powi(2)) / 2.0).exp()
+                * (-(((fy - 0.40) / 0.46).powi(2)) / 2.0).exp()
                 * 18.0;
-            let side_right = (-(((fx - 0.935) / 0.05).powi(2)) / 2.0).exp()
-                * (-(((fy - 0.40) / 0.48).powi(2)) / 2.0).exp()
-                * 12.0;
+            let right_curve_x = 0.930 - ny * ny * 0.022;
+            let side_right = (-(((fx - right_curve_x) / 0.046).powi(2)) / 2.0).exp()
+                * (-(((fy - 0.42) / 0.44).powi(2)) / 2.0).exp()
+                * 11.0;
 
-            let small_glint_x = (fx - 0.63) / 0.18;
-            let small_glint_y = (fy - 0.18) / 0.055;
-            let small_glint =
-                (-(small_glint_x * small_glint_x + small_glint_y * small_glint_y) / 2.0).exp()
-                    * 15.0;
-
-            let bottom_glow_t = ((fy - 0.85).max(0.0) / 0.15).min(1.0);
-            let bottom_center = (-(nx * nx) * 3.0).exp();
-            let bottom = bottom_glow_t * bottom_center * 12.0;
-
-            let total =
-                (fresnel + top_sheen + broad_sheen + side_left + side_right + small_glint + bottom)
-                    .clamp(0.0, 96.0) as u8;
-
-            // Zero out near border (glass-bezel junction has no glare)
-            let in_border = !(4..SCREEN_W - 4).contains(&x) || !(4..SCREEN_H - 4).contains(&y);
-            table[y * SCREEN_W + x] = if in_border { 0 } else { total };
+            let total = (perimeter_fresnel + top_sheen + broad_sheen + side_left + side_right)
+                .clamp(0.0, 88.0) as u8;
+            table[y * SCREEN_W + x] = total;
         }
     }
     table
@@ -13665,12 +13643,20 @@ fn build_glare_table() -> Vec<u8> {
 fn build_glass_thickness_table() -> Vec<u16> {
     let mut table = vec![0u16; SCREEN_W * SCREEN_H];
     for y in 0..SCREEN_H {
+        let win_y = SCREEN_Y as f32 + y as f32 + 0.5;
         let fy = (y as f64 / SCREEN_H as f64) * 2.0 - 1.0;
-        let edge_y = ((fy.abs() - 0.3).max(0.0) / 0.7 * 256.0) as u16;
         for x in 0..SCREEN_W {
+            let win_x = SCREEN_X as f32 + x as f32 + 0.5;
+            let d_px = crt_tube_sdf_px(win_x, win_y);
+            if d_px >= 0.0 {
+                table[y * SCREEN_W + x] = u16::MAX;
+                continue;
+            }
             let fx = (x as f64 / SCREEN_W as f64) * 2.0 - 1.0;
-            let edge_x = ((fx.abs() - 0.3).max(0.0) / 0.7 * 256.0) as u16;
-            table[y * SCREEN_W + x] = (edge_x + edge_y) / 2;
+            let radial = (fx * fx * 0.45 + fy * fy * 0.55).sqrt().clamp(0.0, 1.4);
+            let edge_ring = ((42.0 + d_px as f64).max(0.0) / 42.0).clamp(0.0, 1.0);
+            let thickness = (radial * 150.0 + edge_ring * 106.0).clamp(0.0, 256.0) as u16;
+            table[y * SCREEN_W + x] = thickness;
         }
     }
     table
@@ -13845,7 +13831,7 @@ fn apply_chromatic_aberration(
 }
 
 fn get_small_glyph(ch: char) -> [u8; 5] {
-    match ch {
+    match ch.to_ascii_uppercase() {
         'A' => [0b111, 0b101, 0b111, 0b101, 0b101],
         'B' => [0b110, 0b101, 0b110, 0b101, 0b110],
         'C' => [0b111, 0b100, 0b100, 0b100, 0b111],
@@ -13859,7 +13845,7 @@ fn get_small_glyph(ch: char) -> [u8; 5] {
         'K' => [0b101, 0b110, 0b100, 0b110, 0b101],
         'L' => [0b100, 0b100, 0b100, 0b100, 0b111],
         'M' => [0b101, 0b111, 0b111, 0b101, 0b101],
-        'N' => [0b101, 0b111, 0b111, 0b101, 0b101],
+        'N' => [0b111, 0b101, 0b101, 0b101, 0b101],
         'O' => [0b111, 0b101, 0b101, 0b101, 0b111],
         'P' => [0b111, 0b101, 0b111, 0b100, 0b100],
         'Q' => [0b111, 0b101, 0b101, 0b111, 0b001],
@@ -13875,6 +13861,18 @@ fn get_small_glyph(ch: char) -> [u8; 5] {
         '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
         '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
         '2' => [0b111, 0b001, 0b111, 0b100, 0b111],
+        '3' => [0b111, 0b001, 0b111, 0b001, 0b111],
+        '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
+        '5' => [0b111, 0b100, 0b111, 0b001, 0b111],
+        '6' => [0b111, 0b100, 0b111, 0b101, 0b111],
+        '7' => [0b111, 0b001, 0b001, 0b010, 0b010],
+        '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
+        '9' => [0b111, 0b101, 0b111, 0b001, 0b111],
+        '-' => [0b000, 0b000, 0b111, 0b000, 0b000],
+        '+' => [0b000, 0b010, 0b111, 0b010, 0b000],
+        '/' => [0b001, 0b001, 0b010, 0b100, 0b100],
+        ':' => [0b000, 0b010, 0b000, 0b010, 0b000],
+        '.' => [0b000, 0b000, 0b000, 0b000, 0b010],
         _ => [0b000, 0b000, 0b000, 0b000, 0b000],
     }
 }
@@ -13903,102 +13901,6 @@ fn draw_text(
             }
         }
         cursor_x += 4; // 3px char + 1px gap
-    }
-}
-
-#[allow(clippy::ptr_arg)]
-fn build_console_overlay(frame: &mut Vec<u32>, tv_h: usize, win_w: usize, win_h: usize) {
-    let table_h = (win_h - tv_h).max(1);
-    for y in tv_h..win_h {
-        for x in 0..win_w {
-            let idx = y * win_w + x;
-            if idx < frame.len() {
-                let dy = y - tv_h;
-                let fy = dy as f32 / table_h as f32;
-                let top_shadow = if dy < 30 {
-                    (30 - dy) as f32 / 30.0
-                } else {
-                    0.0
-                };
-                let front_rolloff = ((fy - 0.76).max(0.0) / 0.24).min(1.0);
-                let center_lift = (1.0 - (fy - 0.48).abs() * 1.8).max(0.0) * 15.0;
-
-                let plank = x / 168;
-                let plank_tint = ((plank.wrapping_mul(29) % 19) as i32) - 9;
-                let seam = x % 168;
-                let seam_shadow = if !(2..=165).contains(&seam) { -16 } else { 0 };
-                let long_grain = if ((x / 21 + y / 5 + plank * 3) % 7) == 0 {
-                    -7
-                } else {
-                    0
-                };
-                let fine_grain =
-                    ((x.wrapping_mul(17) ^ y.wrapping_mul(31) ^ (x / 13).wrapping_mul(11)) % 21)
-                        as i32
-                        - 10;
-                let knot = if ((x + plank * 53) % 271) < 22 && ((dy + x / 37) % 19) < 5 {
-                    -10
-                } else {
-                    0
-                };
-
-                let shade = center_lift - top_shadow * 48.0 - front_rolloff * 24.0;
-                let r = (92.0 + shade) as i32
-                    + plank_tint
-                    + seam_shadow
-                    + fine_grain
-                    + long_grain
-                    + knot;
-                let g = (50.0 + shade * 0.48) as i32
-                    + plank_tint / 2
-                    + seam_shadow / 2
-                    + fine_grain / 2;
-                let b = (25.0 + shade * 0.22) as i32 + plank_tint / 4 + fine_grain / 4;
-                frame[idx] = rgb(
-                    r.clamp(0, 255) as u32,
-                    g.clamp(0, 255) as u32,
-                    b.clamp(0, 255) as u32,
-                );
-            }
-        }
-    }
-
-    for y in tv_h..(tv_h + 16).min(win_h) {
-        let dy = y - tv_h;
-        let alpha = (0.52 - dy as f32 * 0.026).max(0.0);
-        for x in 28..win_w.saturating_sub(28) {
-            let idx = y * win_w + x;
-            if idx < frame.len() {
-                frame[idx] = blend_color(frame[idx], 0x080503, alpha);
-            }
-        }
-    }
-
-    let back_edge_y = tv_h + 1;
-    if back_edge_y < win_h {
-        for x in 46..win_w.saturating_sub(46) {
-            let idx = back_edge_y * win_w + x;
-            if idx < frame.len() {
-                frame[idx] = 0x1B0E06;
-            }
-        }
-    }
-
-    let front_lip_y = win_h.saturating_sub(18);
-    for y in front_lip_y..win_h {
-        let ly = y - front_lip_y;
-        let highlight = ly == 0;
-        for x in 0..win_w {
-            let idx = y * win_w + x;
-            if idx < frame.len() {
-                if highlight && (60..win_w.saturating_sub(60)).contains(&x) {
-                    frame[idx] = blend_color(frame[idx], 0xA76632, 0.46);
-                } else {
-                    let alpha = 0.10 + ly as f32 * 0.018;
-                    frame[idx] = blend_color(frame[idx], 0x2E1609, alpha);
-                }
-            }
-        }
     }
 }
 
@@ -14500,6 +14402,124 @@ mod tests {
         assert_eq!(
             vignette, expected_vignette,
             "vignette_table must immediately reflect new vignette_strength for live preview"
+        );
+    }
+
+    #[test]
+    fn barrel_distortion_table_curves_convex_and_preserves_cardinal_extents() {
+        assert_eq!(
+            build_distortion_table_with_curvature(0),
+            build_flat_distortion_table()
+        );
+
+        let curved = build_distortion_table_with_curvature(28);
+        for (x, y) in [
+            (SCREEN_W / 2, 0),
+            (SCREEN_W / 2, SCREEN_H - 1),
+            (0, SCREEN_H / 2),
+            (SCREEN_W - 1, SCREEN_H / 2),
+        ] {
+            let entry = curved[y * SCREEN_W + x];
+            assert_ne!(
+                entry.0, 0xFFFFFFFF,
+                "cardinal midpoint ({x}, {y}) should remain inside valid source coordinates"
+            );
+        }
+
+        let top_center = curved[40 * SCREEN_W + SCREEN_W / 2];
+        let top_side = curved[40 * SCREEN_W + 60];
+        assert_ne!(top_side.0, 0xFFFFFFFF);
+        assert!(
+            top_side.1 < top_center.1,
+            "convex barrel arch must pull side scanlines closer to the top edge than the center: side={} center={}",
+            top_side.1,
+            top_center.1
+        );
+    }
+
+    #[test]
+    fn screen_curve_table_arches_edges_and_composite_restores_bezel_bg() {
+        let curve = build_screen_curve_table();
+        let cov_at = |x: usize, y: usize| curve[y * SCREEN_W + x] >> SCREEN_CURVE_COV_SHIFT;
+
+        assert_eq!(cov_at(SCREEN_W / 2, SCREEN_H / 2), 256);
+        assert_eq!(cov_at(SCREEN_W / 2, 2), 256);
+        assert_eq!(cov_at(SCREEN_W / 2, SCREEN_H - 3), 256);
+        assert_eq!(cov_at(2, SCREEN_H / 2), 256);
+        assert_eq!(cov_at(SCREEN_W - 3, SCREEN_H / 2), 256);
+
+        assert_eq!(cov_at(0, 0), 0);
+        assert_eq!(cov_at(36, 2), 0);
+        assert_eq!(cov_at(2, 36), 0);
+        assert!(
+            curve
+                .iter()
+                .any(|&s| (1..256).contains(&(s >> SCREEN_CURVE_COV_SHIFT))),
+            "curved edge should include anti-aliased transition coverage values"
+        );
+
+        let mut tv_frame_bg = Vec::new();
+        build_tv_frame(&mut tv_frame_bg);
+        let crt_buf = vec![0x00FF8040u32; SCREEN_W * SCREEN_H];
+        let mut composite = vec![0x00123456u32; WINDOW_WIDTH * WINDOW_HEIGHT];
+
+        composite_screen_fast(&mut composite, &tv_frame_bg, &crt_buf, &curve, WINDOW_WIDTH);
+
+        for (sx, sy) in [(0usize, 0usize), (36, 2), (2, 36)] {
+            let idx = (SCREEN_Y + sy) * WINDOW_WIDTH + SCREEN_X + sx;
+            assert_eq!(
+                composite[idx], tv_frame_bg[idx],
+                "bezel background should be restored outside curved screen at ({sx}, {sy})"
+            );
+        }
+    }
+
+    #[test]
+    fn tv_window_omits_stand_and_renders_high_contrast_border_with_shadow() {
+        assert_eq!(WINDOW_WIDTH, 1092);
+        assert_eq!(WINDOW_HEIGHT, 880);
+
+        let mut frame = Vec::new();
+        build_tv_frame(&mut frame);
+        let luma_at = |x: usize, y: usize| -> u32 {
+            let p = frame[y * WINDOW_WIDTH + x];
+            let r = (p >> 16) & 0xFF;
+            let g = (p >> 8) & 0xFF;
+            let b = p & 0xFF;
+            (r + g + b) / 3
+        };
+
+        let cx = WINDOW_WIDTH / 2;
+        let corner_backdrop = luma_at(2, 2);
+        let top_shadow = luma_at(cx, 10);
+        let top_border = luma_at(cx, 14);
+        let top_casing = luma_at(cx, 24);
+        let bottom_border = luma_at(cx, 857);
+        let bottom_shadow = luma_at(cx, 866);
+
+        assert!(
+            corner_backdrop > 50,
+            "expected slate corner backdrop luma > 50, got {corner_backdrop}"
+        );
+        assert!(
+            top_shadow <= 25 && top_shadow + 30 < corner_backdrop,
+            "expected dark top shadow at y=10 (luma={top_shadow}, corner={corner_backdrop})"
+        );
+        assert!(
+            top_border > 150,
+            "expected high-contrast top TV border at y=14, got luma={top_border}"
+        );
+        assert!(
+            bottom_border > 115,
+            "expected high-contrast bottom TV border at y=857, got luma={bottom_border}"
+        );
+        assert!(
+            (40..=90).contains(&top_casing),
+            "expected dark charcoal TV casing at y=24, got luma={top_casing}"
+        );
+        assert!(
+            bottom_shadow < 20,
+            "expected dark bottom shadow with no stand at y=866, got luma={bottom_shadow}"
         );
     }
 }

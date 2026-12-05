@@ -101,7 +101,7 @@ fn metaos_zero_setup_boots_to_home_and_launches_oxide_runner() {
     assert_eq!(home_report.final_ui_state, "menu:home");
     let (cw, ch, home_pixels) =
         decode_png_rgb(&fs::read(&home_png).unwrap()).expect("decode home cabinet png");
-    assert_eq!((cw, ch), (1240, 994));
+    assert_eq!((cw, ch), (1092, 880));
     assert!(home_pixels.iter().any(|&p| (p & 0x00FF_FFFF) != 0));
 
     let launch_png = root.join("launch_raw.png");
