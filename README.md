@@ -131,9 +131,22 @@ nes.pixel(x, y, color) -- Draw overlay pixel
 nes.log(text)         -- Print to stderr
 ```
 
-## Headless Diagnostics
+## Headless Diagnostics & Automation
 
-OxideNES can generate and run an IP-safe diagnostic cartridge headlessly:
+OxideNES supports headless ROM execution, MetaOS menu scripting, PNG validation screenshots, and JSON telemetry reports directly from `oxidenes`:
+
+```bash
+# Run built-in diagnostic cartridge headlessly and capture raw + CRT cabinet PNGs
+oxidenes --headless --diagnostic-rom --frames 20 --render-mode both \
+  --screenshot target/val/final.png --report-json target/val/report.json
+
+# Script MetaOS menu navigation and capture intermediate cabinet frames
+oxidenes --headless --headless-menu --frames 25 \
+  --input-script "wait:2; tap:menu:down; tap:menu:enter; wait:5" \
+  --screenshot-frames 1,10,25 --screenshot-dir target/val/menu --render-mode cabinet
+```
+
+OxideNES can also generate and run the full diagnostic cartridge telemetry suite:
 
 ```powershell
 cargo run --bin oxidenes-diagnostic -- --bundle-dir target/diagnostics/latest-bundle --no-stdout

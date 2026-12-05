@@ -391,10 +391,6 @@ impl Bus {
         let Some(apu_state) = reader.read_len_prefixed_u32() else {
             return false;
         };
-        if !self.apu.load_state(apu_state) {
-            return false;
-        }
-
-        true
+        self.apu.load_state(apu_state)
     }
 }

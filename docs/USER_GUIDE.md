@@ -148,10 +148,21 @@ Important files and folders:
 | `config.json` | Settings, input bindings, recent games, favorites, selected ROM directory |
 | `romdb.json` | Optional user ROM metadata overrides |
 | `saves/` | Save states, thumbnails, and battery-backed SRAM files |
-| `screenshots/` | PPM screenshots saved with F8 |
+| `screenshots/` | PNG screenshots saved with F8 |
 | `recordings/` | Input recordings and FM2 exports |
 | `cheats/` | Per-ROM cheat-code files |
 | `achievements/` | Optional local achievement definitions |
+
+## Headless CLI Automation
+
+Run OxideNES without opening a GUI window for automated validation and screenshot capture:
+
+```bash
+oxidenes --headless --diagnostic-rom --frames 20 --render-mode both \
+  --screenshot out/final.png --report-json out/report.json
+```
+
+Useful options include `--headless-menu`, `--input-script`, `--input-script-file`, `--screenshot-dir`, `--screenshot-frames`, `--screenshot-every`, `--watch-ram`, `--load-state-in`, `--save-state-out`, and `--sram-path`. Run `oxidenes --help` for the complete flag reference.
 
 Save-state and SRAM filenames are based on the loaded ROM file stem. If you rename or move a ROM, old saves may not appear until the file stem matches again.
 
