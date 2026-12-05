@@ -91,7 +91,7 @@ fn headless_diagnostic_rom_renders_both_raw_and_cabinet_pngs_and_report() {
 
     let (cw, ch, cabinet_pixels) =
         decode_png_rgb(&fs::read(&cabinet_png).unwrap()).expect("decode cabinet PNG");
-    assert_eq!((cw, ch), (1240, 994));
+    assert_eq!((cw, ch), (1092, 880));
     assert!(cabinet_pixels.iter().any(|&p| (p & 0x00FF_FFFF) != 0));
 
     let report: HeadlessRunReport =
@@ -165,7 +165,7 @@ fn headless_menu_scripts_navigation_and_captures_distinct_cabinet_frames() {
         let shot = shots_dir.join(format!("frame_{frame:05}.png"));
         assert!(shot.is_file(), "missing shot {}", shot.display());
         let (w, h, _) = decode_png_rgb(&fs::read(&shot).unwrap()).expect("decode cabinet PNG");
-        assert_eq!((w, h), (1240, 994));
+        assert_eq!((w, h), (1092, 880));
     }
 
     assert_ne!(

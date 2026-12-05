@@ -91,6 +91,8 @@ pub struct EmulatorConfig {
     pub auto_discover_roms: bool,
     #[serde(default)]
     pub watch_directories: Vec<String>,
+    #[serde(default)]
+    pub tv_curved_default_applied: bool,
 }
 
 impl Default for KeyBindings {
@@ -168,7 +170,7 @@ impl Default for EmulatorConfig {
         Self {
             recent_games: Vec::new(),
             crt_enabled: true,
-            barrel_distortion: false,
+            barrel_distortion: true,
             audio_volume: 100,
             key_bindings: None,
             region: "ntsc".to_string(),
@@ -181,6 +183,7 @@ impl Default for EmulatorConfig {
             rom_directory: None,
             auto_discover_roms: false,
             watch_directories: Vec::new(),
+            tv_curved_default_applied: true,
         }
     }
 }
@@ -243,6 +246,15 @@ fn migrate_config(mut cfg: EmulatorConfig) -> (EmulatorConfig, bool) {
 
     if cfg.config_version < 3 {
         cfg.config_version = 3;
+        migrated = true;
+    }
+
+    if !cfg.tv_curved_default_applied {
+        cfg.barrel_distortion = true;
+        if cfg.crt_config.curvature_strength <= 15 {
+            cfg.crt_config.curvature_strength = 28;
+        }
+        cfg.tv_curved_default_applied = true;
         migrated = true;
     }
 
@@ -400,6 +412,36 @@ mod tests {
             reloaded.watch_directories,
             vec!["/tmp/homebrew".to_string()]
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_config_enables_curved_tv_once_and_respects_later_toggle() {
+        let path = temp_config_path("curved_tv_migration");
+        let dir = path.parent().expect("config dir").to_path_buf();
+        fs::create_dir_all(&dir).unwrap();
+
+        let legacy_json = r#"{
+            "recent_games": [],
+            "crt_enabled": true,
+            "barrel_distortion": false,
+            "audio_volume": 100,
+            "config_version": 3
+        }"#;
+        fs::write(&path, legacy_json).unwrap();
+
+        let migrated = load_config_from_path(&path);
+        assert!(migrated.barrel_distortion);
+        assert!(migrated.tv_curved_default_applied);
+        assert_eq!(migrated.crt_config.curvature_strength, 28);
+
+        let mut manual_flat = migrated;
+        manual_flat.barrel_distortion = false;
+        save_config_to_path(&manual_flat, &path);
+
+        let reloaded = load_config_from_path(&path);
+        assert!(!reloaded.barrel_distortion);
+        assert!(reloaded.tv_curved_default_applied);
         let _ = fs::remove_dir_all(dir);
     }
 }

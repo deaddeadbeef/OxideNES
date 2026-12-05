@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 // ── Screen geometry constants ────────────────────────────────────────────────
 pub const SCREEN_W: usize = 900;
 pub const SCREEN_H: usize = 675;
-pub const SCREEN_X: usize = 170;
-pub const SCREEN_Y: usize = 70;
+pub const SCREEN_X: usize = 96;
+pub const SCREEN_Y: usize = 64;
 /// Number of rows per processing chunk.
 const PAR_ROWS: usize = 16;
 
@@ -43,7 +43,7 @@ impl Default for CrtConfig {
             phosphor_warmth: 30,
             vignette_strength: 20,
             blur_amount: 0,
-            curvature_strength: 15,
+            curvature_strength: 28,
             mask_mode: CrtMaskMode::SlotMask,
             mask_intensity: 50,
             brightness: 0,
@@ -1161,6 +1161,10 @@ pub fn glass_inner_loop(
                     }
 
                     let glare_idx = glare_row + x;
+                    let raw_thickness = unsafe { *thickness_table.get_unchecked(glare_idx) };
+                    if raw_thickness == u16::MAX {
+                        continue;
+                    }
                     let glare_base = unsafe { *glare_table.get_unchecked(glare_idx) as u32 };
 
                     let buf_idx = local_y * window_width + SCREEN_X + x;
@@ -1172,8 +1176,7 @@ pub fn glass_inner_loop(
                     let grey = ((r + g + b) * 171) >> 9;
 
                     if tint_strength > 1 {
-                        let thickness =
-                            256 + unsafe { *thickness_table.get_unchecked(glare_idx) } as u32;
+                        let thickness = 256 + raw_thickness as u32;
                         let tint = tint_strength * thickness / 256;
 
                         r = r + ((grey.saturating_sub(r) * tint * 205) >> 13);
