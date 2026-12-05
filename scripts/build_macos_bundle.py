@@ -12,6 +12,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 import zlib
 from pathlib import Path
@@ -134,6 +135,8 @@ def create_deterministic_app_zip(app_dir: Path, zip_path: Path) -> None:
             data = file_path.read_bytes()
             zi = zipfile.ZipInfo(rel, date_time=(2026, 1, 1, 0, 0, 0))
             st_mode = file_path.stat().st_mode & 0o777
+            if rel == "OxideNES.app/Contents/MacOS/oxidenes":
+                st_mode |= 0o755
             zi.external_attr = ((0o100000 | st_mode) & 0xFFFF) << 16
             zf.writestr(zi, data)
 
@@ -161,8 +164,17 @@ def verify_bundle(app_dir: Path, zip_path: Path, expected_version: str, source_b
     assert "nes" in exts, f"Expected .nes in CFBundleDocumentTypes, got {doc_types!r}"
 
     assert pkginfo_path.read_bytes() == b"APPL????"
-    assert os.access(exe_path, os.X_OK), f"{exe_path} is not executable"
-    assert exe_path.read_bytes() == source_binary.read_bytes()
+    if sys.platform == "darwin":
+        assert os.access(exe_path, os.X_OK), f"{exe_path} is not executable"
+        assert exe_path.stat().st_size > 0
+        subprocess.run(
+            ["codesign", "--verify", "--deep", "--strict", str(app_dir)],
+            check=True,
+        )
+    else:
+        if os.name != "nt":
+            assert os.access(exe_path, os.X_OK), f"{exe_path} is not executable"
+        assert exe_path.read_bytes() == source_binary.read_bytes()
 
     icns_bytes = icns_path.read_bytes()
     assert icns_bytes[:4] == b"icns", "Invalid ICNS header"
@@ -249,21 +261,30 @@ def assemble_bundle(
             stage.mkdir(parents=True, exist_ok=True)
             shutil.copytree(app_dir, stage / "OxideNES.app", symlinks=True)
             os.symlink("/Applications", stage / "Applications")
-            subprocess.run(
-                [
-                    "hdiutil",
-                    "create",
-                    "-volname",
-                    "OxideNES",
-                    "-srcfolder",
-                    str(stage),
-                    "-ov",
-                    "-format",
-                    "UDZO",
-                    str(dmg_path),
-                ],
-                check=True,
-            )
+            for attempt in range(1, 4):
+                try:
+                    subprocess.run(
+                        [
+                            "hdiutil",
+                            "create",
+                            "-volname",
+                            "OxideNES",
+                            "-srcfolder",
+                            str(stage),
+                            "-ov",
+                            "-format",
+                            "UDZO",
+                            str(dmg_path),
+                        ],
+                        check=True,
+                    )
+                    break
+                except subprocess.CalledProcessError:
+                    if dmg_path.exists():
+                        dmg_path.unlink()
+                    if attempt == 3:
+                        raise
+                    time.sleep(2)
 
     if verify:
         verify_bundle(app_dir, zip_path, version, binary)

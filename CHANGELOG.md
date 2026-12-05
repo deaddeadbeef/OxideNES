@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.3.53] - 2026-12-05
+
+### Added
+- Native macOS AppKit client (`macos/oxidenes_macos.m`), deterministic `.app`/`.dmg` bundle packager (`scripts/build_macos_bundle.py`), and Windows/macOS desktop shortcut, menu bar, drag-and-drop, and file-picker parity.
+- Autonomous ROM discovery (`--discover-roms`, `--clean-broken-links`, `--restore-dismissed-roms`) and central `~/.nes-emulator/roms` symlink vault with cross-platform `.nes.link` fallback, CRC32 deduplication, self-healing moved links, and MetaOS unlink/dismiss controls.
+- Enriched NES MetaOS Home launcher, recursive ROM Shelf search, and Cartridge Inspector with save-slot thumbnails.
+- Built-in synthesized `OXIDE RUNNER` playable test cartridge (`--test-game`, `--export-test-rom`) and headless CLI validation runner (`--headless`, `--headless-menu`, `--input-script`, `--watch-ram`, `--report-json`, and PNG screenshots).
+
+### Changed
+- Rebuilt the emulator window into a compact stand-free `1092x880` 1990s curved CRT TV chassis with a high-contrast outer perimeter border, drop shadow, curved CRT defaults, and compact 8-cell menu sliders.
+- Hardened cross-platform macOS and Windows release packaging and symlink/bundle integration tests.
+
 ## [0.3.52] - 2026-07-12
 
 ### Changed

@@ -32,6 +32,15 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
+fn find_vault_entry(vault: &std::path::Path, stem: &str) -> PathBuf {
+    let direct = vault.join(format!("{stem}.nes"));
+    if fs::symlink_metadata(&direct).is_ok() {
+        direct
+    } else {
+        vault.join(format!("{stem}.nes.link"))
+    }
+}
+
 fn make_tagged_rom(tag_byte: u8) -> Vec<u8> {
     let mut rom = make_ines_rom(1, 1, 0, 0x00);
     rom[16] = 0xEA; // NOP
@@ -143,7 +152,7 @@ fn unlink_and_external_symlink_delete_respect_dismissed_and_restore() {
     assert_eq!(initial.newly_linked, 2);
 
     // 1. Explicit unlink via MetaOS API keeps source file intact and marks dismissed
-    let alpha_link = vault.join("alpha.nes");
+    let alpha_link = find_vault_entry(&vault, "alpha");
     unlink_rom_from_library(&alpha_link, &vault).expect("unlink alpha");
     assert!(
         alpha_src.is_file(),
@@ -155,7 +164,7 @@ fn unlink_and_external_symlink_delete_respect_dismissed_and_restore() {
     );
 
     // 2. External symlink removal in Finder/Explorer is detected on next scan without zombie relink
-    let beta_link = vault.join("beta.nes");
+    let beta_link = find_vault_entry(&vault, "beta");
     fs::remove_file(&beta_link).expect("simulate Finder/Explorer symlink deletion");
 
     let rescan = run_discovery_scan(std::slice::from_ref(&source), &vault, &romdb);
@@ -168,6 +177,7 @@ fn unlink_and_external_symlink_delete_respect_dismissed_and_restore() {
 
     // 3. Single-file explicit link clears dismissal for alpha only
     link_single_rom_to_library(&alpha_src, &vault).expect("re-link alpha explicitly");
+    let alpha_link = find_vault_entry(&vault, "alpha");
     assert!(read_rom_bytes(&alpha_link).is_ok());
 
     let rescan_after_alpha = run_discovery_scan(std::slice::from_ref(&source), &vault, &romdb);
@@ -179,6 +189,7 @@ fn unlink_and_external_symlink_delete_respect_dismissed_and_restore() {
     assert_eq!(restored, 1);
     let rescan_after_restore = run_discovery_scan(&[source], &vault, &romdb);
     assert_eq!(rescan_after_restore.newly_linked, 1);
+    let beta_link = find_vault_entry(&vault, "beta");
     assert!(read_rom_bytes(&beta_link).is_ok());
 
     let _ = fs::remove_dir_all(root);
@@ -202,7 +213,7 @@ fn moved_rom_self_heals_broken_link_preserving_save_stem_and_prune_removes_dead_
     let init = run_discovery_scan(&[root_a.clone(), root_b.clone()], &vault, &romdb);
     assert_eq!(init.newly_linked, 1);
 
-    let vault_link = vault.join("portable_hero.nes");
+    let vault_link = find_vault_entry(&vault, "portable_hero");
     assert_eq!(
         rom_save_stem(&vault_link.to_string_lossy()),
         Some("portable_hero".to_string())
@@ -385,12 +396,13 @@ fn headless_metaos_consolidates_and_unlinks_discovered_roms() {
     assert_eq!(r1.final_ui_state, "menu:rom_shelf");
     assert!(zeta_src.is_file(), "source zeta_brew.nes must be preserved");
     assert!(
-        fs::symlink_metadata(vault.join("zeta_brew.nes")).is_err(),
-        "zeta_brew.nes symlink must be unlinked from vault"
+        fs::symlink_metadata(vault.join("zeta_brew.nes")).is_err()
+            && fs::symlink_metadata(vault.join("zeta_brew.nes.link")).is_err(),
+        "zeta_brew link must be unlinked from vault"
     );
     assert!(
-        fs::symlink_metadata(vault.join("alpha_brew.nes")).is_ok(),
-        "alpha_brew.nes link should still exist in vault"
+        fs::symlink_metadata(find_vault_entry(&vault, "alpha_brew")).is_ok(),
+        "alpha_brew link should still exist in vault"
     );
 
     // Step 2: Re-open ROM Shelf, open CartridgeInspector on alpha_brew (row 1),
@@ -434,8 +446,9 @@ fn headless_metaos_consolidates_and_unlinks_discovered_roms() {
     assert_eq!(fs::read(&alpha_vault).unwrap(), alpha_bytes);
     // Rescan keeps zeta_brew dismissed
     assert!(
-        fs::symlink_metadata(vault.join("zeta_brew.nes")).is_err(),
-        "dismissed zeta_brew.nes must not reappear on rescan"
+        fs::symlink_metadata(vault.join("zeta_brew.nes")).is_err()
+            && fs::symlink_metadata(vault.join("zeta_brew.nes.link")).is_err(),
+        "dismissed zeta_brew must not reappear on rescan"
     );
 
     // Consolidating an already-copied vault file is idempotent, while missing files error cleanly

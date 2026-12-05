@@ -1,7 +1,7 @@
 // Native macOS AppKit bridge for OxideNES (manual retain/release, no ARC).
 
 #import <Cocoa/Cocoa.h>
-#import <Carbon/Carbon.h>
+#import <CoreServices/CoreServices.h>
 #include <objc/runtime.h>
 #include <pthread.h>
 #include <stdbool.h>
