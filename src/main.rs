@@ -3537,7 +3537,7 @@ fn print_cli_help() {
     println!("    --screenshot-dir <DIR>       Directory for frame PNG screenshots");
     println!("    --screenshot-frames <LIST>   Comma-separated 1-based frames to capture");
     println!("    --screenshot-every <N>       Capture a screenshot every N frames");
-    println!("    --render-mode <MODE>         raw (256x240), crt (900x675), cabinet (1240x994), or both");
+    println!("    --render-mode <MODE>         raw (256x240), crt (900x675), cabinet (1092x880), or both");
     println!("    --report-json <FILE>         Write JSON execution telemetry report");
     println!(
         "    --watch-ram <SPEC>           Addresses/ranges to dump in report (e.g. 0x0010..0x0020)"
