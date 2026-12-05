@@ -33,7 +33,13 @@ use oxidenes::input_mapping::{
     AnalogStickState,
 };
 use oxidenes::joypad::JoypadButton;
+use oxidenes::metaos::{
+    discover_folder_bookmarks, discover_save_slots, filter_shelf_entries, is_valid_rom_reference,
+    load_rom_slot_thumbnail, rom_display_label, save_state_slot_path, scan_rom_shelf,
+    CartridgeInspectorInfo, ShelfEntry,
+};
 use oxidenes::netplay::{NetplaySession, NetplayState};
+use oxidenes::platform_dialog::{drain_open_paths, pick_rom_file, pick_rom_folder};
 use oxidenes::png::write_png_rgb;
 use oxidenes::ppu::Region;
 use oxidenes::recording::{sha256, InputRecording};
@@ -44,6 +50,9 @@ use oxidenes::rom_library::{
 use oxidenes::romdb::RomDatabase;
 use oxidenes::scripting::ScriptEngine;
 use oxidenes::state_io::StateReader;
+use oxidenes::test_game::{
+    build_test_game_rom, is_builtin_test_game_path, TEST_GAME_TITLE, TEST_GAME_VIRTUAL_PATH,
+};
 use oxidenes::updater::Updater;
 
 // Single source of truth for all screen/window dimensions
@@ -216,7 +225,10 @@ enum OsdType {
 // =====================================================================
 
 fn save_state_dir() -> PathBuf {
-    config_dir().join("saves")
+    std::env::var_os("OXIDENES_SAVES_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| config_dir().join("saves"))
 }
 
 // =====================================================================
@@ -267,12 +279,7 @@ fn load_cheats(rom_name: &str) -> Vec<oxidenes::bus::GameGenieCode> {
 
 fn save_state_path(config: &EmulatorConfig, slot: u8) -> Option<PathBuf> {
     let recent = config.recent_games.first()?;
-    let filename = Path::new(recent).file_stem()?.to_string_lossy().to_string();
-    if slot <= 1 {
-        Some(save_state_dir().join(format!("{}.sav", filename)))
-    } else {
-        Some(save_state_dir().join(format!("{}.sav{}", filename, slot)))
-    }
+    save_state_slot_path(&save_state_dir(), recent, slot)
 }
 
 fn capture_thumbnail(frame_data: &[u32]) -> Vec<u8> {
@@ -619,8 +626,113 @@ enum SubMenu {
         browser: FileBrowser,
         mode: RomImportMode,
     },
+    RomShelf(RomShelfState),
+    CartridgeInspector(CartridgeInspectorState),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HomeActionKind {
+    LoadFavorite(usize),
+    LoadRecent(usize),
+    PlayTestGame,
+    OpenRomShelf,
+    OpenNativeFileDialog,
+    BrowseFolders,
+    OpenSettings,
+}
+
+#[derive(Clone)]
+struct RomShelfState {
+    entries: Vec<ShelfEntry>,
+    filtered: Vec<usize>,
+    query: String,
+    selected: usize,
+    scroll_offset: usize,
+}
+
+impl RomShelfState {
+    fn open(config: &EmulatorConfig, romdb: &RomDatabase, saves_dir: &Path) -> Self {
+        let entries = scan_rom_shelf(config, romdb, saves_dir);
+        let filtered = filter_shelf_entries(&entries, "");
+        Self {
+            entries,
+            filtered,
+            query: String::new(),
+            selected: 0,
+            scroll_offset: 0,
+        }
+    }
+
+    fn refilter(&mut self) {
+        self.filtered = filter_shelf_entries(&self.entries, &self.query);
+        if self.filtered.is_empty() {
+            self.selected = 0;
+            self.scroll_offset = 0;
+        } else {
+            self.selected = self.selected.min(self.filtered.len() - 1);
+            if self.selected < self.scroll_offset {
+                self.scroll_offset = self.selected;
+            }
+        }
+    }
+
+    fn selected_entry(&self) -> Option<&ShelfEntry> {
+        let entry_idx = *self.filtered.get(self.selected)?;
+        self.entries.get(entry_idx)
+    }
+}
+
+struct CartridgeInspectorState {
+    info: CartridgeInspectorInfo,
+    selected_action: usize,
+    slot_index: usize,
+    thumbnail: Option<Vec<u8>>,
+    return_to_shelf: Option<RomShelfState>,
+}
+
+impl CartridgeInspectorState {
+    fn open(
+        rom_path: &str,
+        return_to_shelf: Option<RomShelfState>,
+        config: &EmulatorConfig,
+        romdb: &RomDatabase,
+        saves_dir: &Path,
+    ) -> Result<Self, String> {
+        let info = CartridgeInspectorInfo::inspect(rom_path, config, romdb, saves_dir)?;
+        let thumbnail = info
+            .existing_slots
+            .first()
+            .copied()
+            .and_then(|slot| load_rom_slot_thumbnail(saves_dir, &info.path, slot));
+        Ok(Self {
+            info,
+            selected_action: 0,
+            slot_index: 0,
+            thumbnail,
+            return_to_shelf,
+        })
+    }
+
+    fn current_slot(&self) -> Option<u8> {
+        self.info.existing_slots.get(self.slot_index).copied()
+    }
+
+    fn reload_thumbnail(&mut self, saves_dir: &Path) {
+        self.thumbnail = self
+            .current_slot()
+            .and_then(|slot| load_rom_slot_thumbnail(saves_dir, &self.info.path, slot));
+    }
+
+    fn action_count(&self) -> usize {
+        if self.info.existing_slots.is_empty() {
+            3
+        } else {
+            4
+        }
+    }
+}
+
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 enum FolderSetupReturn {
     MainMenu,
@@ -678,7 +790,10 @@ struct InputSettingsState {
 }
 
 enum MenuAction {
-    LoadRom(String),
+    LoadRom {
+        path: String,
+        resume_slot: Option<u8>,
+    },
 }
 
 struct CabinetCompositor {
@@ -852,6 +967,11 @@ impl CabinetCompositor {
 // =====================================================================
 
 fn get_font_glyph(ch: char) -> [u8; 8] {
+    let ch = if ch.is_ascii_lowercase() {
+        ch.to_ascii_uppercase()
+    } else {
+        ch
+    };
     match ch {
         'A' => [0x18, 0x3C, 0x66, 0x66, 0x7E, 0x66, 0x66, 0x00],
         'B' => [0x7C, 0x66, 0x66, 0x7C, 0x66, 0x66, 0x7C, 0x00],
@@ -908,6 +1028,14 @@ fn get_font_glyph(ch: char) -> [u8; 8] {
         ']' => [0x3C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x3C, 0x00],
         '>' => [0x00, 0x30, 0x18, 0x0C, 0x18, 0x30, 0x00, 0x00],
         '<' => [0x00, 0x0C, 0x18, 0x30, 0x18, 0x0C, 0x00, 0x00],
+        '\'' => [0x18, 0x18, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00],
+        '?' => [0x3C, 0x66, 0x06, 0x0C, 0x18, 0x00, 0x18, 0x00],
+        '*' => [0x00, 0x66, 0x3C, 0x7E, 0x3C, 0x66, 0x00, 0x00],
+        '&' => [0x38, 0x6C, 0x38, 0x76, 0xDC, 0xCC, 0x76, 0x00],
+        '@' => [0x3C, 0x66, 0x6E, 0x6A, 0x6E, 0x60, 0x3C, 0x00],
+        '~' => [0x00, 0x00, 0x32, 0x7E, 0x4C, 0x00, 0x00, 0x00],
+        '|' => [0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x00],
+        '$' => [0x18, 0x3E, 0x58, 0x3C, 0x1A, 0x7C, 0x18, 0x00],
         // Arrow (right-pointing triangle)
         '\x10' => [0x00, 0x40, 0x60, 0x70, 0x78, 0x70, 0x60, 0x40],
         // Star
@@ -1023,6 +1151,84 @@ fn draw_prefixed_name_8x8(
     );
 }
 
+struct HomeLayout {
+    total_pages: usize,
+    page: usize,
+    fav_page: Vec<String>,
+    recent_items: Vec<(usize, String)>,
+    actions: Vec<HomeActionKind>,
+}
+
+fn compute_home_layout(
+    cfg: &EmulatorConfig,
+    favorites_page: usize,
+    favorites_valid: &[bool],
+) -> HomeLayout {
+    let valid_favorites: Vec<String> = cfg
+        .favorite_games
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| favorites_valid.get(*i).copied().unwrap_or(false))
+        .map(|(_, p)| p.clone())
+        .collect();
+    let total_favs = valid_favorites.len();
+    let per_page = 4usize;
+    let total_pages = if total_favs == 0 {
+        0
+    } else {
+        total_favs.div_ceil(per_page)
+    };
+    let page = favorites_page.min(total_pages.saturating_sub(1));
+    let page_start = page * per_page;
+    let page_end = (page_start + per_page).min(total_favs);
+    let fav_page = valid_favorites[page_start..page_end].to_vec();
+
+    // Fixed launcher block: 5 actions + optional separator line above (row budget: rows 4..=23 = 20 rows)
+    let launcher_rows = 5usize;
+    let fav_block_rows = if fav_page.is_empty() {
+        0
+    } else {
+        1 + fav_page.len() + 1 // header + items + separator
+    };
+    let recent_candidates: Vec<(usize, String)> = cfg
+        .recent_games
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| !cfg.favorite_games.contains(p))
+        .map(|(idx, p)| (idx, p.clone()))
+        .collect();
+    let available_after_fav_and_launcher =
+        20usize.saturating_sub(fav_block_rows + launcher_rows + 1);
+    let max_recent = if recent_candidates.is_empty() || available_after_fav_and_launcher < 2 {
+        0
+    } else {
+        (available_after_fav_and_launcher - 1).min(5)
+    };
+    let recent_items: Vec<(usize, String)> =
+        recent_candidates.into_iter().take(max_recent).collect();
+
+    let mut actions = Vec::with_capacity(fav_page.len() + recent_items.len() + 5);
+    for idx in 0..fav_page.len() {
+        actions.push(HomeActionKind::LoadFavorite(idx));
+    }
+    for idx in 0..recent_items.len() {
+        actions.push(HomeActionKind::LoadRecent(idx));
+    }
+    actions.push(HomeActionKind::PlayTestGame);
+    actions.push(HomeActionKind::OpenRomShelf);
+    actions.push(HomeActionKind::OpenNativeFileDialog);
+    actions.push(HomeActionKind::BrowseFolders);
+    actions.push(HomeActionKind::OpenSettings);
+
+    HomeLayout {
+        total_pages,
+        page,
+        fav_page,
+        recent_items,
+        actions,
+    }
+}
+
 fn selected_marquee_key(
     menu: &MenuState,
     cfg: &EmulatorConfig,
@@ -1030,45 +1236,21 @@ fn selected_marquee_key(
 ) -> String {
     match &menu.submenu {
         None => {
-            let valid_favorites: Vec<&String> = cfg
-                .favorite_games
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| favorites_valid.get(*i).copied().unwrap_or(false))
-                .map(|(_, p)| p)
-                .collect();
-            let total_favs = valid_favorites.len();
-            let per_page = 5usize;
-            let total_pages = if total_favs == 0 {
-                0
-            } else {
-                total_favs.div_ceil(per_page)
-            };
-            let page = menu.favorites_page.min(total_pages.saturating_sub(1));
-            let page_start = page * per_page;
-            let page_end = (page_start + per_page).min(total_favs);
-            let fav_count = page_end - page_start;
-
-            let mut current_row = 4usize;
-            if total_favs > 0 {
-                current_row += 1 + fav_count + 1;
+            let layout = compute_home_layout(cfg, menu.favorites_page, favorites_valid);
+            match layout.actions.get(menu.selected).copied() {
+                Some(HomeActionKind::LoadFavorite(i)) => format!("home:fav:{}", layout.fav_page[i]),
+                Some(HomeActionKind::LoadRecent(i)) => {
+                    format!("home:recent:{}", layout.recent_items[i].1)
+                }
+                _ => format!("home:item:{}", menu.selected),
             }
-            let recent_non_fav: Vec<&String> = cfg
-                .recent_games
-                .iter()
-                .filter(|p| !cfg.favorite_games.contains(p))
-                .collect();
-            let recent_count = recent_non_fav
-                .len()
-                .min((23_usize.saturating_sub(current_row)).min(8));
-
-            if menu.selected < fav_count {
-                format!("home:fav:{}", valid_favorites[page_start + menu.selected])
-            } else if menu.selected < fav_count + recent_count {
-                format!("home:recent:{}", recent_non_fav[menu.selected - fav_count])
-            } else {
-                format!("home:item:{}", menu.selected)
-            }
+        }
+        Some(SubMenu::RomShelf(shelf)) => shelf
+            .selected_entry()
+            .map(|entry| format!("shelf:{}", entry.path))
+            .unwrap_or_else(|| format!("shelf:empty:{}", shelf.query)),
+        Some(SubMenu::CartridgeInspector(state)) => {
+            format!("inspector:{}:{}", state.info.path, state.selected_action)
         }
         Some(SubMenu::FileBrowser(browser)) => browser
             .entries
@@ -1427,77 +1609,44 @@ fn render_home_screen(
     draw_text_centered_8x8(fb, "\x11 OXIDENES \x11", 2, MENU_GOLD);
     draw_separator_line(fb, 3);
 
+    let layout = compute_home_layout(cfg, menu.favorites_page, favorites_valid);
+    let saves_dir = save_state_dir();
     let mut current_row: usize = 4;
     let mut item_index: usize = 0;
 
-    // === FAVORITES SECTION ===
-    let valid_favorites: Vec<&String> = cfg
-        .favorite_games
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| favorites_valid.get(*i).copied().unwrap_or(false))
-        .map(|(_, p)| p)
-        .collect();
-    let total_favs = valid_favorites.len();
-    let per_page = 5usize;
-    let total_pages = if total_favs == 0 {
-        0
-    } else {
-        total_favs.div_ceil(per_page)
-    };
-    let page = menu.favorites_page.min(total_pages.saturating_sub(1));
-    let page_start = page * per_page;
-    let page_end = (page_start + per_page).min(total_favs);
-    let fav_count = page_end - page_start;
-
-    if total_favs > 0 {
-        // Header with page indicator
-        if total_pages > 1 {
-            let header = format!("\x11 FAVORITES  {}/{}", page + 1, total_pages);
+    if !layout.fav_page.is_empty() {
+        if layout.total_pages > 1 {
+            let header = format!("\x11 FAVORITES  {}/{}", layout.page + 1, layout.total_pages);
             draw_text_8x8(fb, &header, 3, current_row, MENU_GOLD);
-            // Page hint on right side
             draw_text_8x8(fb, "SEL:\x1A", 25, current_row, MENU_DARK_GRAY);
         } else {
             draw_text_8x8(fb, "\x11 FAVORITES", 3, current_row, MENU_GOLD);
         }
         current_row += 1;
 
-        for i in 0..fav_count {
-            let row = current_row;
-            if row >= 24 {
+        for path_str in &layout.fav_page {
+            if current_row >= 24 {
                 break;
             }
-
-            let path_str = valid_favorites[page_start + i];
-            let filename = Path::new(path_str)
-                .file_name()
-                .map(|f| f.to_string_lossy().to_string())
-                .unwrap_or_else(|| path_str.clone());
-
+            let row = current_row;
             let is_selected = menu.selected == item_index;
-
             if is_selected {
                 draw_menu_selection(fb, row, 20, 236);
             }
-
             let color = if is_selected { MENU_WHITE } else { MENU_GOLD };
-
             if is_selected && cursor_visible {
                 draw_char_8x8(fb, '\x10', 2, row, MENU_WHITE);
             }
-
-            let display_name = filename.to_uppercase();
-            let display_name = display_name.strip_suffix(".NES").unwrap_or(&display_name);
+            let display_name = rom_display_label(path_str);
             draw_prefixed_name_8x8(
                 fb,
                 "\x11 ",
-                display_name,
+                &display_name,
                 (3, row),
                 24,
                 color,
                 is_selected.then_some(menu.marquee_frame),
             );
-
             item_index += 1;
             current_row += 1;
         }
@@ -1505,111 +1654,376 @@ fn render_home_screen(
         current_row += 1;
     }
 
-    // === RECENT GAMES SECTION ===
-    let recent_non_fav: Vec<(usize, &String)> = cfg
-        .recent_games
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| !cfg.favorite_games.contains(p))
-        .collect();
-    let max_recent = (23_usize.saturating_sub(current_row)).min(8);
-    let recent_count = recent_non_fav.len().min(max_recent);
-
-    if recent_count > 0 || fav_count == 0 {
+    if !layout.recent_items.is_empty() {
         draw_text_8x8(fb, "RECENT GAMES", 3, current_row, MENU_DARK_GRAY);
         current_row += 1;
 
-        if recent_count == 0 {
-            draw_text_centered_8x8(fb, "NO RECENT GAMES YET", current_row, MENU_DARK_GRAY);
-            current_row += 1;
-            draw_text_centered_8x8(fb, "BROWSE TO PLAY!", current_row, MENU_DARK_GRAY);
-            current_row += 1;
-        } else {
-            #[allow(clippy::needless_range_loop)]
-            for i in 0..recent_count {
-                let row = current_row;
-                if row >= 24 {
-                    break;
-                }
-
-                let (orig_idx, path_str) = recent_non_fav[i];
-                let filename = Path::new(path_str)
-                    .file_name()
-                    .map(|f| f.to_string_lossy().to_string())
-                    .unwrap_or_else(|| path_str.clone());
-
-                let exists = recents_valid.get(orig_idx).copied().unwrap_or(false);
-                let is_selected = menu.selected == item_index;
-
-                if is_selected {
-                    draw_menu_selection(fb, row, 20, 236);
-                }
-
-                let color = if !exists {
-                    MENU_DARK_GRAY
-                } else if is_selected {
-                    MENU_WHITE
-                } else {
-                    MENU_GRAY
-                };
-
-                if is_selected && cursor_visible {
-                    draw_char_8x8(fb, '\x10', 2, row, MENU_WHITE);
-                }
-
-                let display_name = filename.to_uppercase();
-                let display_name = display_name.strip_suffix(".NES").unwrap_or(&display_name);
-                let display = if is_selected {
-                    marquee_text(display_name, 26, menu.marquee_frame)
-                } else {
-                    truncate_with_ellipsis_chars(display_name, 26)
-                };
-                draw_text_8x8(fb, &display, 3, row, color);
-
-                item_index += 1;
-                current_row += 1;
+        for (orig_idx, path_str) in &layout.recent_items {
+            if current_row >= 24 {
+                break;
             }
+            let row = current_row;
+            let exists = recents_valid
+                .get(*orig_idx)
+                .copied()
+                .unwrap_or_else(|| is_valid_rom_reference(path_str));
+            let is_selected = menu.selected == item_index;
+            if is_selected {
+                draw_menu_selection(fb, row, 20, 236);
+            }
+            let color = if !exists {
+                MENU_DARK_GRAY
+            } else if is_selected {
+                MENU_WHITE
+            } else {
+                MENU_GRAY
+            };
+            if is_selected && cursor_visible {
+                draw_char_8x8(fb, '\x10', 2, row, MENU_WHITE);
+            }
+            let display_name = rom_display_label(path_str);
+            let display = if is_selected {
+                marquee_text(&display_name, 26, menu.marquee_frame)
+            } else {
+                truncate_with_ellipsis_chars(&display_name, 26)
+            };
+            draw_text_8x8(fb, &display, 3, row, color);
+
+            item_index += 1;
+            current_row += 1;
         }
         draw_separator_line(fb, current_row);
         current_row += 1;
+    } else if layout.fav_page.is_empty() {
+        draw_text_8x8(fb, "QUICK LAUNCH", 3, current_row, MENU_DARK_GRAY);
+        current_row += 1;
     }
 
-    // BROWSE FILES option
-    {
+    let test_has_save = !discover_save_slots(&saves_dir, TEST_GAME_VIRTUAL_PATH).is_empty();
+    let test_badge = if test_has_save { "[SAV]" } else { "[CART]" };
+    let launcher_rows: [(&str, Option<&str>, u32); 5] = [
+        ("PLAY OXIDE RUNNER", Some(test_badge), MENU_GOLD),
+        ("ROM SHELF / SEARCH", None, MENU_LIGHT_BLUE),
+        ("OPEN ROM FILE...", None, MENU_GRAY),
+        ("BROWSE FOLDERS", None, MENU_GRAY),
+        ("SETTINGS", None, MENU_GRAY),
+    ];
+    for (label, badge, idle_color) in launcher_rows {
+        if current_row >= 24 {
+            break;
+        }
         let row = current_row;
         let is_selected = menu.selected == item_index;
         if is_selected {
             draw_menu_selection(fb, row, 20, 236);
         }
-        let color = if is_selected { MENU_WHITE } else { MENU_GRAY };
+        let color = if is_selected { MENU_WHITE } else { idle_color };
         if is_selected && cursor_visible {
             draw_char_8x8(fb, '\x10', 2, row, MENU_WHITE);
         }
-        draw_text_8x8(fb, "BROWSE FILES", 3, row, color);
+        draw_text_8x8(fb, label, 3, row, color);
+        if let Some(tag) = badge {
+            let tag_x = 29usize.saturating_sub(tag.len());
+            draw_text_8x8(
+                fb,
+                tag,
+                tag_x,
+                row,
+                if is_selected {
+                    MENU_GOLD
+                } else {
+                    MENU_DARK_GRAY
+                },
+            );
+        }
         item_index += 1;
         current_row += 1;
     }
 
-    // SETTINGS option
-    {
-        let row = current_row;
-        let is_selected = menu.selected == item_index;
-        if is_selected {
-            draw_menu_selection(fb, row, 20, 236);
+    draw_separator_line(fb, 24);
+    draw_text_centered_8x8(fb, "ENT:GO   \x10:INSPECT  F:FAV", 25, MENU_DARK_GRAY);
+    draw_text_centered_8x8(fb, "CTRL+O:OPEN  TAB:PAGE", 26, MENU_DARK_GRAY);
+    draw_text_centered_8x8(fb, "IN GAME: START+SEL 1S", 27, MENU_DARK_GRAY);
+}
+
+fn render_rom_shelf(
+    fb: &mut [u32],
+    shelf: &RomShelfState,
+    cursor_visible: bool,
+    marquee_frame: u32,
+) {
+    const VISIBLE_ROWS: usize = 19;
+    const FIRST_ROW: usize = 5;
+
+    paint_menu_background(fb);
+    draw_double_border_top(fb, 1);
+    draw_double_border_bottom(fb, 28);
+    draw_side_borders(fb);
+
+    draw_text_centered_8x8(fb, "\x11 ROM SHELF \x11", 2, MENU_GOLD);
+
+    // Live search bar at row 3
+    let query_disp = if shelf.query.is_empty() {
+        "FIND: TYPE TO FILTER".to_string()
+    } else {
+        let q = shelf.query.to_ascii_uppercase();
+        format!("FIND: {}_", truncate_with_ellipsis_chars(&q, 15))
+    };
+    let query_color = if shelf.query.is_empty() {
+        MENU_DARK_GRAY
+    } else {
+        MENU_LIGHT_BLUE
+    };
+    draw_text_8x8(fb, &query_disp, 3, 3, query_color);
+
+    let count_str = format!("{}/{}", shelf.filtered.len(), shelf.entries.len());
+    let count_x = 29usize.saturating_sub(count_str.len());
+    draw_text_8x8(fb, &count_str, count_x, 3, MENU_DARK_GRAY);
+
+    draw_separator_line(fb, 4);
+
+    if shelf.filtered.is_empty() {
+        draw_text_centered_8x8(fb, "NO MATCHING CARTRIDGES", 13, MENU_DARK_GRAY);
+        draw_text_centered_8x8(fb, "BKSP/ESC TO CLEAR FILTER", 15, MENU_DARK_GRAY);
+    } else {
+        let start = shelf.scroll_offset;
+        let end = (start + VISIBLE_ROWS).min(shelf.filtered.len());
+        for i in start..end {
+            let row = FIRST_ROW + (i - start);
+            let entry = &shelf.entries[shelf.filtered[i]];
+            let is_selected = i == shelf.selected;
+
+            if is_selected {
+                draw_menu_selection(fb, row, 20, 236);
+                if cursor_visible {
+                    draw_char_8x8(fb, '\x10', 2, row, MENU_WHITE);
+                }
+            }
+
+            let prefix = if entry.is_favorite {
+                "\x11 "
+            } else if entry.is_builtin {
+                "> "
+            } else {
+                "  "
+            };
+            let title_color = if is_selected {
+                MENU_WHITE
+            } else if entry.is_favorite || entry.is_builtin {
+                MENU_GOLD
+            } else {
+                MENU_GRAY
+            };
+
+            let tag = match (entry.existing_slots.is_empty(), entry.mapper) {
+                (false, Some(m)) => format!("[S]M{m}"),
+                (false, None) => "[S]".to_string(),
+                (true, Some(m)) => format!("M{m}"),
+                (true, None) => String::new(),
+            };
+            let max_title = if tag.is_empty() {
+                25
+            } else {
+                28usize.saturating_sub(tag.len() + 4)
+            };
+            draw_prefixed_name_8x8(
+                fb,
+                prefix,
+                &entry.display_title,
+                (3, row),
+                max_title,
+                title_color,
+                is_selected.then_some(marquee_frame),
+            );
+            if !tag.is_empty() {
+                let tag_x = 29usize.saturating_sub(tag.len());
+                let tag_color = if !entry.existing_slots.is_empty() {
+                    MENU_LIGHT_BLUE
+                } else {
+                    MENU_DARK_GRAY
+                };
+                draw_text_8x8(fb, &tag, tag_x, row, tag_color);
+            }
         }
-        let color = if is_selected { MENU_WHITE } else { MENU_GRAY };
-        if is_selected && cursor_visible {
-            draw_char_8x8(fb, '\x10', 2, row, MENU_WHITE);
-        }
-        draw_text_8x8(fb, "SETTINGS", 3, row, color);
     }
 
     draw_separator_line(fb, 24);
-    draw_text_centered_8x8(fb, "A:OPEN  F:FAV  ESC:QUIT", 25, MENU_DARK_GRAY);
-    draw_text_centered_8x8(fb, "IN GAME: START+SEL 1s", 26, MENU_DARK_GRAY);
+    draw_text_centered_8x8(fb, "ENT:INSPECT  \x10:QUICK PLAY", 25, MENU_DARK_GRAY);
+    draw_text_centered_8x8(fb, "TAB:FAV  ESC:CLEAR/BACK", 26, MENU_DARK_GRAY);
+    draw_text_centered_8x8(fb, "TYPE A-Z/0-9 TO SEARCH", 27, MENU_DARK_GRAY);
+}
 
-    // Bottom hint
-    draw_text_8x8(fb, "DROP .NES ON EXE OR BROWSE", 3, 27, MENU_DARK_GRAY);
+fn render_cartridge_inspector(
+    fb: &mut [u32],
+    state: &CartridgeInspectorState,
+    cursor_visible: bool,
+    marquee_frame: u32,
+) {
+    paint_menu_background(fb);
+    draw_double_border_top(fb, 1);
+    draw_double_border_bottom(fb, 28);
+    draw_side_borders(fb);
+
+    draw_text_centered_8x8(fb, "\x11 INSPECTOR \x11", 2, MENU_GOLD);
+    draw_separator_line(fb, 3);
+
+    let title_disp = marquee_text(&state.info.display_title, 26, marquee_frame);
+    draw_text_centered_8x8(fb, &title_disp, 4, MENU_WHITE);
+    draw_separator_line(fb, 5);
+
+    // Hardware details on left (rows 7..14, cols 3..20)
+    let src_label = if state.info.is_builtin {
+        "SRC: BUILT-IN"
+    } else {
+        "SRC: NES FILE"
+    };
+    draw_text_8x8(fb, src_label, 3, 7, MENU_LIGHT_BLUE);
+
+    let mapper_line = match state.info.mapper {
+        Some(m) => format!("MAPPER: {m}"),
+        None => "MAPPER: ?".to_string(),
+    };
+    draw_text_8x8(fb, &mapper_line, 3, 8, MENU_GRAY);
+
+    let mirror_short = match state.info.mirroring.as_str() {
+        "HORIZONTAL" => "HORIZ",
+        "VERTICAL" => "VERT",
+        "FOUR-SCREEN" => "4-SCR",
+        other => other,
+    };
+    draw_text_8x8(fb, &format!("MIRROR: {mirror_short}"), 3, 9, MENU_GRAY);
+    draw_text_8x8(
+        fb,
+        &format!("ROM: {}K/{}K", state.info.prg_kb, state.info.chr_kb),
+        3,
+        10,
+        MENU_GRAY,
+    );
+    draw_text_8x8(
+        fb,
+        if state.info.has_battery {
+            "SRAM: YES"
+        } else {
+            "SRAM: NO"
+        },
+        3,
+        11,
+        MENU_GRAY,
+    );
+    draw_text_8x8(
+        fb,
+        if state.info.is_favorite {
+            "FAV:  \x11 YES"
+        } else {
+            "FAV:  NO"
+        },
+        3,
+        12,
+        if state.info.is_favorite {
+            MENU_GOLD
+        } else {
+            MENU_DARK_GRAY
+        },
+    );
+    let saves_summary = if state.info.existing_slots.is_empty() {
+        "SAVES: NONE".to_string()
+    } else {
+        let nums: Vec<String> = state
+            .info
+            .existing_slots
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        format!("SAVES: {}", nums.join(","))
+    };
+    draw_text_8x8(fb, &saves_summary, 3, 14, MENU_LIGHT_BLUE);
+
+    // Framed 64x60 CRT preview box on right: (168..236, 54..118)
+    let box_x = 168usize;
+    let box_y = 54usize;
+    let box_w = 68usize;
+    let box_h = 64usize;
+    for dy in 0..box_h {
+        for dx in 0..box_w {
+            let px = box_x + dx;
+            let py = box_y + dy;
+            let border = dx == 0 || dx == box_w - 1 || dy == 0 || dy == box_h - 1;
+            let inner = dx == 1 || dx == box_w - 2 || dy == 1 || dy == box_h - 2;
+            fb[py * 256 + px] = if border {
+                MENU_GOLD
+            } else if inner {
+                MENU_BORDER_DIM
+            } else {
+                MENU_PANEL
+            };
+        }
+    }
+
+    if let Some(ref thumb) = state.thumbnail {
+        if thumb.len() >= 64 * 60 * 3 {
+            for ty in 0..60usize {
+                for tx in 0..64usize {
+                    let off = (ty * 64 + tx) * 3;
+                    let r = thumb[off] as u32;
+                    let g = thumb[off + 1] as u32;
+                    let b = thumb[off + 2] as u32;
+                    fb[(box_y + 2 + ty) * 256 + (box_x + 2 + tx)] = (r << 16) | (g << 8) | b;
+                }
+            }
+        }
+        if let Some(slot) = state.current_slot() {
+            draw_text_8x8(fb, &format!("SLOT {slot}"), 21, 15, MENU_GOLD);
+        }
+    } else {
+        draw_text_8x8(fb, "NO", 23, 9, MENU_DARK_GRAY);
+        draw_text_8x8(fb, "THUMB", 22, 11, MENU_DARK_GRAY);
+    }
+
+    draw_separator_line(fb, 16);
+
+    let mut actions: Vec<String> = Vec::with_capacity(4);
+    if let Some(slot) = state.current_slot() {
+        if state.info.existing_slots.len() > 1 {
+            actions.push(format!("RESUME SAVE <SLOT {slot}>"));
+        } else {
+            actions.push(format!("RESUME SAVE [SLOT {slot}]"));
+        }
+        actions.push("START FRESH".to_string());
+    } else {
+        actions.push("PLAY CARTRIDGE".to_string());
+    }
+    actions.push(if state.info.is_favorite {
+        "FAVORITE: ON".to_string()
+    } else {
+        "FAVORITE: OFF".to_string()
+    });
+    actions.push("BACK".to_string());
+
+    for (idx, label) in actions.iter().enumerate() {
+        let row = 18 + idx;
+        if row >= 24 {
+            break;
+        }
+        let is_selected = state.selected_action == idx;
+        if is_selected {
+            draw_menu_selection(fb, row, 20, 236);
+            if cursor_visible {
+                draw_char_8x8(fb, '\x10', 2, row, MENU_WHITE);
+            }
+        }
+        let color = if is_selected {
+            MENU_WHITE
+        } else if idx == 0 {
+            MENU_GOLD
+        } else {
+            MENU_GRAY
+        };
+        draw_text_8x8(fb, label, 3, row, color);
+    }
+
+    draw_separator_line(fb, 24);
+    draw_text_centered_8x8(fb, "ENT:LAUNCH  L/R:SLOT", 25, MENU_DARK_GRAY);
+    draw_text_centered_8x8(fb, "F:FAV  ESC:BACK", 26, MENU_DARK_GRAY);
 }
 
 fn render_settings(
@@ -2065,7 +2479,7 @@ fn render_file_browser(
     }
 
     draw_separator_line(fb, 25);
-    draw_text_centered_8x8(fb, "A:OPEN B:BACK F:FAV L/R:PG", 26, MENU_DARK_GRAY);
+    draw_text_centered_8x8(fb, "ENT:OPEN ESC:BK F:FAV TAB:BM", 26, MENU_DARK_GRAY);
 
     // Error overlay
     if let Some(ref msg) = browser.error_message {
@@ -2519,6 +2933,8 @@ struct MenuInput {
     page_down: bool,
     favorite: bool,
     select: bool,
+    open_dialog: bool,
+    typed_text: String,
 }
 
 impl MenuInput {
@@ -2535,6 +2951,8 @@ impl MenuInput {
             page_down: false,
             favorite: false,
             select: false,
+            open_dialog: false,
+            typed_text: String::new(),
         };
         for event in events {
             match event {
@@ -2549,10 +2967,56 @@ impl MenuInput {
                 HeadlessMenuEvent::PageDown => mi.page_down = true,
                 HeadlessMenuEvent::Favorite => mi.favorite = true,
                 HeadlessMenuEvent::Select => mi.select = true,
-                HeadlessMenuEvent::OpenDialog | HeadlessMenuEvent::TypeText(_) => {}
+                HeadlessMenuEvent::OpenDialog => mi.open_dialog = true,
+                HeadlessMenuEvent::TypeText(text) => mi.typed_text.push_str(text),
             }
         }
         mi
+    }
+}
+
+fn minifb_key_to_search_char(key: Key) -> Option<char> {
+    match key {
+        Key::A => Some('A'),
+        Key::B => Some('B'),
+        Key::C => Some('C'),
+        Key::D => Some('D'),
+        Key::E => Some('E'),
+        Key::F => Some('F'),
+        Key::G => Some('G'),
+        Key::H => Some('H'),
+        Key::I => Some('I'),
+        Key::J => Some('J'),
+        Key::K => Some('K'),
+        Key::L => Some('L'),
+        Key::M => Some('M'),
+        Key::N => Some('N'),
+        Key::O => Some('O'),
+        Key::P => Some('P'),
+        Key::Q => Some('Q'),
+        Key::R => Some('R'),
+        Key::S => Some('S'),
+        Key::T => Some('T'),
+        Key::U => Some('U'),
+        Key::V => Some('V'),
+        Key::W => Some('W'),
+        Key::X => Some('X'),
+        Key::Y => Some('Y'),
+        Key::Z => Some('Z'),
+        Key::Key0 | Key::NumPad0 => Some('0'),
+        Key::Key1 | Key::NumPad1 => Some('1'),
+        Key::Key2 | Key::NumPad2 => Some('2'),
+        Key::Key3 | Key::NumPad3 => Some('3'),
+        Key::Key4 | Key::NumPad4 => Some('4'),
+        Key::Key5 | Key::NumPad5 => Some('5'),
+        Key::Key6 | Key::NumPad6 => Some('6'),
+        Key::Key7 | Key::NumPad7 => Some('7'),
+        Key::Key8 | Key::NumPad8 => Some('8'),
+        Key::Key9 | Key::NumPad9 => Some('9'),
+        Key::Space => Some(' '),
+        Key::Minus => Some('-'),
+        Key::Period => Some('.'),
+        _ => None,
     }
 }
 
@@ -2563,11 +3027,25 @@ fn poll_menu_input(
     menu_deadzone: f32,
     stick_state: &mut AnalogStickState,
 ) -> MenuInput {
+    let mod_held = window.is_key_down(Key::LeftCtrl)
+        || window.is_key_down(Key::RightCtrl)
+        || window.is_key_down(Key::LeftSuper)
+        || window.is_key_down(Key::RightSuper);
+    let open_dialog = mod_held && window.is_key_pressed(Key::O, KeyRepeat::No);
     let confirm = window.is_key_pressed(Key::Enter, KeyRepeat::No);
     let back = window.is_key_pressed(Key::Escape, KeyRepeat::No);
     let backspace = window.is_key_pressed(Key::Backspace, KeyRepeat::No);
     let page_up = window.is_key_pressed(Key::PageUp, KeyRepeat::No);
     let page_down = window.is_key_pressed(Key::PageDown, KeyRepeat::No);
+
+    let mut typed_text = String::new();
+    if !mod_held {
+        for key in window.get_keys_pressed(KeyRepeat::No) {
+            if let Some(ch) = minifb_key_to_search_char(key) {
+                typed_text.push(ch);
+            }
+        }
+    }
 
     // Raw held state for directional inputs (auto-repeat via RepeatTracker)
     let mut raw_up = window.is_key_down(Key::Up);
@@ -2585,8 +3063,10 @@ fn poll_menu_input(
         backspace,
         page_up,
         page_down,
-        favorite: window.is_key_pressed(Key::F, KeyRepeat::No),
+        favorite: !mod_held && window.is_key_pressed(Key::F, KeyRepeat::No),
         select: window.is_key_pressed(Key::Tab, KeyRepeat::No),
+        open_dialog,
+        typed_text,
     };
 
     if let Some(ref mut g) = gilrs {
@@ -2990,6 +3470,8 @@ fn ui_state_label(state: &EmulatorState) -> String {
             Some(SubMenu::FolderSetup { .. }) => "menu:folder_setup".to_string(),
             Some(SubMenu::RomLibrary(_)) => "menu:rom_library".to_string(),
             Some(SubMenu::RomImport { .. }) => "menu:rom_import".to_string(),
+            Some(SubMenu::RomShelf(_)) => "menu:rom_shelf".to_string(),
+            Some(SubMenu::CartridgeInspector(_)) => "menu:cartridge_inspector".to_string(),
         },
     }
 }
@@ -3022,6 +3504,12 @@ fn render_menu_state_to_fb(
                 favorites_valid,
                 recents_valid,
             );
+        }
+        Some(SubMenu::RomShelf(ref shelf)) => {
+            render_rom_shelf(fb, shelf, menu.cursor_visible, menu.marquee_frame);
+        }
+        Some(SubMenu::CartridgeInspector(ref state)) => {
+            render_cartridge_inspector(fb, state, menu.cursor_visible, menu.marquee_frame);
         }
         Some(SubMenu::Settings {
             selected,
@@ -3073,6 +3561,465 @@ fn render_menu_state_to_fb(
     }
 }
 
+#[allow(clippy::large_enum_variant)]
+enum SubMenuStepResult {
+    Stay,
+    ToHome,
+    ToSubMenu(SubMenu),
+    Action(MenuAction),
+}
+
+fn refresh_valid_lists(
+    config: &EmulatorConfig,
+    favorites_valid: &mut Vec<bool>,
+    recents_valid: &mut Vec<bool>,
+) {
+    *favorites_valid = config
+        .favorite_games
+        .iter()
+        .map(|p| is_valid_rom_reference(p))
+        .collect();
+    *recents_valid = config
+        .recent_games
+        .iter()
+        .map(|p| is_valid_rom_reference(p))
+        .collect();
+}
+
+fn persist_config_target(
+    config: &EmulatorConfig,
+    explicit_path: Option<&Path>,
+    save_default: bool,
+) {
+    if let Some(path) = explicit_path {
+        save_config_to_path(config, path);
+    } else if save_default {
+        save_config(config);
+    }
+}
+
+fn cycle_file_browser_bookmark(browser: &mut FileBrowser, config: &EmulatorConfig) {
+    let bookmarks = discover_folder_bookmarks(config);
+    if bookmarks.is_empty() {
+        return;
+    }
+    let current_canon =
+        fs::canonicalize(&browser.current_dir).unwrap_or_else(|_| browser.current_dir.clone());
+    let next_idx = bookmarks
+        .iter()
+        .position(|(_, dir)| fs::canonicalize(dir).unwrap_or_else(|_| dir.clone()) == current_canon)
+        .map(|i| (i + 1) % bookmarks.len())
+        .unwrap_or(0);
+    let target = bookmarks[next_idx].1.clone();
+    browser.navigate_to(&target);
+}
+
+fn resolve_picked_or_dropped_path(
+    path: PathBuf,
+    config: &mut EmulatorConfig,
+    explicit_config_path: Option<&Path>,
+    save_default_config: bool,
+) -> SubMenuStepResult {
+    if path.is_dir() {
+        config.rom_directory = Some(path.to_string_lossy().to_string());
+        persist_config_target(config, explicit_config_path, save_default_config);
+        SubMenuStepResult::ToSubMenu(SubMenu::FileBrowser(FileBrowser::new(Some(
+            &path.to_string_lossy(),
+        ))))
+    } else {
+        SubMenuStepResult::Action(MenuAction::LoadRom {
+            path: path.to_string_lossy().to_string(),
+            resume_slot: None,
+        })
+    }
+}
+
+fn open_rom_dialog_or_browser(
+    config: &mut EmulatorConfig,
+    explicit_config_path: Option<&Path>,
+    save_default_config: bool,
+    fallback_to_browser: bool,
+) -> SubMenuStepResult {
+    let initial = config.rom_directory.as_deref().map(Path::new);
+    if let Some(picked) = pick_rom_file(initial) {
+        resolve_picked_or_dropped_path(picked, config, explicit_config_path, save_default_config)
+    } else if fallback_to_browser {
+        SubMenuStepResult::ToSubMenu(SubMenu::FileBrowser(FileBrowser::new(
+            config.rom_directory.as_deref(),
+        )))
+    } else {
+        SubMenuStepResult::Stay
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_home_menu_input(
+    menu: &mut MenuState,
+    input: &MenuInput,
+    config: &mut EmulatorConfig,
+    explicit_config_path: Option<&Path>,
+    save_default_config: bool,
+    favorites_valid: &mut Vec<bool>,
+    recents_valid: &mut Vec<bool>,
+    romdb: &RomDatabase,
+    saves_dir: &Path,
+) -> SubMenuStepResult {
+    let layout = compute_home_layout(config, menu.favorites_page, favorites_valid);
+    let total_items = layout.actions.len();
+    if total_items > 0 && menu.selected >= total_items {
+        menu.selected = total_items - 1;
+    }
+
+    if input.select && layout.total_pages > 1 {
+        menu.favorites_page = (menu.favorites_page + 1) % layout.total_pages;
+        menu.selected = 0;
+    }
+    if input.up && menu.selected > 0 {
+        menu.selected -= 1;
+    }
+    if input.down && menu.selected + 1 < total_items {
+        menu.selected += 1;
+    }
+
+    if input.favorite {
+        let fav_target = match layout.actions.get(menu.selected).copied() {
+            Some(HomeActionKind::LoadFavorite(i)) => layout.fav_page.get(i).cloned(),
+            Some(HomeActionKind::LoadRecent(i)) => {
+                layout.recent_items.get(i).map(|(_, p)| p.clone())
+            }
+            Some(HomeActionKind::PlayTestGame) => Some(TEST_GAME_VIRTUAL_PATH.to_string()),
+            _ => None,
+        };
+        if let Some(path) = fav_target {
+            let added = toggle_favorite(config, &path);
+            persist_config_target(config, explicit_config_path, save_default_config);
+            refresh_valid_lists(config, favorites_valid, recents_valid);
+            if !added
+                && matches!(
+                    layout.actions.get(menu.selected).copied(),
+                    Some(HomeActionKind::LoadFavorite(_))
+                )
+                && menu.selected > 0
+            {
+                menu.selected -= 1;
+            }
+        }
+    }
+
+    let inspect_path = if input.right {
+        match layout.actions.get(menu.selected).copied() {
+            Some(HomeActionKind::LoadFavorite(i)) => layout.fav_page.get(i).cloned(),
+            Some(HomeActionKind::LoadRecent(i)) => {
+                layout.recent_items.get(i).map(|(_, p)| p.clone())
+            }
+            Some(HomeActionKind::PlayTestGame) => Some(TEST_GAME_VIRTUAL_PATH.to_string()),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some(path) = inspect_path {
+        if let Ok(inspector) = CartridgeInspectorState::open(&path, None, config, romdb, saves_dir)
+        {
+            return SubMenuStepResult::ToSubMenu(SubMenu::CartridgeInspector(inspector));
+        }
+    }
+
+    if input.confirm {
+        match layout.actions.get(menu.selected).copied() {
+            Some(HomeActionKind::LoadFavorite(i)) => {
+                if let Some(path) = layout.fav_page.get(i).cloned() {
+                    if !discover_save_slots(saves_dir, &path).is_empty() {
+                        if let Ok(inspector) =
+                            CartridgeInspectorState::open(&path, None, config, romdb, saves_dir)
+                        {
+                            return SubMenuStepResult::ToSubMenu(SubMenu::CartridgeInspector(
+                                inspector,
+                            ));
+                        }
+                    }
+                    return SubMenuStepResult::Action(MenuAction::LoadRom {
+                        path,
+                        resume_slot: None,
+                    });
+                }
+            }
+            Some(HomeActionKind::LoadRecent(i)) => {
+                if let Some((_, path)) = layout.recent_items.get(i).cloned() {
+                    if is_valid_rom_reference(&path) {
+                        if !discover_save_slots(saves_dir, &path).is_empty() {
+                            if let Ok(inspector) =
+                                CartridgeInspectorState::open(&path, None, config, romdb, saves_dir)
+                            {
+                                return SubMenuStepResult::ToSubMenu(SubMenu::CartridgeInspector(
+                                    inspector,
+                                ));
+                            }
+                        }
+                        return SubMenuStepResult::Action(MenuAction::LoadRom {
+                            path,
+                            resume_slot: None,
+                        });
+                    }
+                }
+            }
+            Some(HomeActionKind::PlayTestGame) => {
+                if !discover_save_slots(saves_dir, TEST_GAME_VIRTUAL_PATH).is_empty() {
+                    if let Ok(inspector) = CartridgeInspectorState::open(
+                        TEST_GAME_VIRTUAL_PATH,
+                        None,
+                        config,
+                        romdb,
+                        saves_dir,
+                    ) {
+                        return SubMenuStepResult::ToSubMenu(SubMenu::CartridgeInspector(
+                            inspector,
+                        ));
+                    }
+                }
+                return SubMenuStepResult::Action(MenuAction::LoadRom {
+                    path: TEST_GAME_VIRTUAL_PATH.to_string(),
+                    resume_slot: None,
+                });
+            }
+            Some(HomeActionKind::OpenRomShelf) => {
+                return SubMenuStepResult::ToSubMenu(SubMenu::RomShelf(RomShelfState::open(
+                    config, romdb, saves_dir,
+                )));
+            }
+            Some(HomeActionKind::OpenNativeFileDialog) => {
+                return open_rom_dialog_or_browser(
+                    config,
+                    explicit_config_path,
+                    save_default_config,
+                    true,
+                );
+            }
+            Some(HomeActionKind::BrowseFolders) => {
+                return SubMenuStepResult::ToSubMenu(SubMenu::FileBrowser(FileBrowser::new(
+                    config.rom_directory.as_deref(),
+                )));
+            }
+            Some(HomeActionKind::OpenSettings) => {
+                return SubMenuStepResult::ToSubMenu(SubMenu::Settings {
+                    selected: 0,
+                    value_flash: 0,
+                });
+            }
+            None => {}
+        }
+    }
+
+    SubMenuStepResult::Stay
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_rom_shelf_input(
+    shelf: &mut RomShelfState,
+    input: &MenuInput,
+    config: &mut EmulatorConfig,
+    explicit_config_path: Option<&Path>,
+    save_default_config: bool,
+    favorites_valid: &mut Vec<bool>,
+    recents_valid: &mut Vec<bool>,
+    romdb: &RomDatabase,
+    saves_dir: &Path,
+) -> SubMenuStepResult {
+    const VISIBLE_ROWS: usize = 19;
+
+    if !input.typed_text.is_empty() {
+        for ch in input.typed_text.chars() {
+            if shelf.query.len() < 24
+                && (ch.is_ascii_alphanumeric() || ch == ' ' || ch == '-' || ch == '.')
+            {
+                shelf.query.push(ch);
+            }
+        }
+        shelf.selected = 0;
+        shelf.scroll_offset = 0;
+        shelf.refilter();
+    }
+    if input.backspace && !shelf.query.is_empty() {
+        shelf.query.pop();
+        shelf.selected = 0;
+        shelf.scroll_offset = 0;
+        shelf.refilter();
+    }
+
+    let count = shelf.filtered.len();
+    if count > 0 {
+        if input.up && shelf.selected > 0 {
+            shelf.selected -= 1;
+            if shelf.selected < shelf.scroll_offset {
+                shelf.scroll_offset = shelf.selected;
+            }
+        }
+        if input.down && shelf.selected + 1 < count {
+            shelf.selected += 1;
+            if shelf.selected >= shelf.scroll_offset + VISIBLE_ROWS {
+                shelf.scroll_offset = shelf.selected.saturating_sub(VISIBLE_ROWS - 1);
+            }
+        }
+        if input.page_up && shelf.selected > 0 {
+            shelf.selected = shelf.selected.saturating_sub(10);
+            if shelf.selected < shelf.scroll_offset {
+                shelf.scroll_offset = shelf.selected;
+            }
+        }
+        if input.page_down {
+            shelf.selected = (shelf.selected + 10).min(count - 1);
+            if shelf.selected >= shelf.scroll_offset + VISIBLE_ROWS {
+                shelf.scroll_offset = shelf.selected.saturating_sub(VISIBLE_ROWS - 1);
+            }
+        }
+        if input.select {
+            if let Some(&entry_idx) = shelf.filtered.get(shelf.selected) {
+                let path = shelf.entries[entry_idx].path.clone();
+                let added = toggle_favorite(config, &path);
+                persist_config_target(config, explicit_config_path, save_default_config);
+                refresh_valid_lists(config, favorites_valid, recents_valid);
+                shelf.entries[entry_idx].is_favorite = added;
+            }
+        }
+        if input.right {
+            if let Some(entry) = shelf.selected_entry() {
+                return SubMenuStepResult::Action(MenuAction::LoadRom {
+                    path: entry.path.clone(),
+                    resume_slot: None,
+                });
+            }
+        }
+        if input.confirm {
+            if let Some(entry) = shelf.selected_entry() {
+                let path = entry.path.clone();
+                if let Ok(inspector) = CartridgeInspectorState::open(
+                    &path,
+                    Some(shelf.clone()),
+                    config,
+                    romdb,
+                    saves_dir,
+                ) {
+                    return SubMenuStepResult::ToSubMenu(SubMenu::CartridgeInspector(inspector));
+                }
+            }
+        }
+    }
+
+    if input.back {
+        if !shelf.query.is_empty() {
+            shelf.query.clear();
+            shelf.selected = 0;
+            shelf.scroll_offset = 0;
+            shelf.refilter();
+            return SubMenuStepResult::Stay;
+        }
+        return SubMenuStepResult::ToHome;
+    }
+
+    SubMenuStepResult::Stay
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_cartridge_inspector_input(
+    state: &mut CartridgeInspectorState,
+    input: &MenuInput,
+    config: &mut EmulatorConfig,
+    explicit_config_path: Option<&Path>,
+    save_default_config: bool,
+    favorites_valid: &mut Vec<bool>,
+    recents_valid: &mut Vec<bool>,
+    saves_dir: &Path,
+) -> SubMenuStepResult {
+    let action_count = state.action_count();
+    if input.up && state.selected_action > 0 {
+        state.selected_action -= 1;
+    }
+    if input.down && state.selected_action + 1 < action_count {
+        state.selected_action += 1;
+    }
+
+    if !state.info.existing_slots.is_empty() && state.selected_action == 0 {
+        let num_slots = state.info.existing_slots.len();
+        if num_slots > 1 && input.left {
+            state.slot_index = (state.slot_index + num_slots - 1) % num_slots;
+            state.reload_thumbnail(saves_dir);
+        } else if num_slots > 1 && input.right {
+            state.slot_index = (state.slot_index + 1) % num_slots;
+            state.reload_thumbnail(saves_dir);
+        }
+    }
+
+    let mut do_toggle_fav = input.favorite;
+    let has_saves = !state.info.existing_slots.is_empty();
+    if input.confirm {
+        if has_saves {
+            match state.selected_action {
+                0 => {
+                    return SubMenuStepResult::Action(MenuAction::LoadRom {
+                        path: state.info.path.clone(),
+                        resume_slot: state.current_slot(),
+                    });
+                }
+                1 => {
+                    return SubMenuStepResult::Action(MenuAction::LoadRom {
+                        path: state.info.path.clone(),
+                        resume_slot: None,
+                    });
+                }
+                2 => do_toggle_fav = true,
+                3 => {
+                    return if let Some(shelf) = state.return_to_shelf.take() {
+                        SubMenuStepResult::ToSubMenu(SubMenu::RomShelf(shelf))
+                    } else {
+                        SubMenuStepResult::ToHome
+                    };
+                }
+                _ => {}
+            }
+        } else {
+            match state.selected_action {
+                0 => {
+                    return SubMenuStepResult::Action(MenuAction::LoadRom {
+                        path: state.info.path.clone(),
+                        resume_slot: None,
+                    });
+                }
+                1 => do_toggle_fav = true,
+                2 => {
+                    return if let Some(shelf) = state.return_to_shelf.take() {
+                        SubMenuStepResult::ToSubMenu(SubMenu::RomShelf(shelf))
+                    } else {
+                        SubMenuStepResult::ToHome
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if do_toggle_fav {
+        let added = toggle_favorite(config, &state.info.path);
+        state.info.is_favorite = added;
+        if let Some(ref mut shelf) = state.return_to_shelf {
+            if let Some(entry) = shelf.entries.iter_mut().find(|e| e.path == state.info.path) {
+                entry.is_favorite = added;
+            }
+        }
+        persist_config_target(config, explicit_config_path, save_default_config);
+        refresh_valid_lists(config, favorites_valid, recents_valid);
+    }
+
+    if input.back {
+        return if let Some(shelf) = state.return_to_shelf.take() {
+            SubMenuStepResult::ToSubMenu(SubMenu::RomShelf(shelf))
+        } else {
+            SubMenuStepResult::ToHome
+        };
+    }
+
+    SubMenuStepResult::Stay
+}
+
 #[allow(clippy::too_many_arguments)]
 fn step_headless_menu_frame(
     menu: &mut MenuState,
@@ -3086,6 +4033,7 @@ fn step_headless_menu_frame(
     audio_volume: &mut u32,
     glass_intensity: &mut u8,
     compositor: &mut CabinetCompositor,
+    romdb: &RomDatabase,
 ) -> Option<MenuAction> {
     menu.cursor_timer += 1;
     if menu.cursor_timer >= 30 {
@@ -3093,98 +4041,114 @@ fn step_headless_menu_frame(
         menu.cursor_visible = !menu.cursor_visible;
     }
 
+    let saves_dir = save_state_dir();
+    if let Some(queued_path) = drain_open_paths().into_iter().next() {
+        match resolve_picked_or_dropped_path(queued_path, config, config_save_path, false) {
+            SubMenuStepResult::Action(act) => return Some(act),
+            SubMenuStepResult::ToSubMenu(sub) => {
+                menu.submenu = Some(sub);
+                menu.transition_timer = 6;
+                return None;
+            }
+            SubMenuStepResult::ToHome => {
+                menu.submenu = None;
+                menu.transition_timer = 6;
+                return None;
+            }
+            SubMenuStepResult::Stay => {}
+        }
+    }
+
     let input = MenuInput::from_headless_events(events);
+    if input.open_dialog {
+        match open_rom_dialog_or_browser(config, config_save_path, false, true) {
+            SubMenuStepResult::Action(act) => return Some(act),
+            SubMenuStepResult::ToSubMenu(sub) => {
+                menu.submenu = Some(sub);
+                menu.transition_timer = 6;
+                return None;
+            }
+            SubMenuStepResult::ToHome => {
+                menu.submenu = None;
+                menu.transition_timer = 6;
+                return None;
+            }
+            SubMenuStepResult::Stay => {}
+        }
+    }
+
     let mut action = None;
 
     match menu.submenu {
         None => {
-            let valid_favorites: Vec<String> = config
-                .favorite_games
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| favorites_valid.get(*i).copied().unwrap_or(false))
-                .map(|(_, p)| p.clone())
-                .collect();
-            let total_favs = valid_favorites.len();
-            let per_page = 5usize;
-            let total_pages = if total_favs == 0 {
-                0
-            } else {
-                total_favs.div_ceil(per_page)
-            };
-            let page = menu.favorites_page.min(total_pages.saturating_sub(1));
-            let page_start = page * per_page;
-            let page_end = (page_start + per_page).min(total_favs);
-            let fav_count = page_end - page_start;
-            let recent_non_fav: Vec<String> = config
-                .recent_games
-                .iter()
-                .filter(|p| !config.favorite_games.contains(p))
-                .cloned()
-                .collect();
-            let recent_count = recent_non_fav.len().min(8);
-            let browse_idx = fav_count + recent_count;
-            let settings_idx = browse_idx + 1;
-            let total_items = settings_idx + 1;
-
-            if input.select && total_pages > 1 {
-                menu.favorites_page = (menu.favorites_page + 1) % total_pages;
-                menu.selected = 0;
-            }
-            if input.up && menu.selected > 0 {
-                menu.selected -= 1;
-            }
-            if input.down && menu.selected < total_items - 1 {
-                menu.selected += 1;
-            }
-            if input.favorite {
-                let game_path = if menu.selected < fav_count {
-                    Some(valid_favorites[page_start + menu.selected].clone())
-                } else if menu.selected < fav_count + recent_count {
-                    Some(recent_non_fav[menu.selected - fav_count].clone())
-                } else {
-                    None
-                };
-                if let Some(path) = game_path {
-                    let added = toggle_favorite(config, &path);
-                    persist_headless_config(config, config_save_path);
-                    *favorites_valid = config
-                        .favorite_games
-                        .iter()
-                        .map(|p| Path::new(p.as_str()).exists())
-                        .collect();
-                    *recents_valid = config
-                        .recent_games
-                        .iter()
-                        .map(|p| Path::new(p.as_str()).exists())
-                        .collect();
-                    if !added && menu.selected < fav_count && menu.selected > 0 {
-                        menu.selected -= 1;
-                    }
-                }
-            }
-            if input.confirm {
-                if menu.selected < fav_count {
-                    action = Some(MenuAction::LoadRom(
-                        valid_favorites[page_start + menu.selected].clone(),
-                    ));
-                } else if menu.selected < fav_count + recent_count {
-                    let path = recent_non_fav[menu.selected - fav_count].clone();
-                    if Path::new(&path).exists() {
-                        action = Some(MenuAction::LoadRom(path));
-                    }
-                } else if menu.selected == browse_idx {
-                    menu.submenu = Some(SubMenu::FileBrowser(FileBrowser::new(
-                        config.rom_directory.as_deref(),
-                    )));
-                    menu.transition_timer = 6;
-                } else if menu.selected == settings_idx {
-                    menu.submenu = Some(SubMenu::Settings {
-                        selected: 0,
-                        value_flash: 0,
-                    });
+            match step_home_menu_input(
+                menu,
+                &input,
+                config,
+                config_save_path,
+                false,
+                favorites_valid,
+                recents_valid,
+                romdb,
+                &saves_dir,
+            ) {
+                SubMenuStepResult::Stay => {}
+                SubMenuStepResult::ToHome => {
+                    menu.submenu = None;
                     menu.transition_timer = 6;
                 }
+                SubMenuStepResult::ToSubMenu(sub) => {
+                    menu.submenu = Some(sub);
+                    menu.transition_timer = 6;
+                }
+                SubMenuStepResult::Action(act) => action = Some(act),
+            }
+        }
+        Some(SubMenu::RomShelf(ref mut shelf)) => {
+            match step_rom_shelf_input(
+                shelf,
+                &input,
+                config,
+                config_save_path,
+                false,
+                favorites_valid,
+                recents_valid,
+                romdb,
+                &saves_dir,
+            ) {
+                SubMenuStepResult::Stay => {}
+                SubMenuStepResult::ToHome => {
+                    menu.submenu = None;
+                    menu.transition_timer = 6;
+                }
+                SubMenuStepResult::ToSubMenu(sub) => {
+                    menu.submenu = Some(sub);
+                    menu.transition_timer = 6;
+                }
+                SubMenuStepResult::Action(act) => action = Some(act),
+            }
+        }
+        Some(SubMenu::CartridgeInspector(ref mut state)) => {
+            match step_cartridge_inspector_input(
+                state,
+                &input,
+                config,
+                config_save_path,
+                false,
+                favorites_valid,
+                recents_valid,
+                &saves_dir,
+            ) {
+                SubMenuStepResult::Stay => {}
+                SubMenuStepResult::ToHome => {
+                    menu.submenu = None;
+                    menu.transition_timer = 6;
+                }
+                SubMenuStepResult::ToSubMenu(sub) => {
+                    menu.submenu = Some(sub);
+                    menu.transition_timer = 6;
+                }
+                SubMenuStepResult::Action(act) => action = Some(act),
             }
         }
         Some(SubMenu::Settings {
@@ -3415,6 +4379,9 @@ fn step_headless_menu_frame(
             }
         }
         Some(SubMenu::FileBrowser(ref mut browser)) => {
+            if input.select {
+                cycle_file_browser_bookmark(browser, config);
+            }
             let count = browser.entries.len();
             if count > 0 {
                 if input.up && browser.selected > 0 {
@@ -3447,9 +4414,10 @@ fn step_headless_menu_frame(
                     if entry_is_dir {
                         browser.navigate_to(&entry_path);
                     } else {
-                        action = Some(MenuAction::LoadRom(
-                            entry_path.to_string_lossy().to_string(),
-                        ));
+                        action = Some(MenuAction::LoadRom {
+                            path: entry_path.to_string_lossy().to_string(),
+                            resume_slot: None,
+                        });
                     }
                 }
                 if input.favorite {
@@ -3458,16 +4426,15 @@ fn step_headless_menu_frame(
                             let path_str = entry.full_path.to_string_lossy().to_string();
                             toggle_favorite(config, &path_str);
                             persist_headless_config(config, config_save_path);
-                            *favorites_valid = config
-                                .favorite_games
-                                .iter()
-                                .map(|p| Path::new(p.as_str()).exists())
-                                .collect();
+                            refresh_valid_lists(config, favorites_valid, recents_valid);
                         }
                     }
                 }
             }
-            if input.back || input.backspace {
+            if input.back {
+                menu.submenu = None;
+                menu.transition_timer = 6;
+            } else if input.backspace {
                 let parent = browser.current_dir.parent().map(Path::to_path_buf);
                 if let Some(parent) = parent {
                     if !parent.as_os_str().is_empty() {
@@ -3495,10 +4462,23 @@ fn step_headless_menu_frame(
                         browser: FileBrowser::new_import_source(config.rom_directory.as_deref()),
                         mode,
                     }),
-                    Some(RomLibraryAction::ChooseActiveFolder) => Some(SubMenu::FolderSetup {
-                        browser: FileBrowser::new(config.rom_directory.as_deref()),
-                        return_to: FolderSetupReturn::RomLibrary,
-                    }),
+                    Some(RomLibraryAction::ChooseActiveFolder) => {
+                        if let Some(picked) =
+                            pick_rom_folder(config.rom_directory.as_deref().map(Path::new))
+                        {
+                            config.rom_directory = Some(picked.to_string_lossy().to_string());
+                            persist_headless_config(config, config_save_path);
+                            Some(SubMenu::RomLibrary(RomLibraryState::with_status(
+                                2,
+                                "FOLDER UPDATED".to_string(),
+                            )))
+                        } else {
+                            Some(SubMenu::FolderSetup {
+                                browser: FileBrowser::new(config.rom_directory.as_deref()),
+                                return_to: FolderSetupReturn::RomLibrary,
+                            })
+                        }
+                    }
                     Some(RomLibraryAction::Back) => Some(SubMenu::Settings {
                         selected: 8,
                         value_flash: 0,
@@ -3828,14 +4808,6 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
     let mut glass_intensity = config.glass_intensity;
 
     let mut emulator_state = EmulatorState::Menu(MenuState::new());
-    if config.rom_directory.is_none() {
-        if let EmulatorState::Menu(ref mut menu) = emulator_state {
-            menu.submenu = Some(SubMenu::FolderSetup {
-                browser: FileBrowser::new(None),
-                return_to: FolderSetupReturn::MainMenu,
-            });
-        }
-    }
 
     let mut game_bus: Option<Bus> = None;
     let mut game_cpu: Option<Cpu> = None;
@@ -3933,16 +4905,9 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
         None
     };
 
-    let mut favorites_valid: Vec<bool> = config
-        .favorite_games
-        .iter()
-        .map(|p| Path::new(p.as_str()).exists())
-        .collect();
-    let mut recents_valid: Vec<bool> = config
-        .recent_games
-        .iter()
-        .map(|p| Path::new(p.as_str()).exists())
-        .collect();
+    let mut favorites_valid = Vec::new();
+    let mut recents_valid = Vec::new();
+    refresh_valid_lists(&config, &mut favorites_valid, &mut recents_valid);
     let mut menu_framebuffer = vec![0u32; 256 * 240];
     let mut audio_acc = AudioAccumulator::default();
     let mut screenshots = Vec::new();
@@ -3950,11 +4915,11 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
     for frame_idx in 0..opts.frames {
         let frame_num = frame_idx + 1;
         let frame_input = input_script.frame_input(frame_idx);
-        let mut pending_load_rom: Option<String> = None;
+        let mut pending_load_rom: Option<(String, Option<u8>)> = None;
 
         match emulator_state {
             EmulatorState::Menu(ref mut menu) => {
-                if let Some(MenuAction::LoadRom(path)) = step_headless_menu_frame(
+                if let Some(MenuAction::LoadRom { path, resume_slot }) = step_headless_menu_frame(
                     menu,
                     &frame_input.menu_events,
                     &mut config,
@@ -3966,8 +4931,9 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                     &mut audio_volume,
                     &mut glass_intensity,
                     &mut compositor,
+                    &romdb,
                 ) {
-                    pending_load_rom = Some(path);
+                    pending_load_rom = Some((path, resume_slot));
                 }
             }
             EmulatorState::Game => {
@@ -3994,17 +4960,39 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
             }
         }
 
-        if let Some(path) = pending_load_rom {
-            let bytes = fs::read(&path)
-                .map_err(|e| format!("failed to read ROM '{path}' selected from menu: {e}"))?;
+        if let Some((path, resume_slot)) = pending_load_rom {
+            let (label, bytes) = if is_builtin_test_game_path(&path) {
+                (TEST_GAME_TITLE.to_string(), build_test_game_rom())
+            } else {
+                let bytes = fs::read(&path)
+                    .map_err(|e| format!("failed to read ROM '{path}' selected from menu: {e}"))?;
+                (path.clone(), bytes)
+            };
             let (mut bus, mut cpu, display, m_id, battery) = load_headless_rom_bytes(
                 &romdb,
                 &config.region,
                 opts.sram_path.as_deref(),
-                &path,
+                &label,
                 &bytes,
             )?;
-            if let Some(ref state_path) = opts.load_state_in {
+            if let Some(slot) = resume_slot {
+                let slot_path =
+                    save_state_slot_path(&save_state_dir(), &path, slot).ok_or_else(|| {
+                        format!("unable to resolve save-state slot {slot} path for '{path}'")
+                    })?;
+                let data = fs::read(&slot_path).map_err(|e| {
+                    format!(
+                        "failed to read save slot '{}' for '{path}': {e}",
+                        slot_path.display()
+                    )
+                })?;
+                if !load_state_from_bytes(&mut bus, &mut cpu, &data) {
+                    return Err(format!(
+                        "invalid save state payload in '{}'",
+                        slot_path.display()
+                    ));
+                }
+            } else if let Some(ref state_path) = opts.load_state_in {
                 let data = fs::read(state_path)
                     .map_err(|e| format!("failed to read --load-state-in '{state_path}': {e}"))?;
                 if !load_state_from_bytes(&mut bus, &mut cpu, &data) {
@@ -4013,16 +5001,7 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
             }
             add_recent_game(&mut config, &path);
             persist_headless_config(&config, config_save_path.as_deref());
-            favorites_valid = config
-                .favorite_games
-                .iter()
-                .map(|p| Path::new(p.as_str()).exists())
-                .collect();
-            recents_valid = config
-                .recent_games
-                .iter()
-                .map(|p| Path::new(p.as_str()).exists())
-                .collect();
+            refresh_valid_lists(&config, &mut favorites_valid, &mut recents_valid);
             game_bus = Some(bus);
             game_cpu = Some(cpu);
             rom_label = display;
@@ -4115,6 +5094,9 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
         }
         fs::write(out_state_path, state_bytes)
             .map_err(|e| format!("failed to write --save-state-out '{out_state_path}': {e}"))?;
+        let thumb_path = format!("{out_state_path}.thumb");
+        let thumb = capture_thumbnail(&bus.ppu.frame_data);
+        let _ = fs::write(thumb_path, thumb);
     }
 
     if let Some(ref sram_file) = opts.sram_path {
@@ -4405,15 +5387,6 @@ fn main() {
 
     // State machine
     let mut emulator_state = EmulatorState::Menu(MenuState::new());
-    // Show first-run ROM folder setup if not configured
-    if config.rom_directory.is_none() {
-        if let EmulatorState::Menu(ref mut menu) = emulator_state {
-            menu.submenu = Some(SubMenu::FolderSetup {
-                browser: FileBrowser::new(None),
-                return_to: FolderSetupReturn::MainMenu,
-            });
-        }
-    }
     let mut game_bus: Option<Bus> = None;
     let mut game_cpu: Option<Cpu> = None;
     let mut frame_counter: u32 = 0;
@@ -4593,16 +5566,9 @@ fn main() {
     }
 
     // Cached validity for favorites/recents — avoids Path::exists() syscalls per frame
-    let mut favorites_valid: Vec<bool> = config
-        .favorite_games
-        .iter()
-        .map(|p| std::path::Path::new(p.as_str()).exists())
-        .collect();
-    let mut recents_valid: Vec<bool> = config
-        .recent_games
-        .iter()
-        .map(|p| std::path::Path::new(p.as_str()).exists())
-        .collect();
+    let mut favorites_valid = Vec::new();
+    let mut recents_valid = Vec::new();
+    refresh_valid_lists(&config, &mut favorites_valid, &mut recents_valid);
 
     while window.is_open() {
         let mut next_state: Option<EmulatorState> = None;
@@ -4618,6 +5584,28 @@ fn main() {
                     menu.cursor_visible = !menu.cursor_visible;
                 }
 
+                let saves_dir = save_state_dir();
+                let mut action: Option<MenuAction> = None;
+                let mut input_back_crt = false;
+
+                if let Some(queued_path) = drain_open_paths().into_iter().next() {
+                    match resolve_picked_or_dropped_path(queued_path, &mut config, None, true) {
+                        SubMenuStepResult::Action(act) => action = Some(act),
+                        SubMenuStepResult::ToSubMenu(sub) => {
+                            menu.submenu = Some(sub);
+                            menu.cursor_timer = 0;
+                            menu.cursor_visible = true;
+                            menu.transition_timer = 6;
+                            menu.transition_out = false;
+                        }
+                        SubMenuStepResult::ToHome => {
+                            menu.submenu = None;
+                            menu.transition_timer = 6;
+                        }
+                        SubMenuStepResult::Stay => {}
+                    }
+                }
+
                 let input = poll_menu_input(
                     &window,
                     &mut gilrs,
@@ -4626,47 +5614,39 @@ fn main() {
                     &mut stick_state_menu,
                 );
 
-                let mut action: Option<MenuAction> = None;
-                let mut input_back_crt = false;
+                if action.is_none() && input.open_dialog {
+                    match open_rom_dialog_or_browser(&mut config, None, true, true) {
+                        SubMenuStepResult::Action(act) => action = Some(act),
+                        SubMenuStepResult::ToSubMenu(sub) => {
+                            menu.submenu = Some(sub);
+                            menu.cursor_timer = 0;
+                            menu.cursor_visible = true;
+                            menu.transition_timer = 6;
+                            menu.transition_out = false;
+                        }
+                        SubMenuStepResult::ToHome => {
+                            menu.submenu = None;
+                            menu.transition_timer = 6;
+                        }
+                        SubMenuStepResult::Stay => {}
+                    }
+                }
 
                 match menu.submenu {
                     None => {
-                        // Compute item layout: favorites, then recent (non-fav), then browse, settings
-                        let valid_favorites: Vec<String> = config
-                            .favorite_games
-                            .iter()
-                            .enumerate()
-                            .filter(|(i, _)| favorites_valid.get(*i).copied().unwrap_or(false))
-                            .map(|(_, p)| p.clone())
-                            .collect();
-                        let total_favs = valid_favorites.len();
-                        let per_page = 5usize;
-                        let total_pages = if total_favs == 0 {
-                            0
-                        } else {
-                            total_favs.div_ceil(per_page)
-                        };
-                        let page = menu.favorites_page.min(total_pages.saturating_sub(1));
-                        let page_start = page * per_page;
-                        let page_end = (page_start + per_page).min(total_favs);
-                        let fav_count = page_end - page_start;
-                        let recent_non_fav: Vec<String> = config
-                            .recent_games
-                            .iter()
-                            .filter(|p| !config.favorite_games.contains(p))
-                            .cloned()
-                            .collect();
-                        let max_recent = 8usize;
-                        let recent_count = recent_non_fav.len().min(max_recent);
-                        let browse_idx = fav_count + recent_count;
-                        let settings_idx = browse_idx + 1;
-                        let total_items = settings_idx + 1;
-
-                        // Select cycles favorites page
-                        if input.select && total_pages > 1 {
-                            menu.favorites_page = (menu.favorites_page + 1) % total_pages;
-                            // Reset cursor to first favorite on new page
-                            menu.selected = 0;
+                        let prev_selected = menu.selected;
+                        let step = step_home_menu_input(
+                            menu,
+                            &input,
+                            &mut config,
+                            None,
+                            true,
+                            &mut favorites_valid,
+                            &mut recents_valid,
+                            &romdb,
+                            &saves_dir,
+                        );
+                        if menu.selected != prev_selected {
                             menu.cursor_timer = 0;
                             menu.cursor_visible = true;
                             if sound_cooldown == 0 {
@@ -4679,149 +5659,33 @@ fn main() {
                                 sound_cooldown = 3;
                             }
                         }
-
-                        if input.up && menu.selected > 0 {
-                            menu.selected -= 1;
-                            menu.cursor_timer = 0;
-                            menu.cursor_visible = true;
-                            if sound_cooldown == 0 {
-                                play_menu_sound(
-                                    &mut producer,
-                                    MenuSound::Cursor,
-                                    actual_sample_rate,
-                                    audio_volume as f32 / 100.0,
-                                );
-                                sound_cooldown = 3;
+                        match step {
+                            SubMenuStepResult::Stay => {}
+                            SubMenuStepResult::ToHome => {
+                                menu.submenu = None;
+                                menu.transition_timer = 6;
                             }
-                        }
-                        if input.down && menu.selected < total_items - 1 {
-                            menu.selected += 1;
-                            menu.cursor_timer = 0;
-                            menu.cursor_visible = true;
-                            if sound_cooldown == 0 {
-                                play_menu_sound(
-                                    &mut producer,
-                                    MenuSound::Cursor,
-                                    actual_sample_rate,
-                                    audio_volume as f32 / 100.0,
-                                );
-                                sound_cooldown = 3;
-                            }
-                        }
-                        // Toggle favorite with F key / Y button
-                        if input.favorite {
-                            let game_path = if menu.selected < fav_count {
-                                Some(valid_favorites[page_start + menu.selected].clone())
-                            } else if menu.selected < fav_count + recent_count {
-                                Some(recent_non_fav[menu.selected - fav_count].clone())
-                            } else {
-                                None
-                            };
-                            if let Some(path) = game_path {
-                                let added = toggle_favorite(&mut config, &path);
-                                save_config(&config);
-                                favorites_valid = config
-                                    .favorite_games
-                                    .iter()
-                                    .map(|p| std::path::Path::new(p.as_str()).exists())
-                                    .collect();
-                                recents_valid = config
-                                    .recent_games
-                                    .iter()
-                                    .map(|p| std::path::Path::new(p.as_str()).exists())
-                                    .collect();
-                                if added {
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Confirm,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                } else {
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Back,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                    // Adjust selection if item was removed from favorites section
-                                    if menu.selected < fav_count && menu.selected > 0 {
-                                        menu.selected -= 1;
-                                    }
-                                    // If page now empty, go back a page
-                                    let new_total = config
-                                        .favorite_games
-                                        .iter()
-                                        .filter(|p| std::path::Path::new(p.as_str()).exists())
-                                        .count();
-                                    let new_pages = if new_total == 0 {
-                                        0
-                                    } else {
-                                        new_total.div_ceil(per_page)
-                                    };
-                                    if menu.favorites_page >= new_pages && menu.favorites_page > 0 {
-                                        menu.favorites_page -= 1;
-                                    }
-                                }
-                            }
-                        }
-                        if input.confirm {
-                            if menu.selected < fav_count {
-                                let path = valid_favorites[page_start + menu.selected].clone();
+                            SubMenuStepResult::ToSubMenu(sub) => {
                                 play_menu_sound(
                                     &mut producer,
                                     MenuSound::Confirm,
                                     actual_sample_rate,
                                     audio_volume as f32 / 100.0,
                                 );
-                                action = Some(MenuAction::LoadRom(path));
-                            } else if menu.selected < fav_count + recent_count {
-                                let path = recent_non_fav[menu.selected - fav_count].clone();
-                                if Path::new(&path).exists() {
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Confirm,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                    action = Some(MenuAction::LoadRom(path));
-                                } else {
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Error,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                }
-                            } else if menu.selected == browse_idx {
-                                play_menu_sound(
-                                    &mut producer,
-                                    MenuSound::Confirm,
-                                    actual_sample_rate,
-                                    audio_volume as f32 / 100.0,
-                                );
-                                menu.submenu = Some(SubMenu::FileBrowser(FileBrowser::new(
-                                    config.rom_directory.as_deref(),
-                                )));
+                                menu.submenu = Some(sub);
                                 menu.cursor_timer = 0;
                                 menu.cursor_visible = true;
                                 menu.transition_timer = 6;
                                 menu.transition_out = false;
-                            } else if menu.selected == settings_idx {
+                            }
+                            SubMenuStepResult::Action(act) => {
                                 play_menu_sound(
                                     &mut producer,
                                     MenuSound::Confirm,
                                     actual_sample_rate,
                                     audio_volume as f32 / 100.0,
                                 );
-                                menu.submenu = Some(SubMenu::Settings {
-                                    selected: 0,
-                                    value_flash: 0,
-                                });
-                                menu.cursor_timer = 0;
-                                menu.cursor_visible = true;
-                                menu.transition_timer = 6;
-                                menu.transition_out = false;
+                                action = Some(act);
                             }
                         }
                         // Handle update banner: U to open download URL, Esc to dismiss
@@ -4858,6 +5722,101 @@ fn main() {
                         }
                         if input.back {
                             break;
+                        }
+                    }
+                    Some(SubMenu::RomShelf(ref mut shelf)) => {
+                        let step = step_rom_shelf_input(
+                            shelf,
+                            &input,
+                            &mut config,
+                            None,
+                            true,
+                            &mut favorites_valid,
+                            &mut recents_valid,
+                            &romdb,
+                            &saves_dir,
+                        );
+                        match step {
+                            SubMenuStepResult::Stay => {}
+                            SubMenuStepResult::ToHome => {
+                                play_menu_sound(
+                                    &mut producer,
+                                    MenuSound::Back,
+                                    actual_sample_rate,
+                                    audio_volume as f32 / 100.0,
+                                );
+                                menu.submenu = None;
+                                menu.transition_timer = 6;
+                            }
+                            SubMenuStepResult::ToSubMenu(sub) => {
+                                play_menu_sound(
+                                    &mut producer,
+                                    MenuSound::Confirm,
+                                    actual_sample_rate,
+                                    audio_volume as f32 / 100.0,
+                                );
+                                menu.submenu = Some(sub);
+                                menu.cursor_timer = 0;
+                                menu.cursor_visible = true;
+                                menu.transition_timer = 6;
+                                menu.transition_out = false;
+                            }
+                            SubMenuStepResult::Action(act) => {
+                                play_menu_sound(
+                                    &mut producer,
+                                    MenuSound::Confirm,
+                                    actual_sample_rate,
+                                    audio_volume as f32 / 100.0,
+                                );
+                                action = Some(act);
+                            }
+                        }
+                    }
+                    Some(SubMenu::CartridgeInspector(ref mut state)) => {
+                        let step = step_cartridge_inspector_input(
+                            state,
+                            &input,
+                            &mut config,
+                            None,
+                            true,
+                            &mut favorites_valid,
+                            &mut recents_valid,
+                            &saves_dir,
+                        );
+                        match step {
+                            SubMenuStepResult::Stay => {}
+                            SubMenuStepResult::ToHome => {
+                                play_menu_sound(
+                                    &mut producer,
+                                    MenuSound::Back,
+                                    actual_sample_rate,
+                                    audio_volume as f32 / 100.0,
+                                );
+                                menu.submenu = None;
+                                menu.transition_timer = 6;
+                            }
+                            SubMenuStepResult::ToSubMenu(sub) => {
+                                play_menu_sound(
+                                    &mut producer,
+                                    MenuSound::Back,
+                                    actual_sample_rate,
+                                    audio_volume as f32 / 100.0,
+                                );
+                                menu.submenu = Some(sub);
+                                menu.cursor_timer = 0;
+                                menu.cursor_visible = true;
+                                menu.transition_timer = 6;
+                                menu.transition_out = false;
+                            }
+                            SubMenuStepResult::Action(act) => {
+                                play_menu_sound(
+                                    &mut producer,
+                                    MenuSound::Confirm,
+                                    actual_sample_rate,
+                                    audio_volume as f32 / 100.0,
+                                );
+                                action = Some(act);
+                            }
                         }
                     }
                     Some(SubMenu::Settings {
@@ -5243,6 +6202,17 @@ fn main() {
                                 browser.error_message = None;
                             }
                         }
+                        if input.select {
+                            cycle_file_browser_bookmark(browser, &config);
+                            menu.cursor_timer = 0;
+                            menu.cursor_visible = true;
+                            play_menu_sound(
+                                &mut producer,
+                                MenuSound::Cursor,
+                                actual_sample_rate,
+                                audio_volume as f32 / 100.0,
+                            );
+                        }
 
                         let count = browser.entries.len();
                         if count > 0 {
@@ -5332,9 +6302,10 @@ fn main() {
                                         actual_sample_rate,
                                         audio_volume as f32 / 100.0,
                                     );
-                                    action = Some(MenuAction::LoadRom(
-                                        entry_path.to_string_lossy().to_string(),
-                                    ));
+                                    action = Some(MenuAction::LoadRom {
+                                        path: entry_path.to_string_lossy().to_string(),
+                                        resume_slot: None,
+                                    });
                                 }
                             }
                             if input.favorite {
@@ -5344,16 +6315,11 @@ fn main() {
                                             entry.full_path.to_string_lossy().to_string();
                                         let added = toggle_favorite(&mut config, &path_str);
                                         save_config(&config);
-                                        favorites_valid = config
-                                            .favorite_games
-                                            .iter()
-                                            .map(|p| std::path::Path::new(p.as_str()).exists())
-                                            .collect();
-                                        recents_valid = config
-                                            .recent_games
-                                            .iter()
-                                            .map(|p| std::path::Path::new(p.as_str()).exists())
-                                            .collect();
+                                        refresh_valid_lists(
+                                            &config,
+                                            &mut favorites_valid,
+                                            &mut recents_valid,
+                                        );
                                         if added {
                                             play_menu_sound(
                                                 &mut producer,
@@ -5373,7 +6339,19 @@ fn main() {
                                 }
                             }
                         }
-                        if input.back || input.backspace {
+                        if input.back {
+                            play_menu_sound(
+                                &mut producer,
+                                MenuSound::Back,
+                                actual_sample_rate,
+                                audio_volume as f32 / 100.0,
+                            );
+                            menu.submenu = None;
+                            menu.cursor_timer = 0;
+                            menu.cursor_visible = true;
+                            menu.transition_timer = 6;
+                            menu.transition_out = false;
+                        } else if input.backspace {
                             play_menu_sound(
                                 &mut producer,
                                 MenuSound::Back,
@@ -5958,10 +6936,24 @@ fn main() {
                                     mode,
                                 }),
                                 Some(RomLibraryAction::ChooseActiveFolder) => {
-                                    Some(SubMenu::FolderSetup {
-                                        browser: FileBrowser::new(config.rom_directory.as_deref()),
-                                        return_to: FolderSetupReturn::RomLibrary,
-                                    })
+                                    if let Some(folder) = pick_rom_folder(
+                                        config.rom_directory.as_deref().map(Path::new),
+                                    ) {
+                                        config.rom_directory =
+                                            Some(folder.to_string_lossy().to_string());
+                                        save_config(&config);
+                                        Some(SubMenu::RomLibrary(RomLibraryState::with_status(
+                                            2,
+                                            "FOLDER UPDATED".to_string(),
+                                        )))
+                                    } else {
+                                        Some(SubMenu::FolderSetup {
+                                            browser: FileBrowser::new(
+                                                config.rom_directory.as_deref(),
+                                            ),
+                                            return_to: FolderSetupReturn::RomLibrary,
+                                        })
+                                    }
                                 }
                                 Some(RomLibraryAction::Back) => Some(SubMenu::Settings {
                                     selected: 8,
@@ -6280,8 +7272,16 @@ fn main() {
 
                 // Process actions
                 match action {
-                    Some(MenuAction::LoadRom(path_str)) => {
-                        match fs::read(&path_str) {
+                    Some(MenuAction::LoadRom {
+                        path: path_str,
+                        resume_slot,
+                    }) => {
+                        let loaded_bytes = if is_builtin_test_game_path(&path_str) {
+                            Ok(build_test_game_rom())
+                        } else {
+                            fs::read(&path_str)
+                        };
+                        match loaded_bytes {
                             Ok(rom_data) => {
                                 // Show loading indicator
                                 draw_text_centered_8x8(
@@ -6346,27 +7346,60 @@ fn main() {
                                         cpu.reset(&mut bus);
                                         add_recent_game(&mut config, &path_str);
                                         save_config(&config);
-                                        favorites_valid = config
-                                            .favorite_games
-                                            .iter()
-                                            .map(|p| std::path::Path::new(p.as_str()).exists())
-                                            .collect();
-                                        recents_valid = config
-                                            .recent_games
-                                            .iter()
-                                            .map(|p| std::path::Path::new(p.as_str()).exists())
-                                            .collect();
+                                        refresh_valid_lists(
+                                            &config,
+                                            &mut favorites_valid,
+                                            &mut recents_valid,
+                                        );
                                         auto_load_sram(&mut bus, &config);
+                                        if let Some(slot) = resume_slot {
+                                            if let Some(slot_path) = save_state_slot_path(
+                                                &save_state_dir(),
+                                                &path_str,
+                                                slot,
+                                            ) {
+                                                match fs::read(&slot_path) {
+                                                    Ok(data) => {
+                                                        if load_state_from_bytes(
+                                                            &mut bus, &mut cpu, &data,
+                                                        ) {
+                                                            println!(
+                                                                "Resumed slot {} from {}",
+                                                                slot,
+                                                                slot_path.display()
+                                                            );
+                                                        } else {
+                                                            eprintln!(
+                                                                "Failed to restore save slot {}: {}",
+                                                                slot,
+                                                                slot_path.display()
+                                                            );
+                                                        }
+                                                    }
+                                                    Err(e) => {
+                                                        eprintln!(
+                                                            "Failed to read save slot {}: {}",
+                                                            slot_path.display(),
+                                                            e
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
                                         rewind_buffer.clear();
                                         game_bus = Some(bus);
                                         game_cpu = Some(cpu);
                                         next_state = Some(EmulatorState::Game);
                                         println!("Loaded: {}", path_str);
                                         let game_name = rom_title.unwrap_or_else(|| {
-                                            Path::new(&path_str)
-                                                .file_stem()
-                                                .map(|s| s.to_string_lossy().to_string())
-                                                .unwrap_or_else(|| "Unknown".to_string())
+                                            if is_builtin_test_game_path(&path_str) {
+                                                TEST_GAME_TITLE.to_string()
+                                            } else {
+                                                Path::new(&path_str)
+                                                    .file_stem()
+                                                    .map(|s| s.to_string_lossy().to_string())
+                                                    .unwrap_or_else(|| "Unknown".to_string())
+                                            }
                                         });
                                         window_title = format!("OxideNES — {}", game_name);
                                         window.set_title(&window_title);
@@ -6471,6 +7504,22 @@ fn main() {
                         if *value_flash > 0 {
                             *value_flash -= 1;
                         }
+                    }
+                    Some(SubMenu::RomShelf(ref shelf)) => {
+                        render_rom_shelf(
+                            &mut menu_framebuffer,
+                            shelf,
+                            menu.cursor_visible,
+                            menu.marquee_frame,
+                        );
+                    }
+                    Some(SubMenu::CartridgeInspector(ref state)) => {
+                        render_cartridge_inspector(
+                            &mut menu_framebuffer,
+                            state,
+                            menu.cursor_visible,
+                            menu.marquee_frame,
+                        );
                     }
                     Some(SubMenu::FileBrowser(ref browser)) => {
                         render_file_browser(
@@ -7262,16 +8311,11 @@ fn main() {
                                     if !current_rom_path.is_empty() {
                                         let added = toggle_favorite(&mut config, &current_rom_path);
                                         save_config(&config);
-                                        favorites_valid = config
-                                            .favorite_games
-                                            .iter()
-                                            .map(|p| std::path::Path::new(p.as_str()).exists())
-                                            .collect();
-                                        recents_valid = config
-                                            .recent_games
-                                            .iter()
-                                            .map(|p| std::path::Path::new(p.as_str()).exists())
-                                            .collect();
+                                        refresh_valid_lists(
+                                            &config,
+                                            &mut favorites_valid,
+                                            &mut recents_valid,
+                                        );
                                         if added {
                                             overlay_message =
                                                 Some("ADDED TO FAVORITES".to_string());
@@ -8115,11 +9159,11 @@ fn main() {
                                         // Toggle Favorite
                                         let added = toggle_favorite(&mut config, &current_rom_path);
                                         save_config(&config);
-                                        favorites_valid = config
-                                            .favorite_games
-                                            .iter()
-                                            .map(|p| std::path::Path::new(p.as_str()).exists())
-                                            .collect();
+                                        refresh_valid_lists(
+                                            &config,
+                                            &mut favorites_valid,
+                                            &mut recents_valid,
+                                        );
                                         if added {
                                             overlay_message =
                                                 Some("ADDED TO FAVORITES".to_string());

@@ -1,0 +1,465 @@
+mod common;
+
+use common::synthetic_rom::make_ines_rom;
+use oxidenes::config::EmulatorConfig;
+use oxidenes::headless::HeadlessRunReport;
+use oxidenes::metaos::{filter_shelf_entries, scan_rom_shelf, CartridgeInspectorInfo};
+use oxidenes::png::decode_png_rgb;
+use oxidenes::romdb::RomDatabase;
+use oxidenes::test_game::TEST_GAME_VIRTUAL_PATH;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn oxidenes_binary() -> &'static str {
+    env!("CARGO_BIN_EXE_oxidenes")
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "oxidenes-metaos-{name}-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn make_zero_page_marker_rom(prg_banks: u8, mapper: u16, marker: u8) -> Vec<u8> {
+    let mut rom = make_ines_rom(prg_banks, 1, mapper, 0x00);
+    let prg_start = 16;
+    // Reset in last 16KB bank ($C000):
+    //   LDA #marker    ; A9 <marker>
+    //   STA $0010      ; 85 10
+    // loop:
+    //   JMP loop       ; 4C 04 C0
+    let last_bank_offset = prg_start + (prg_banks as usize - 1) * 16384;
+    rom[last_bank_offset] = 0xA9;
+    rom[last_bank_offset + 1] = marker;
+    rom[last_bank_offset + 2] = 0x85;
+    rom[last_bank_offset + 3] = 0x10;
+    rom[last_bank_offset + 4] = 0x4C;
+    rom[last_bank_offset + 5] = 0x04;
+    rom[last_bank_offset + 6] = 0xC0;
+
+    // Reset vector ($FFFC/$FFFD) -> $C000
+    rom[last_bank_offset + 0x3FFC] = 0x00;
+    rom[last_bank_offset + 0x3FFD] = 0xC0;
+    rom
+}
+
+fn write_test_config(config_path: &PathBuf, rom_directory: Option<&PathBuf>) {
+    let cfg = serde_json::json!({
+        "recent_games": [],
+        "crt_enabled": true,
+        "barrel_distortion": false,
+        "audio_volume": 100,
+        "region": "ntsc",
+        "glass_intensity": 60,
+        "config_version": 3,
+        "check_for_updates": false,
+        "favorite_games": [],
+        "rom_directory": rom_directory.map(|p| p.to_string_lossy().to_string())
+    });
+    fs::write(config_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+}
+
+#[test]
+fn metaos_zero_setup_boots_to_home_and_launches_oxide_runner() {
+    let root = temp_dir("zero-setup");
+    let saves_dir = root.join("saves");
+    fs::create_dir_all(&saves_dir).unwrap();
+    let config_path = root.join("config.json");
+    write_test_config(&config_path, None);
+
+    let home_png = root.join("home_cabinet.png");
+    let home_report_path = root.join("home_report.json");
+
+    let home_out = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .args(["--headless", "--headless-menu", "--config"])
+        .arg(&config_path)
+        .args(["--frames", "10", "--render-mode", "cabinet", "--screenshot"])
+        .arg(&home_png)
+        .arg("--report-json")
+        .arg(&home_report_path)
+        .output()
+        .expect("run zero-setup home menu");
+    assert!(
+        home_out.status.success(),
+        "zero-setup home failed: stderr={}",
+        String::from_utf8_lossy(&home_out.stderr)
+    );
+
+    let home_report: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&home_report_path).unwrap()).unwrap();
+    assert_eq!(home_report.mode, "metaos");
+    assert_eq!(home_report.final_ui_state, "menu:home");
+    let (cw, ch, home_pixels) =
+        decode_png_rgb(&fs::read(&home_png).unwrap()).expect("decode home cabinet png");
+    assert_eq!((cw, ch), (1240, 994));
+    assert!(home_pixels.iter().any(|&p| (p & 0x00FF_FFFF) != 0));
+
+    let launch_png = root.join("launch_raw.png");
+    let launch_report_path = root.join("launch_report.json");
+    let launch_out = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .args(["--headless", "--headless-menu", "--config"])
+        .arg(&config_path)
+        .args([
+            "--frames",
+            "15",
+            "--input-script",
+            "wait:2; tap:menu:enter; wait:8",
+            "--watch-ram",
+            "0x0010",
+            "--render-mode",
+            "raw",
+            "--screenshot",
+        ])
+        .arg(&launch_png)
+        .arg("--report-json")
+        .arg(&launch_report_path)
+        .output()
+        .expect("launch OXIDE RUNNER from Home");
+    assert!(
+        launch_out.status.success(),
+        "launch OXIDE RUNNER failed: stderr={}",
+        String::from_utf8_lossy(&launch_out.stderr)
+    );
+
+    let launch_report: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&launch_report_path).unwrap()).unwrap();
+    assert_eq!(launch_report.final_ui_state, "game");
+    assert_eq!(launch_report.rom_label, "OXIDE RUNNER");
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn metaos_rom_shelf_recursive_scan_type_filter_and_cartridge_inspector() {
+    let root = temp_dir("shelf-filter");
+    let roms_dir = root.join("roms");
+    let action_dir = roms_dir.join("action");
+    let puzzle_dir = roms_dir.join("puzzle");
+    let saves_dir = root.join("saves");
+    fs::create_dir_all(&action_dir).unwrap();
+    fs::create_dir_all(&puzzle_dir).unwrap();
+    fs::create_dir_all(&saves_dir).unwrap();
+
+    let alpha_path = action_dir.join("alpha_quest.nes");
+    let beta_path = puzzle_dir.join("beta_blocks.nes");
+    fs::write(&alpha_path, make_zero_page_marker_rom(2, 2, 0x11)).unwrap();
+    fs::write(&beta_path, make_zero_page_marker_rom(1, 0, 0x42)).unwrap();
+
+    // Verify library API scan, filter, and cartridge inspection
+    let mut cfg = EmulatorConfig {
+        rom_directory: Some(roms_dir.to_string_lossy().to_string()),
+        ..Default::default()
+    };
+    cfg.favorite_games
+        .push(alpha_path.to_string_lossy().to_string());
+    let romdb = RomDatabase::new();
+    let entries = scan_rom_shelf(&cfg, &romdb, &saves_dir);
+    assert!(
+        entries.iter().any(|e| e.path == TEST_GAME_VIRTUAL_PATH),
+        "built-in OXIDE RUNNER should be on the shelf"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.file_name.eq_ignore_ascii_case("alpha_quest.nes")),
+        "nested alpha_quest.nes should be discovered recursively"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.file_name.eq_ignore_ascii_case("beta_blocks.nes")),
+        "nested beta_blocks.nes should be discovered recursively"
+    );
+
+    let filtered = filter_shelf_entries(&entries, "beta");
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(entries[filtered[0]].file_name, "beta_blocks.nes");
+
+    let inspector =
+        CartridgeInspectorInfo::inspect(&beta_path.to_string_lossy(), &cfg, &romdb, &saves_dir)
+            .expect("inspect beta_blocks.nes");
+    assert_eq!(inspector.mapper, Some(0));
+    assert_eq!(inspector.prg_kb, 16);
+    assert_eq!(inspector.chr_kb, 8);
+
+    // End-to-end CLI navigation: Home -> Down (RomShelf) -> Enter -> type:beta -> Enter -> Inspector
+    let config_path = root.join("config.json");
+    write_test_config(&config_path, Some(&roms_dir));
+    let inspector_png = root.join("inspector_raw.png");
+    let inspector_report_path = root.join("inspector_report.json");
+
+    let inspector_out = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .args(["--headless", "--headless-menu", "--config"])
+        .arg(&config_path)
+        .args([
+            "--frames",
+            "20",
+            "--input-script",
+            "wait:2; tap:menu:down; tap:menu:enter; wait:2; tap:menu:type:beta; wait:2; tap:menu:enter; wait:3",
+            "--render-mode",
+            "raw",
+            "--screenshot",
+        ])
+        .arg(&inspector_png)
+        .arg("--report-json")
+        .arg(&inspector_report_path)
+        .output()
+        .expect("run RomShelf -> filter -> Inspector");
+    assert!(
+        inspector_out.status.success(),
+        "RomShelf/Inspector run failed: stderr={}",
+        String::from_utf8_lossy(&inspector_out.stderr)
+    );
+
+    let inspector_report: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&inspector_report_path).unwrap()).unwrap();
+    assert_eq!(inspector_report.final_ui_state, "menu:cartridge_inspector");
+    let (rw, rh, raw_pixels) =
+        decode_png_rgb(&fs::read(&inspector_png).unwrap()).expect("decode inspector png");
+    assert_eq!((rw, rh), (256, 240));
+    assert!(raw_pixels.iter().any(|&p| (p & 0x00FF_FFFF) != 0));
+
+    // Confirm from Inspector launches beta_blocks.nes
+    let launch_report_path = root.join("launch_beta.json");
+    let launch_out = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .args(["--headless", "--headless-menu", "--config"])
+        .arg(&config_path)
+        .args([
+            "--frames",
+            "26",
+            "--input-script",
+            "wait:2; tap:menu:down; tap:menu:enter; wait:2; tap:menu:type:beta; wait:2; tap:menu:enter; wait:2; tap:menu:enter; wait:4",
+            "--watch-ram",
+            "0x0010",
+            "--report-json",
+        ])
+        .arg(&launch_report_path)
+        .output()
+        .expect("launch filtered ROM from CartridgeInspector");
+    assert!(
+        launch_out.status.success(),
+        "launch from CartridgeInspector failed: stderr={}",
+        String::from_utf8_lossy(&launch_out.stderr)
+    );
+
+    let launch_report: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&launch_report_path).unwrap()).unwrap();
+    assert_eq!(launch_report.final_ui_state, "game");
+    assert_eq!(launch_report.watched_memory.get("0x0010"), Some(&0x42));
+    assert!(
+        launch_report.rom_label.contains("beta_blocks"),
+        "expected beta_blocks rom_label, got {}",
+        launch_report.rom_label
+    );
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn metaos_save_state_thumbnail_and_cartridge_inspector_resume() {
+    let root = temp_dir("inspector-resume");
+    let saves_dir = root.join("saves");
+    fs::create_dir_all(&saves_dir).unwrap();
+    let config_path = root.join("config.json");
+    write_test_config(&config_path, None);
+
+    let save_path = saves_dir.join("oxide_runner.sav");
+    let thumb_path = saves_dir.join("oxide_runner.sav.thumb");
+    let save_report_path = root.join("save_report.json");
+
+    // 1. Run OXIDE RUNNER into active Gameplay (mode == 1 at $0010) and write slot 1 .sav + .thumb
+    let save_out = Command::new(oxidenes_binary())
+        .args([
+            "--headless",
+            "--test-game",
+            "--frames",
+            "32",
+            "--input-script",
+            "wait:5; tap:start; wait:10; hold:10:right",
+            "--watch-ram",
+            "0x0010,0x0011",
+            "--save-state-out",
+        ])
+        .arg(&save_path)
+        .arg("--report-json")
+        .arg(&save_report_path)
+        .output()
+        .expect("create OXIDE RUNNER save-state with thumbnail");
+    assert!(
+        save_out.status.success(),
+        "save-state generation failed: stderr={}",
+        String::from_utf8_lossy(&save_out.stderr)
+    );
+
+    let save_report: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&save_report_path).unwrap()).unwrap();
+    assert_eq!(
+        save_report.watched_memory.get("0x0010"),
+        Some(&1),
+        "OXIDE RUNNER should be in Gameplay mode (1) when saved"
+    );
+    assert!(
+        save_path.is_file(),
+        "expected .sav at {}",
+        save_path.display()
+    );
+    assert!(
+        thumb_path.is_file(),
+        "expected companion .thumb at {}",
+        thumb_path.display()
+    );
+    let thumb_bytes = fs::read(&thumb_path).unwrap();
+    assert_eq!(thumb_bytes.len(), 64 * 60 * 3);
+    assert!(thumb_bytes.iter().any(|&b| b != 0));
+
+    // 2. Selecting OXIDE RUNNER with OXIDENES_SAVES_DIR opens CartridgeInspector with slot thumbnail
+    let inspector_png = root.join("inspector_thumb.png");
+    let inspector_report_path = root.join("inspector_report.json");
+    let inspector_out = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .args(["--headless", "--headless-menu", "--config"])
+        .arg(&config_path)
+        .args([
+            "--frames",
+            "10",
+            "--input-script",
+            "wait:2; tap:menu:enter; wait:5",
+            "--render-mode",
+            "cabinet",
+            "--screenshot",
+        ])
+        .arg(&inspector_png)
+        .arg("--report-json")
+        .arg(&inspector_report_path)
+        .output()
+        .expect("open CartridgeInspector for saved OXIDE RUNNER");
+    assert!(
+        inspector_out.status.success(),
+        "CartridgeInspector failed: stderr={}",
+        String::from_utf8_lossy(&inspector_out.stderr)
+    );
+    let inspector_report: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&inspector_report_path).unwrap()).unwrap();
+    assert_eq!(inspector_report.final_ui_state, "menu:cartridge_inspector");
+
+    // 3. Pressing Enter resumes RESUME SAVE [SLOT 1] directly in Gameplay mode ($0010 == 1)
+    let resume_report_path = root.join("resume_report.json");
+    let resume_out = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .args(["--headless", "--headless-menu", "--config"])
+        .arg(&config_path)
+        .args([
+            "--frames",
+            "18",
+            "--input-script",
+            "wait:2; tap:menu:enter; wait:2; tap:menu:enter; wait:4",
+            "--watch-ram",
+            "0x0010,0x0011",
+            "--report-json",
+        ])
+        .arg(&resume_report_path)
+        .output()
+        .expect("resume OXIDE RUNNER slot 1 from CartridgeInspector");
+    assert!(
+        resume_out.status.success(),
+        "resume from CartridgeInspector failed: stderr={}",
+        String::from_utf8_lossy(&resume_out.stderr)
+    );
+    let resume_report: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&resume_report_path).unwrap()).unwrap();
+    assert_eq!(resume_report.final_ui_state, "game");
+    assert_eq!(
+        resume_report.watched_memory.get("0x0010"),
+        Some(&1),
+        "resuming slot 1 should restore Gameplay mode (1), not Title mode (0)"
+    );
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn metaos_mock_native_open_dialog_loads_rom_via_menu_open_and_home_item() {
+    let root = temp_dir("mock-open");
+    let saves_dir = root.join("saves");
+    fs::create_dir_all(&saves_dir).unwrap();
+    let config_path = root.join("config.json");
+    write_test_config(&config_path, None);
+
+    let picked_rom = root.join("picked_hero.nes");
+    fs::write(&picked_rom, make_zero_page_marker_rom(1, 0, 0x7E)).unwrap();
+
+    // 1. Trigger via tap:menu:open (Ctrl+O / File -> Open parity event)
+    let open_report_path = root.join("open_report.json");
+    let open_out = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .env("OXIDENES_MOCK_DIALOG_PATH", &picked_rom)
+        .args(["--headless", "--headless-menu", "--config"])
+        .arg(&config_path)
+        .args([
+            "--frames",
+            "14",
+            "--input-script",
+            "wait:2; tap:menu:open; wait:5",
+            "--watch-ram",
+            "0x0010",
+            "--report-json",
+        ])
+        .arg(&open_report_path)
+        .output()
+        .expect("open ROM via tap:menu:open");
+    assert!(
+        open_out.status.success(),
+        "tap:menu:open failed: stderr={}",
+        String::from_utf8_lossy(&open_out.stderr)
+    );
+    let open_report: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&open_report_path).unwrap()).unwrap();
+    assert_eq!(open_report.final_ui_state, "game");
+    assert_eq!(open_report.watched_memory.get("0x0010"), Some(&0x7E));
+
+    // 2. Trigger via Home action item "OPEN ROM FILE..." (2 downs + Enter on fresh config)
+    let fresh_config = root.join("config2.json");
+    write_test_config(&fresh_config, None);
+    let item_report_path = root.join("item_report.json");
+    let item_out = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .env("OXIDENES_MOCK_DIALOG_PATH", &picked_rom)
+        .args(["--headless", "--headless-menu", "--config"])
+        .arg(&fresh_config)
+        .args([
+            "--frames",
+            "16",
+            "--input-script",
+            "wait:2; tap:menu:down; tap:menu:down; tap:menu:enter; wait:5",
+            "--watch-ram",
+            "0x0010",
+            "--report-json",
+        ])
+        .arg(&item_report_path)
+        .output()
+        .expect("open ROM via Home OPEN ROM FILE item");
+    assert!(
+        item_out.status.success(),
+        "Home OPEN ROM FILE failed: stderr={}",
+        String::from_utf8_lossy(&item_out.stderr)
+    );
+    let item_report: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&item_report_path).unwrap()).unwrap();
+    assert_eq!(item_report.final_ui_state, "game");
+    assert_eq!(item_report.watched_memory.get("0x0010"), Some(&0x7E));
+
+    let _ = fs::remove_dir_all(root);
+}

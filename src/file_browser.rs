@@ -50,6 +50,8 @@ impl FileBrowser {
             roms_dir
         } else if downloads.is_dir() {
             downloads
+        } else if home.is_dir() {
+            home
         } else {
             PathBuf::from(".")
         }
@@ -101,7 +103,7 @@ impl FileBrowser {
     }
 }
 
-fn home_dir() -> PathBuf {
+pub fn home_dir() -> PathBuf {
     env::var("USERPROFILE")
         .or_else(|_| env::var("HOME"))
         .map(PathBuf::from)

@@ -22,6 +22,7 @@ A feature-rich NES-compatible emulator written in Rust.
 - **Achievement system** — Local achievement definitions with unlock notifications
 - **Input recording** — Record and playback with FM2 export for TAS
 - **ROM database** — CRC-based compatibility metadata with user overrides for mapper, mirroring, and battery fixes
+- **Enriched NES MetaOS** — Zero-setup Home launcher with 1-click `OXIDE RUNNER`, recursive ROM Shelf with live keyboard search, Cartridge Inspector with `64x60` save-slot thumbnail resume, and native OS file/folder pickers
 - **ROM library management** — Import a folder by copy or symlink, or designate an external folder as the active library root
 - **Game Genie cheats** — Enter cheat codes in the pause menu
 - **Battery save** — Automatic SRAM persistence for cartridges that use SRAM
@@ -45,7 +46,7 @@ cargo build --release
 # With a ROM file
 ./target/release/oxidenes path/to/game.nes
 
-# Or use the built-in file browser
+# Or launch directly into the MetaOS Home screen
 ./target/release/oxidenes
 
 # Import a folder of .nes files into the default library
@@ -55,9 +56,9 @@ cargo build --release
 ./target/release/oxidenes --import-roms path/to/rom-folder --import-mode symlink
 ```
 
-On first launch without a configured ROM directory, OxideNES opens a folder setup screen. Select the folder that contains your legally obtained `.nes` files; files are not bundled with the emulator.
+On first launch, OxideNES opens directly to the MetaOS **Home** screen with 1-click access to the built-in `OXIDE RUNNER` cartridge, **ROM Shelf / Search** (recursive folder indexing + live typing filter), **Open ROM File...** (native OS picker or `Ctrl+O`), **Browse Folders**, and **Settings** — no mandatory folder setup wizard required.
 
-After setup, open **Settings > ROM Library** to import another folder into the fixed default library or choose a different active ROM folder.
+To import or switch folders at any time, open **Settings > ROM Library** or press `Tab` inside **Browse Folders** to jump across bookmarked ROM roots.
 
 ## Controls
 
@@ -142,7 +143,7 @@ oxidenes --headless --diagnostic-rom --frames 20 --render-mode both \
 
 # Script MetaOS menu navigation and capture intermediate cabinet frames
 oxidenes --headless --headless-menu --frames 25 \
-  --input-script "wait:2; tap:menu:down; tap:menu:enter; wait:5" \
+  --input-script "wait:2; tap:menu:down; tap:menu:down; tap:menu:down; tap:menu:down; tap:menu:enter; wait:5" \
   --screenshot-frames 1,10,25 --screenshot-dir target/val/menu --render-mode cabinet
 
 # Play or verify the built-in OXIDE RUNNER test game cartridge (or export a .nes copy)
