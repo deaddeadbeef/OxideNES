@@ -25,12 +25,26 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
+fn python_command() -> String {
+    for candidate in ["python3", "python"] {
+        if Command::new(candidate)
+            .arg("--version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+        {
+            return candidate.to_string();
+        }
+    }
+    panic!("python3 or python should be available for macOS bundle tests");
+}
+
 #[test]
 fn build_macos_bundle_script_assembles_verifies_and_executes_app_bundle() {
     let root = temp_dir("assemble");
     let out_dir = root.join("bundle-out");
 
-    let status = Command::new("python3")
+    let status = Command::new(python_command())
         .arg("scripts/build_macos_bundle.py")
         .args(["--binary", oxidenes_binary()])
         .arg("--output-dir")
@@ -74,16 +88,19 @@ fn build_macos_bundle_script_assembles_verifies_and_executes_app_bundle() {
     assert!(icns.windows(4).any(|w| w == b"ic10"));
     assert!(icns.windows(4).any(|w| w == b"PNG\r"));
 
-    let version_out = Command::new(&exe_path)
-        .arg("--version")
-        .output()
-        .expect("execute bundled oxidenes binary");
-    assert!(version_out.status.success());
-    let stdout = String::from_utf8_lossy(&version_out.stdout);
-    assert!(
-        stdout.to_ascii_lowercase().contains("oxidenes"),
-        "unexpected --version output: {stdout}"
-    );
+    #[cfg(unix)]
+    {
+        let version_out = Command::new(&exe_path)
+            .arg("--version")
+            .output()
+            .expect("execute bundled oxidenes binary");
+        assert!(version_out.status.success());
+        let stdout = String::from_utf8_lossy(&version_out.stdout);
+        assert!(
+            stdout.to_ascii_lowercase().contains("oxidenes"),
+            "unexpected --version output: {stdout}"
+        );
+    }
 
     let _ = fs::remove_dir_all(root);
 }

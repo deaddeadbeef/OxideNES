@@ -340,15 +340,11 @@ pub fn create_managed_rom_link(
             if matches!(
                 err.kind(),
                 io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported
-            ) =>
+            ) || err.raw_os_error() == Some(1314) =>
         {
-            if fs::hard_link(source, target_nes_path).is_ok() {
-                Ok((target_nes_path.to_path_buf(), VaultLinkKind::HardLink))
-            } else {
-                let pointer_path = pointer_path_for_nes_target(target_nes_path);
-                write_pointer_link_file(&pointer_path, source)?;
-                Ok((pointer_path, VaultLinkKind::PointerFile))
-            }
+            let pointer_path = pointer_path_for_nes_target(target_nes_path);
+            write_pointer_link_file(&pointer_path, source)?;
+            Ok((pointer_path, VaultLinkKind::PointerFile))
         }
         Err(err) => Err(err),
     }
@@ -461,7 +457,7 @@ mod tests {
                 if matches!(
                     source.kind(),
                     io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported
-                ) =>
+                ) || source.raw_os_error() == Some(1314) =>
             {
                 let _ = fs::remove_dir_all(root);
                 return;
