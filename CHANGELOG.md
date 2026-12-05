@@ -13,6 +13,7 @@
 ### Changed
 - Rebuilt the emulator window into a compact stand-free `1092x880` 1990s curved CRT TV chassis with a high-contrast outer perimeter border, drop shadow, curved CRT defaults, and compact 8-cell menu sliders.
 - Hardened cross-platform macOS and Windows release packaging and symlink/bundle integration tests.
+- Updated `ringbuf` to `0.5` and refreshed `rustls`, `rustls-webpki`, `url`, and `webpki-roots` in `Cargo.lock` to address `RUSTSEC-2026-0285`, `RUSTSEC-2026-0293`, `RUSTSEC-2026-0346`, `RUSTSEC-2026-0348`, `RUSTSEC-2026-0349`, `RUSTSEC-2026-0381`, `RUSTSEC-2026-0382`, and `RUSTSEC-2026-0592`.
 
 ## [0.3.52] - 2026-07-12
 
