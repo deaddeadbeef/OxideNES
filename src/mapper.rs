@@ -3441,8 +3441,8 @@ impl Mapper for Mapper005 {
         p += 1;
         self.prg_ram_protect2 = data[p];
         p += 1;
-        for i in 0..12 {
-            self.chr_bank[i] = u16::from_le_bytes([data[p], data[p + 1]]);
+        for bank in &mut self.chr_bank {
+            *bank = u16::from_le_bytes([data[p], data[p + 1]]);
             p += 2;
         }
         self.chr_upper = data[p];
