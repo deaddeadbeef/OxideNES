@@ -267,3 +267,19 @@ jobs:
             artifacts/oxidenes-macos-arm64/*
             artifacts/oxidenes-windows-installer/*
             artifacts/oxidenes-macos-installer/*
+
+      - name: Notify Homebrew tap
+        continue-on-error: true
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "HOMEBREW_TAP_TOKEN not set; skipping dispatch (tap hourly cron syncs automatically)."
+            exit 0
+          fi
+          curl -fsSL -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${HOMEBREW_TAP_TOKEN}" \
+            https://api.github.com/repos/deaddeadbeef/homebrew-tap/dispatches \
+            -d '{"event_type":"oxidenes-release","client_payload":{"tag":"'"${GITHUB_REF_NAME}"'"}}'

@@ -4,6 +4,29 @@ OxideNES is a NES-compatible emulator. It does not include game ROMs, BIOS files
 
 ## Install
 
+### Homebrew (Recommended — macOS & Linux)
+
+Install both `OxideNES.app` (`/Applications/OxideNES.app`, automatically stripped of `com.apple.quarantine` via `postflight_steps`) and the `oxidenes` CLI command via the official [`deaddeadbeef/homebrew-tap`](https://github.com/deaddeadbeef/homebrew-tap):
+
+```bash
+brew install --cask deaddeadbeef/tap/oxidenes
+```
+
+To manage upgrades with short commands:
+
+```bash
+brew tap deaddeadbeef/tap
+brew trust deaddeadbeef/tap
+brew upgrade --cask oxidenes
+```
+
+To uninstall (`--zap` also removes `~/.nes-emulator`):
+
+```bash
+brew uninstall --cask oxidenes
+brew uninstall --cask --zap oxidenes
+```
+
 ### Pre-built Releases
 
 Download the latest release from the GitHub Releases page. Current release artifact names are:
@@ -13,6 +36,8 @@ Download the latest release from the GitHub Releases page. Current release artif
 | Windows x64 | `oxidenes-windows-x64.exe` and `oxidenes-windows-installer` (`.msi`) |
 | Linux x64 | `oxidenes-linux-x64` |
 | macOS Apple Silicon | `OxideNES-macos-arm64.dmg`, `OxideNES-macos-arm64.app.zip`, and standalone `oxidenes-macos-arm64` |
+
+If macOS Gatekeeper warns on a manually downloaded `.dmg` from your browser, install via Homebrew above instead or run `xattr -dr com.apple.quarantine ~/Downloads/OxideNES-macos-arm64.dmg` once before mounting.
 
 ### Build From Source
 
