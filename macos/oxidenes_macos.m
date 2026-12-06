@@ -333,6 +333,8 @@ void oxidenes_macos_init_after_window(const char *version_utf8) {
             @"Pause / Resume", @"p", NSEventModifierFlagCommand, OXIDE_ACTION_TOGGLE_PAUSE)];
         [emuMenu addItem:make_action_item(
             @"Reset Cartridge", @"r", NSEventModifierFlagCommand, OXIDE_ACTION_RESET_CARTRIDGE)];
+        [emuMenu addItem:make_action_item(
+            @"Eject Cartridge", @"e", NSEventModifierFlagCommand, OXIDE_ACTION_CLOSE_TO_METAOS)];
         [emuMenu addItem:[NSMenuItem separatorItem]];
         [emuMenu addItem:make_action_item(
             @"Save Screenshot", @"s", NSEventModifierFlagCommand, OXIDE_ACTION_SAVE_SCREENSHOT)];

@@ -49,6 +49,8 @@ pub enum HeadlessMenuEvent {
     Select,
     Delete,
     OpenDialog,
+    Pause,
+    Eject,
     TypeText(String),
 }
 
@@ -240,6 +242,8 @@ fn parse_actions(actions_raw: &str) -> Result<HeadlessFrameInput, String> {
                 "tab" | "select" | "sel" => HeadlessMenuEvent::Select,
                 "del" | "delete" => HeadlessMenuEvent::Delete,
                 "open" | "opendialog" => HeadlessMenuEvent::OpenDialog,
+                "pause" => HeadlessMenuEvent::Pause,
+                "eject" | "close" => HeadlessMenuEvent::Eject,
                 other => return Err(format!("unknown menu action 'menu:{other}'")),
             };
             input.menu_events.push(ev);
@@ -527,6 +531,16 @@ mod tests {
         assert_eq!(
             script.frame_input(16).menu_events,
             vec![HeadlessMenuEvent::TypeText("Runner".to_string())]
+        );
+
+        let pause_eject = HeadlessInputScript::parse("0:menu:pause; 2:menu:eject").unwrap();
+        assert_eq!(
+            pause_eject.frame_input(0).menu_events,
+            vec![HeadlessMenuEvent::Pause]
+        );
+        assert_eq!(
+            pause_eject.frame_input(2).menu_events,
+            vec![HeadlessMenuEvent::Eject]
         );
     }
 

@@ -15,7 +15,7 @@ A feature-rich NES-compatible emulator written in Rust.
 - **20 mapper support** (0, 1, 2, 3, 4, 5, 7, 9, 10, 11, 19, 24, 26, 34, 66, 69, 71, 79, 85, 206)
 - **CRT simulation** — Scanlines, phosphor warmth, barrel distortion, shadow mask, aperture grille, glass reflections with chromatic aberration
 - **Full input remapping** — Keyboard and controller for P1/P2, in-app rebinding UI
-- **Save states** with thumbnail previews (4 slots)
+- **Save states** with thumbnail previews (5 slots)
 - **Rewind** — Hold Backspace to rewind with VHS tape effect
 - **Netplay** — Local network multiplayer via UDP
 - **Lua scripting** — Write scripts to read memory, draw overlays
@@ -106,25 +106,29 @@ The table below lists default gameplay bindings. Menu controls, save slots, scre
 ### Desktop & System Shortcuts (Windows / macOS / Linux)
 | Shortcut | Action |
 |----------|--------|
-| Escape | Pause / Menu |
+| Escape | Pause Menu (`Eject Cartridge` to return to MetaOS) |
+| Ctrl+E / Cmd+E | Eject Cartridge to MetaOS Home (auto-saves SRAM) |
+| Ctrl+W / Cmd+W | Eject / Close ROM to MetaOS Home (auto-saves SRAM) |
 | Ctrl+O / Cmd+O | Open ROM File (Native Picker) |
 | Ctrl+Shift+O / Cmd+Shift+O | Open ROM Folder (Native Picker) |
 | Ctrl+T / Cmd+T | Play Built-in `OXIDE RUNNER` |
 | Ctrl+L / Cmd+L | Open ROM Shelf / Search |
 | Ctrl+Shift+L / Cmd+Shift+L | Show ROM Library Folder (`~/.nes-emulator/roms`) |
 | Ctrl+Shift+R / Cmd+Shift+R | Scan & Link ROMs into Library |
-| Ctrl+W / Cmd+W | Return to MetaOS Home (auto-saves SRAM) |
 | Ctrl+P / Cmd+P | Toggle Pause / Resume |
 | Ctrl+R / Cmd+R / F7 | Reset Cartridge |
 | Ctrl+S / Cmd+S / F8 | Save PNG Screenshot |
 | Ctrl+, / Cmd+, | Open Settings |
 | F11 / Alt+Enter / Ctrl+Cmd+F | Toggle Fullscreen |
 | Ctrl+Q / Cmd+Q | Quit (auto-saves SRAM) |
-| F5 / F9 | Quick Save / Quick Load |
+| F5 / F9 | Quick Save / Quick Load (Slots 1–5) |
 | Backspace | Rewind (hold) |
 | Tab | Fast Forward (hold) |
 | Shift+R / Shift+P | Toggle Recording / Playback |
 | F10 | Performance Overlay (Off → Basic → Detailed) |
+| Start+Select (hold ~1s) / L+R | Controller Eject / Quick Menu |
+
+> **MetaOS & Pause Navigation:** Use Arrow keys or `WASD` to move, `Enter` or `K` to confirm, and `Esc`, `J`, or Right-Click to go back. You can also hover/click rows with the mouse and click the CRT TV front-panel buttons (`POWER` to eject/back, `AV` to open Shelf / Pause / Eject, `VOL -/+` for volume, `CH v/^` for save slots or cursor movement).
 
 ## Configuration
 

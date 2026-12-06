@@ -463,3 +463,131 @@ fn metaos_mock_native_open_dialog_loads_rom_via_menu_open_and_home_item() {
 
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn headless_pause_menu_eject_returns_to_metaos_home() {
+    let root = temp_dir("pause-eject");
+    let saves_dir = root.join("saves");
+    fs::create_dir_all(&saves_dir).unwrap();
+    let config_path = root.join("config.json");
+    write_test_config(&config_path, None);
+    let expected_auto_sram = saves_dir.join("oxide-runner.sram");
+    let report_path = root.join("pause_eject_report.json");
+
+    let out = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .args(["--headless", "--headless-menu", "--config"])
+        .arg(&config_path)
+        .args([
+            "--frames",
+            "24",
+            "--input-script",
+            "wait:2; tap:menu:enter; wait:6; tap:menu:pause; wait:2; tap:menu:up; tap:menu:enter; wait:4",
+            "--report-json",
+        ])
+        .arg(&report_path)
+        .output()
+        .expect("run headless pause-menu eject test");
+
+    assert!(
+        out.status.success(),
+        "pause eject failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+    assert_eq!(report.final_ui_state, "menu:home");
+    assert_eq!(report.rom_label, "metaos");
+    assert!(
+        expected_auto_sram.is_file(),
+        "battery SRAM should be auto-saved in OXIDENES_SAVES_DIR when ejecting cartridge"
+    );
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn headless_direct_menu_eject_and_start_select_hold_return_to_metaos() {
+    let root = temp_dir("direct-and-hold-eject");
+    let saves_dir = root.join("saves");
+    fs::create_dir_all(&saves_dir).unwrap();
+    let config_path = root.join("config.json");
+    write_test_config(&config_path, None);
+
+    // Sub-case A: direct menu:eject returns to MetaOS Home, and Home item 0 relaunches game
+    let eject_only_report_path = root.join("eject_only.json");
+    let eject_out = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .args(["--headless", "--test-game", "--config"])
+        .arg(&config_path)
+        .args([
+            "--frames",
+            "12",
+            "--input-script",
+            "wait:4; tap:menu:eject; wait:3",
+            "--report-json",
+        ])
+        .arg(&eject_only_report_path)
+        .output()
+        .expect("run direct menu:eject test");
+    assert!(
+        eject_out.status.success(),
+        "direct eject failed: stderr={}",
+        String::from_utf8_lossy(&eject_out.stderr)
+    );
+    let eject_report: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&eject_only_report_path).unwrap()).unwrap();
+    assert_eq!(eject_report.final_ui_state, "menu:home");
+    assert_eq!(eject_report.rom_label, "metaos");
+
+    let relaunch_report_path = root.join("eject_relaunch.json");
+    let relaunch_out = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .args(["--headless", "--test-game", "--config"])
+        .arg(&config_path)
+        .args([
+            "--frames",
+            "16",
+            "--input-script",
+            "wait:4; tap:menu:eject; wait:2; tap:menu:enter; wait:3",
+            "--report-json",
+        ])
+        .arg(&relaunch_report_path)
+        .output()
+        .expect("run direct menu:eject + relaunch test");
+    assert!(
+        relaunch_out.status.success(),
+        "direct eject relaunch failed: stderr={}",
+        String::from_utf8_lossy(&relaunch_out.stderr)
+    );
+    let relaunch_report: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&relaunch_report_path).unwrap()).unwrap();
+    assert_eq!(relaunch_report.final_ui_state, "game");
+
+    // Sub-case B: holding Start+Select for 61 frames ejects back to MetaOS Home
+    let hold_report_path = root.join("hold_eject.json");
+    let hold_out = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .args(["--headless", "--test-game", "--config"])
+        .arg(&config_path)
+        .args([
+            "--frames",
+            "70",
+            "--input-script",
+            "wait:2; hold:61:start+select; wait:3",
+            "--report-json",
+        ])
+        .arg(&hold_report_path)
+        .output()
+        .expect("run Start+Select hold eject test");
+    assert!(
+        hold_out.status.success(),
+        "Start+Select hold eject failed: stderr={}",
+        String::from_utf8_lossy(&hold_out.stderr)
+    );
+    let hold_report: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&hold_report_path).unwrap()).unwrap();
+    assert_eq!(hold_report.final_ui_state, "menu:home");
+
+    let _ = fs::remove_dir_all(root);
+}
