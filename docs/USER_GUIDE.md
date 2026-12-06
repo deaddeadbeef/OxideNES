@@ -99,15 +99,25 @@ OxideNES boots directly to the **MetaOS Home** screen without blocking on a fold
 
 Selecting a `.nes` file with saved slots or choosing it from **ROM Shelf** opens the **Cartridge Inspector**, displaying iNES/RomDB metadata (mapper, PRG/CHR sizes, mirroring, battery flag), link provenance (`SRC: SYMLINK -> ...`, `SRC: VAULT COPY`, or `BROKEN LINK`), a framed `64x60` thumbnail preview of the selected save slot (`.thumb`), and actions to **RESUME SAVE [SLOT N]** (cycle slots with Left/Right), **START FRESH**, **FAVORITE**, **UNLINK (KEEP ROM)** / **CONSOLIDATE COPY** (turns a symlink into a standalone vault copy), **HEAL LINK** / **REMOVE BROKEN LINK** (on broken links), or **DELETE COPY** (requires confirmation).
 
-| Action | Keyboard | Controller |
+| Action | Keyboard | Mouse / Controller |
 | --- | --- | --- |
-| Move selection | Arrow keys | D-pad or left stick |
-| Open / Inspect / Launch | Enter | South/A button or Start |
-| Go back | Backspace (Browser) / Escape | East/B button |
-| Open native ROM picker | Ctrl+O / Cmd+O | — |
+| Move selection | Arrow keys or WASD | Mouse hover, TV `CH` buttons, or D-pad / Left Stick |
+| Open / Inspect / Launch | Enter or K | Left-click row or South/A button / Start |
+| Go back | Escape (`Esc`) or J (`Backspace`/J up folder in Browsers; `Esc` cancels Setup) | Right-click, outside modal click, TV `POWER` (in submenus), or East/B |
+| Open native ROM picker | Ctrl+O / Cmd+O | OS File Menu (`Open ROM File...`) |
 | Toggle Favorite | F (Home/Inspector/Browser) / Tab (ROM Shelf) | West/X button |
 | Unlink symlink / open Delete prompt | Del (ROM Shelf) | — |
 | Cycle folder bookmarks (Browse Folders) | Tab | Select |
+
+### Ejecting a Cartridge & Returning to MetaOS
+
+You can eject an active cartridge back to **MetaOS Home** (automatically saving battery-backed SRAM) in any of five ways:
+
+1. **Pause Menu**: Press `Esc` (or `Ctrl+P` / `Cmd+P`), choose **Eject Cartridge** at the bottom of the Pause Menu, and press `Enter` / `K` (or left-click it).
+2. **Shortcut / Menu Bar**: Press `Cmd+E` (`Emulation > Eject Cartridge`) or `Cmd+W` (`File > Close ROM to MetaOS`) on macOS, or `Ctrl+E` / `Ctrl+W` on Windows and Linux.
+3. **CRT TV Front Panel**: Click the TV bezel's **POWER** button at any time during gameplay (or click **AV** while the Pause Menu is open).
+4. **Controller Quick Menu**: Hold `L+R` briefly to open the Quick Menu and select **Eject Cartridge**.
+5. **Controller Combo**: Hold `Start+Select` for ~1 second during gameplay until the **EJECTING CARTRIDGE** bar fills.
 
 You can also launch a specific ROM directly (including symlinks and `.nes.link` pointers):
 
@@ -166,39 +176,42 @@ Input bindings can be changed in-app from the Settings menu. Defaults are:
 
 Menu controls:
 
-| Action | Keyboard | Controller |
+| Action | Keyboard | Mouse / Controller |
 | --- | --- | --- |
-| Move | Arrow keys | D-pad or left stick |
-| Confirm/open | Enter | South/A button or Start |
-| Back | Escape | East/B button |
+| Move | Arrow keys or WASD | Mouse hover, TV `CH v/^`, or D-pad / Left Stick |
+| Confirm/open | Enter or K | Left-click row, South/A button, or Start |
+| Back | Escape (`Esc`) or J (`Backspace`/J up folder in Browsers; `Esc` cancels Setup) | Right-click, outside modal click, TV `POWER`, or East/B |
 | Page | Page Up / Page Down | Left/right trigger |
 | Favorite / Remove selected ROM link | F (or Tab / Del on ROM Shelf) | West/X button |
 | Select current folder in setup | Tab | Select |
+
+> **CRT TV Front-Panel Buttons:** Click `POWER` to eject an active game (or return Home from submenus), `AV` to toggle Pause / Eject in-game or open ROM Shelf in MetaOS, `VOL -/+` to step audio volume by 10%, and `CH v/^` to cycle save slots 1–5 in gameplay or step menu selection.
 
 Desktop & gameplay shortcuts (Windows `Ctrl` and macOS `Cmd` / Menu Bar):
 
 | Key / Shortcut | Action |
 | --- | --- |
-| Escape | Pause/menu |
+| Escape | Pause menu (`Eject Cartridge` to return to MetaOS) |
+| Ctrl+E / Cmd+E | Eject cartridge to MetaOS Home (auto-saves SRAM) |
+| Ctrl+W / Cmd+W | Eject / Close ROM to MetaOS Home (auto-saves SRAM) |
 | Ctrl+O / Cmd+O | Open ROM via native picker |
 | Ctrl+Shift+O / Cmd+Shift+O | Open ROM folder via native picker |
 | Ctrl+T / Cmd+T | Launch `OXIDE RUNNER` |
 | Ctrl+L / Cmd+L | Open ROM Shelf / Search |
 | Ctrl+Shift+L / Cmd+Shift+L | Show ROM Library Folder in Explorer / Finder |
 | Ctrl+Shift+R / Cmd+Shift+R | Scan & Link ROMs into Library |
-| Ctrl+W / Cmd+W | Return to MetaOS Home (auto-saves SRAM) |
 | Ctrl+P / Cmd+P | Toggle Pause / Resume |
 | Ctrl+R / Cmd+R / F7 | Reset loaded game |
 | Ctrl+S / Cmd+S / F8 | Save PNG screenshot |
 | Ctrl+, / Cmd+, | Open Settings |
-| Ctrl+Q / Cmd+Q | Quit application |
+| Ctrl+Q / Cmd+Q | Quit application (auto-saves SRAM) |
 | F1 | Toggle CRT filter |
-| F2/F3/F4/F6 | Select save slot 1/2/3/4 |
+| F2/F3/F4/F6 | Select save slot 1/2/3/4 (Pause menu & TV `CH` support slots 1–5) |
 | F5 | Save state to current slot |
 | F9 | Load state from current slot |
 | F10 | Cycle performance overlay |
 | F11 / Alt+Enter / Ctrl+Cmd+F | Toggle fullscreen |
-| F12 | Toggle help overlay |
+| F12 | Toggle help overlay (press `Esc`, `Enter`, `F12`, P1 `B`/`J`, or click to close) |
 | Backspace | Rewind while held |
 | Tab | Fast forward while held |
 | M | Toggle mute |
@@ -206,7 +219,8 @@ Desktop & gameplay shortcuts (Windows `Ctrl` and macOS `Cmd` / Menu Bar):
 | [ / ] | Decrease/increase contrast |
 | Shift+R | Start/stop input recording |
 | Shift+P | Start/stop input playback |
-| Start+Select held | Return to the main menu from gameplay |
+| L+R (controller hold) | Open controller Quick Menu (Save/Load/Favorite/Full Pause/Eject) |
+| Start+Select held (~1s) | Eject cartridge back to MetaOS Home from gameplay |
 
 ## Data Locations
 

@@ -7,7 +7,7 @@
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use gilrs::{Axis, Button, Gilrs};
-use minifb::{Key, KeyRepeat, Scale, ScaleMode, Window, WindowOptions};
+use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Scale, ScaleMode, Window, WindowOptions};
 use ringbuf::{traits::*, HeapRb};
 use std::collections::VecDeque;
 use std::env;
@@ -29,8 +29,8 @@ use oxidenes::headless::{
     HeadlessRenderMode, HeadlessRunReport, HeadlessScreenshotRecord,
 };
 use oxidenes::input_mapping::{
-    analog_stick_to_dpad, controller_state_from_gilrs_poll, keyboard_pair_from_minifb_keys,
-    AnalogStickState,
+    analog_stick_to_dpad, controller_state_from_gilrs_poll, gilrs_button_from_binding_name,
+    keyboard_pair_from_minifb_keys, minifb_key_from_binding_name, AnalogStickState,
 };
 use oxidenes::joypad::JoypadButton;
 use oxidenes::macos_app::{
@@ -615,6 +615,16 @@ impl MenuState {
             favorites_page: 0,
         }
     }
+
+    fn input_context(&self) -> MenuInputContext {
+        match &self.submenu {
+            Some(SubMenu::RomShelf(_)) => MenuInputContext::LiveSearch,
+            Some(
+                SubMenu::FileBrowser(_) | SubMenu::FolderSetup { .. } | SubMenu::RomImport { .. },
+            ) => MenuInputContext::FolderBrowser,
+            _ => MenuInputContext::Standard,
+        }
+    }
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -934,6 +944,232 @@ enum MenuAction {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MenuInputContext {
+    Standard,
+    FolderBrowser,
+    LiveSearch,
+    TextEntry,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TvPanelButton {
+    Power,
+    Av,
+    VolDown,
+    VolUp,
+    ChDown,
+    ChUp,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PauseMainItem {
+    ResumeGame = 0,
+    SaveState = 1,
+    LoadState = 2,
+    ResetGame = 3,
+    ToggleFavorite = 4,
+    ToolsAndExtras = 5,
+    ControlsAndShortcuts = 6,
+    EjectCartridge = 7,
+}
+
+impl PauseMainItem {
+    const COUNT: usize = 8;
+
+    fn from_index(idx: usize) -> Option<Self> {
+        match idx {
+            0 => Some(Self::ResumeGame),
+            1 => Some(Self::SaveState),
+            2 => Some(Self::LoadState),
+            3 => Some(Self::ResetGame),
+            4 => Some(Self::ToggleFavorite),
+            5 => Some(Self::ToolsAndExtras),
+            6 => Some(Self::ControlsAndShortcuts),
+            7 => Some(Self::EjectCartridge),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PauseToolsItem {
+    Cheats = 0,
+    Netplay = 1,
+    Achievements = 2,
+    LoadScript = 3,
+    UnloadScript = 4,
+    SaveRecording = 5,
+    LoadRecording = 6,
+    ExportFm2 = 7,
+    Back = 8,
+}
+
+impl PauseToolsItem {
+    const COUNT: usize = 9;
+
+    fn from_index(idx: usize) -> Option<Self> {
+        match idx {
+            0 => Some(Self::Cheats),
+            1 => Some(Self::Netplay),
+            2 => Some(Self::Achievements),
+            3 => Some(Self::LoadScript),
+            4 => Some(Self::UnloadScript),
+            5 => Some(Self::SaveRecording),
+            6 => Some(Self::LoadRecording),
+            7 => Some(Self::ExportFm2),
+            8 => Some(Self::Back),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PauseSubMenu {
+    None,
+    Tools {
+        selected: usize,
+    },
+    Cheats {
+        selected: usize,
+        input_mode: bool,
+        input_buffer: String,
+        message: Option<String>,
+        message_timer: u32,
+    },
+    Netplay {
+        selected: usize,
+        editing_port: bool,
+        editing_ip: bool,
+    },
+    Achievements,
+    Controls,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PauseSoundEvent {
+    Cursor,
+    Confirm,
+    Back,
+    Error,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PauseUiStepResult {
+    eject_to_metaos: bool,
+    save_sram_on_eject: bool,
+    sound: Option<PauseSoundEvent>,
+    overlay_message: Option<(String, u32)>,
+}
+
+struct GameUiState {
+    paused: bool,
+    pause_selected: usize,
+    pause_cursor_timer: u32,
+    pause_cursor_visible: bool,
+    submenu: PauseSubMenu,
+    quick_overlay: bool,
+    quick_overlay_selected: usize,
+    quick_overlay_lr_frames: u8,
+    show_help: bool,
+    quit_hold_frames: u32,
+    current_save_slot: u8,
+    thumbnail_cache: [Option<Vec<u8>>; 5],
+}
+
+impl GameUiState {
+    fn new() -> Self {
+        Self {
+            paused: false,
+            pause_selected: 0,
+            pause_cursor_timer: 0,
+            pause_cursor_visible: true,
+            submenu: PauseSubMenu::None,
+            quick_overlay: false,
+            quick_overlay_selected: 0,
+            quick_overlay_lr_frames: 0,
+            show_help: false,
+            quit_hold_frames: 0,
+            current_save_slot: 1,
+            thumbnail_cache: [None, None, None, None, None],
+        }
+    }
+
+    fn reset_for_eject(&mut self) {
+        self.paused = false;
+        self.pause_selected = 0;
+        self.pause_cursor_timer = 0;
+        self.pause_cursor_visible = true;
+        self.submenu = PauseSubMenu::None;
+        self.quick_overlay = false;
+        self.quick_overlay_selected = 0;
+        self.quick_overlay_lr_frames = 0;
+        self.show_help = false;
+        self.quit_hold_frames = 0;
+        self.thumbnail_cache = [None, None, None, None, None];
+    }
+
+    fn reload_thumbnails(&mut self, config: &EmulatorConfig, saves_dir: &Path, rom_path: &str) {
+        for slot in 1..=5u8 {
+            let thumb = if !rom_path.is_empty() {
+                load_rom_slot_thumbnail(saves_dir, rom_path, slot)
+            } else {
+                load_thumbnail(config, slot)
+            };
+            self.thumbnail_cache[(slot - 1) as usize] = thumb;
+        }
+    }
+
+    fn open_pause(&mut self, config: &EmulatorConfig, saves_dir: &Path, rom_path: &str) {
+        self.paused = true;
+        self.quick_overlay = false;
+        self.show_help = false;
+        self.pause_selected = 0;
+        self.pause_cursor_timer = 0;
+        self.pause_cursor_visible = true;
+        self.submenu = PauseSubMenu::None;
+        self.reload_thumbnails(config, saves_dir, rom_path);
+    }
+
+    fn cycle_save_slot(&mut self, delta: i8) {
+        self.current_save_slot = if delta < 0 {
+            if self.current_save_slot <= 1 {
+                5
+            } else {
+                self.current_save_slot - 1
+            }
+        } else if self.current_save_slot >= 5 {
+            1
+        } else {
+            self.current_save_slot + 1
+        };
+    }
+
+    fn input_context(&self) -> MenuInputContext {
+        match &self.submenu {
+            PauseSubMenu::Cheats {
+                input_mode: true, ..
+            } => MenuInputContext::TextEntry,
+            PauseSubMenu::Netplay {
+                editing_port: true, ..
+            }
+            | PauseSubMenu::Netplay {
+                editing_ip: true, ..
+            } => MenuInputContext::TextEntry,
+            _ => MenuInputContext::Standard,
+        }
+    }
+}
+
+struct CrtTableRefs<'a> {
+    vignette_table: &'a mut Vec<u16>,
+    sv_table: &'a mut Vec<u8>,
+    distortion_table: &'a mut Vec<(u32, u32)>,
+    mask_table: &'a mut Vec<(u16, u16, u16)>,
+    ca_table: &'a mut CaTable,
+    ghost_alpha_table: &'a mut Vec<u8>,
+}
+
 struct CabinetCompositor {
     crt_buffer: Vec<u32>,
     ca_temp: Vec<u32>,
@@ -991,19 +1227,33 @@ impl CabinetCompositor {
         }
     }
 
+    #[allow(dead_code)]
     fn refresh_glass(&mut self, glass_intensity: u8) {
         self.ca_table = build_ca_table(SCREEN_W, SCREEN_H, glass_intensity);
         self.ghost_alpha_table = build_ghost_alpha_table(glass_intensity);
     }
 
+    #[allow(dead_code)]
     fn refresh_mask(&mut self, crt_cfg: &CrtConfig) {
         self.mask_table = build_mask_table(&crt_cfg.mask_mode, crt_cfg.mask_intensity);
     }
 
+    #[allow(dead_code)]
     fn refresh_crt_tables(&mut self, crt_cfg: &CrtConfig) {
         self.vignette_table = build_vignette_table_with_strength(crt_cfg.vignette_strength);
         self.distortion_table = build_distortion_table_with_curvature(crt_cfg.curvature_strength);
         self.sv_table = build_sv_table(&self.vignette_table, crt_cfg.scanline_intensity);
+    }
+
+    fn as_table_refs(&mut self) -> CrtTableRefs<'_> {
+        CrtTableRefs {
+            vignette_table: &mut self.vignette_table,
+            sv_table: &mut self.sv_table,
+            distortion_table: &mut self.distortion_table,
+            mask_table: &mut self.mask_table,
+            ca_table: &mut self.ca_table,
+            ghost_alpha_table: &mut self.ghost_alpha_table,
+        }
     }
 
     fn render_crt(
@@ -1178,7 +1428,7 @@ fn get_font_glyph(ch: char) -> [u8; 8] {
         '|' => [0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x00],
         '$' => [0x18, 0x3E, 0x58, 0x3C, 0x1A, 0x7C, 0x18, 0x00],
         // Arrow (right-pointing triangle)
-        '\x10' => [0x00, 0x40, 0x60, 0x70, 0x78, 0x70, 0x60, 0x40],
+        '\x10' => [0x00, 0x10, 0x18, 0x1C, 0x1E, 0x1C, 0x18, 0x10],
         // Star
         '\x11' => [0x10, 0x10, 0x38, 0xFE, 0x38, 0x10, 0x10, 0x00],
         _ => [0x00; 8],
@@ -1782,7 +2032,7 @@ fn render_home_screen(
         if layout.total_pages > 1 {
             let header = format!("\x11 FAVORITES  {}/{}", layout.page + 1, layout.total_pages);
             draw_text_8x8(fb, &header, 3, current_row, MENU_GOLD);
-            draw_text_8x8(fb, "SEL:\x1A", 25, current_row, MENU_DARK_GRAY);
+            draw_text_8x8(fb, "TAB:>", 24, current_row, MENU_DARK_GRAY);
         } else {
             draw_text_8x8(fb, "\x11 FAVORITES", 3, current_row, MENU_GOLD);
         }
@@ -1905,9 +2155,9 @@ fn render_home_screen(
     }
 
     draw_separator_line(fb, 24);
-    draw_text_centered_8x8(fb, "ENT:GO   \x10:INSPECT  F:FAV", 25, MENU_DARK_GRAY);
+    draw_text_centered_8x8(fb, "ENT/K:GO  \x10:INFO  F:FAV", 25, MENU_DARK_GRAY);
     draw_text_centered_8x8(fb, "CTRL+O:OPEN  TAB:PAGE", 26, MENU_DARK_GRAY);
-    draw_text_centered_8x8(fb, "IN GAME: START+SEL 1S", 27, MENU_DARK_GRAY);
+    draw_text_centered_8x8(fb, "IN GAME: ESC / EJECT CART", 27, MENU_DARK_GRAY);
 }
 
 fn render_rom_shelf(
@@ -2038,7 +2288,7 @@ fn render_rom_shelf(
 
     draw_separator_line(fb, 24);
     if let Some(ref msg) = shelf.status_message {
-        let disp = truncate_with_ellipsis_chars(msg, 28);
+        let disp = truncate_with_ellipsis_chars(msg, 26);
         draw_text_centered_8x8(fb, &disp, 25, MENU_GOLD);
     } else {
         draw_text_centered_8x8(fb, "ENT:INSPECT  DEL:UNLINK", 25, MENU_DARK_GRAY);
@@ -2303,8 +2553,9 @@ fn render_settings(
             if cfg.check_for_updates { "ON" } else { "OFF" }
         ),
         "ROM LIBRARY >".to_string(),
+        "BACK".to_string(),
     ];
-    let setting_rows = [7, 9, 11, 13, 15, 17, 19, 21, 23];
+    let setting_rows = [6, 8, 10, 12, 14, 16, 18, 20, 22, 24];
 
     for (i, (item, &row)) in settings_items.iter().zip(setting_rows.iter()).enumerate() {
         if i == selected {
@@ -2326,8 +2577,8 @@ fn render_settings(
 
     draw_separator_line(fb, 25);
 
-    draw_text_centered_8x8(fb, "ENTER/LEFT/RIGHT TO CHANGE", 26, MENU_DARK_GRAY);
-    draw_text_centered_8x8(fb, "ESC TO GO BACK", 27, MENU_DARK_GRAY);
+    draw_text_centered_8x8(fb, "ENT/K/L/R TO CHANGE", 26, MENU_DARK_GRAY);
+    draw_text_centered_8x8(fb, "ESC/J OR BACK TO RETURN", 27, MENU_DARK_GRAY);
 }
 
 fn render_rom_library(
@@ -2348,7 +2599,7 @@ fn render_rom_library(
     draw_text_centered_8x8(fb, "\x11 ROM LIBRARY \x11", 4, MENU_GOLD);
     draw_separator_line(fb, 5);
 
-    let default_root = truncate_path_display(&default_rom_library_dir(), 20);
+    let default_root = truncate_path_display(&default_rom_library_dir(), 19);
     draw_text_8x8(fb, "VAULT:", 3, 6, MENU_DARK_GRAY);
     draw_text_8x8(fb, &default_root, 10, 6, MENU_GOLD);
 
@@ -2403,7 +2654,7 @@ fn render_rom_library(
     }
 
     if let Some(message) = state.status_message.as_deref() {
-        let message = truncate_with_ellipsis_chars(message, 28);
+        let message = truncate_with_ellipsis_chars(message, 26);
         draw_text_centered_8x8(fb, &message, 20, MENU_GOLD);
     }
 
@@ -2412,6 +2663,8 @@ fn render_rom_library(
     draw_text_centered_8x8(fb, "CMD/CTRL+SHIFT+R: SCAN", 24, MENU_DARK_GRAY);
     draw_text_centered_8x8(fb, "ESC: BACK", 25, MENU_DARK_GRAY);
 }
+
+const CRT_SETTING_ROWS: [usize; 11] = [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18];
 
 fn render_crt_settings(
     fb: &mut [u32],
@@ -2440,23 +2693,22 @@ fn render_crt_settings(
     };
 
     let items: [(&str, String); 11] = [
-        ("SCANLINES:", format_slider_bar(crt.scanline_intensity)),
-        ("PHOSPHOR:", format_slider_bar(crt.phosphor_warmth)),
-        ("VIGNETTE:", format_slider_bar(crt.vignette_strength)),
-        ("BLUR:", format_slider_bar(crt.blur_amount)),
-        ("CURVATURE:", format_slider_bar(crt.curvature_strength)),
-        ("GLASS:", format_slider_bar(cfg.glass_intensity)),
-        ("MASK:", mask_name.to_string()),
-        ("MASK INT:", format_slider_bar(crt.mask_intensity)),
-        ("BRIGHTNESS:", format!("{:+}", crt.brightness)),
-        ("CONTRAST:", format!("{:+}", crt.contrast)),
+        ("SCANLINES", format_slider_bar(crt.scanline_intensity)),
+        ("PHOSPHOR", format_slider_bar(crt.phosphor_warmth)),
+        ("VIGNETTE", format_slider_bar(crt.vignette_strength)),
+        ("BLUR", format_slider_bar(crt.blur_amount)),
+        ("CURVATURE", format_slider_bar(crt.curvature_strength)),
+        ("GLASS", format_slider_bar(cfg.glass_intensity)),
+        ("MASK", mask_name.to_string()),
+        ("MASK INT", format_slider_bar(crt.mask_intensity)),
+        ("BRIGHTNESS", format!("{:+}", crt.brightness)),
+        ("CONTRAST", format!("{:+}", crt.contrast)),
         ("BACK", String::new()),
     ];
-    let rows = [7, 9, 11, 13, 15, 17, 19, 21, 23];
 
-    for (i, ((label, value), &row)) in items.iter().zip(rows.iter()).enumerate() {
+    for (i, ((label, value), &row)) in items.iter().zip(CRT_SETTING_ROWS.iter()).enumerate() {
         if i == selected {
-            draw_menu_selection(fb, row, 20, 236);
+            draw_menu_selection(fb, row, 28, 232);
         }
         let is_flashing = i == selected && value_flash > 0;
         let color = if is_flashing {
@@ -2468,17 +2720,18 @@ fn render_crt_settings(
         };
         let value_color = if is_flashing { MENU_GOLD } else { color };
         if i == selected && cursor_visible {
-            draw_char_8x8(fb, '\x10', 2, row, MENU_WHITE);
+            draw_char_8x8(fb, '\x10', 3, row, MENU_WHITE);
         }
         draw_text_8x8(fb, label, 4, row, color);
         if !value.is_empty() {
-            draw_text_8x8(fb, value, 16, row, value_color);
+            let val_col = if label.len() >= 10 { 15 } else { 14 };
+            draw_text_8x8(fb, value, val_col, row, value_color);
         }
     }
 
     draw_separator_line(fb, 24);
     draw_text_centered_8x8(fb, "LEFT/RIGHT TO ADJUST", 25, MENU_DARK_GRAY);
-    draw_text_centered_8x8(fb, "ESC/BACK TO RETURN", 26, MENU_DARK_GRAY);
+    draw_text_centered_8x8(fb, "ESC/J OR BACK TO RETURN", 26, MENU_DARK_GRAY);
 }
 
 fn format_slider_bar(value: u8) -> String {
@@ -2499,17 +2752,20 @@ fn render_input_settings(fb: &mut [u32], state: &InputSettingsState, cursor_visi
     draw_text_8x8(fb, "MENU > SETTINGS >", 3, 3, MENU_DARK_GRAY);
     draw_text_8x8(fb, "INPUT", 21, 3, MENU_WHITE);
 
-    // Tab headers
-    let tabs = ["KB P1", "KB P2", "PAD P1", "PAD P2"];
-    let mut tab_x = 4;
-    for (i, tab) in tabs.iter().enumerate() {
+    // Tab headers (fit strictly inside cols 3..29)
+    let tabs: [(&str, usize); 4] = [
+        ("[KB P1]", 3),
+        ("[KB P2]", 10),
+        ("[PAD1]", 17),
+        ("[PAD2]", 23),
+    ];
+    for (i, (label, tab_x)) in tabs.iter().enumerate() {
         let color = if i == state.tab as usize {
             MENU_LIGHT_BLUE
         } else {
             MENU_DARK_GRAY
         };
-        draw_text_8x8(fb, &format!("[{}]", tab), tab_x, 4, color);
-        tab_x += 8;
+        draw_text_8x8(fb, label, *tab_x, 4, color);
     }
 
     draw_separator_line(fb, 5);
@@ -2556,14 +2812,30 @@ fn render_input_settings(fb: &mut [u32], state: &InputSettingsState, cursor_visi
                     draw_char_8x8(fb, '\x10', 3, row, MENU_WHITE);
                 }
 
+                draw_text_8x8(fb, &format!("{}:", name), 5, row, color);
                 if state.waiting_for_input && i == state.selected {
-                    draw_text_8x8(fb, &format!("{}:", name), 5, row, color);
-                    draw_text_8x8(fb, "PRESS A KEY...", 18, row, MENU_GOLD);
+                    draw_text_8x8(fb, "PRESS KEY...", 16, row, MENU_GOLD);
                 } else {
-                    draw_text_8x8(fb, &format!("{}:", name), 5, row, color);
-                    draw_text_8x8(fb, value, 18, row, color);
+                    let disp = truncate_with_ellipsis_chars(value, 12);
+                    draw_text_8x8(fb, &disp, 16, row, color);
                 }
             }
+
+            let back_row = current_row + 10;
+            let back_sel = state.selected == 10;
+            if back_sel {
+                draw_menu_selection(fb, back_row, 28, 232);
+                if cursor_visible {
+                    draw_char_8x8(fb, '\x10', 3, back_row, MENU_WHITE);
+                }
+            }
+            draw_text_8x8(
+                fb,
+                "BACK",
+                5,
+                back_row,
+                if back_sel { MENU_WHITE } else { MENU_GRAY },
+            );
         }
         2 | 3 => {
             // Controller bindings
@@ -2600,30 +2872,46 @@ fn render_input_settings(fb: &mut [u32], state: &InputSettingsState, cursor_visi
                     draw_char_8x8(fb, '\x10', 3, row, MENU_WHITE);
                 }
 
+                draw_text_8x8(fb, &format!("{}:", name), 5, row, color);
                 if i == 6 {
                     // Deadzone special handling
-                    draw_text_8x8(fb, &format!("{}:", name), 5, row, color);
-                    draw_text_8x8(fb, &format!("{:.2}", bindings.deadzone), 18, row, color);
+                    draw_text_8x8(fb, &format!("{:.2}", bindings.deadzone), 16, row, color);
                 } else if state.waiting_for_input && i == state.selected {
-                    draw_text_8x8(fb, &format!("{}:", name), 5, row, color);
-                    draw_text_8x8(fb, "PRESS A BUTTON...", 18, row, MENU_GOLD);
+                    draw_text_8x8(fb, "PRESS BTN...", 16, row, MENU_GOLD);
                 } else {
-                    draw_text_8x8(fb, &format!("{}:", name), 5, row, color);
-                    draw_text_8x8(fb, value, 18, row, color);
+                    let disp = truncate_with_ellipsis_chars(value, 12);
+                    draw_text_8x8(fb, &disp, 16, row, color);
                 }
             }
+
+            let back_row = current_row + 7;
+            let back_sel = state.selected == 7;
+            if back_sel {
+                draw_menu_selection(fb, back_row, 28, 232);
+                if cursor_visible {
+                    draw_char_8x8(fb, '\x10', 3, back_row, MENU_WHITE);
+                }
+            }
+            draw_text_8x8(
+                fb,
+                "BACK",
+                5,
+                back_row,
+                if back_sel { MENU_WHITE } else { MENU_GRAY },
+            );
         }
         _ => {}
     }
 
     // Conflict message
     if let Some(ref message) = state.conflict_message {
-        draw_text_centered_8x8(fb, message, 19, 0xFF4444);
+        let disp = truncate_with_ellipsis_chars(message, 26);
+        draw_text_centered_8x8(fb, &disp, 20, 0xFF4444);
     }
 
-    draw_separator_line(fb, 21);
-    draw_text_centered_8x8(fb, "Enter: REBIND    Tab: NEXT TAB", 22, MENU_DARK_GRAY);
-    draw_text_centered_8x8(fb, "Esc: BACK (save)", 23, MENU_DARK_GRAY);
+    draw_separator_line(fb, 24);
+    draw_text_centered_8x8(fb, "ENT:REBIND  TAB:NEXT TAB", 25, MENU_DARK_GRAY);
+    draw_text_centered_8x8(fb, "ESC/J OR BACK: SAVE+EXIT", 26, MENU_DARK_GRAY);
 }
 
 fn truncate_path_display(path: &Path, max_chars: usize) -> String {
@@ -2655,7 +2943,12 @@ fn render_file_browser(
 
     draw_text_centered_8x8(fb, "\x11 LOAD CARTRIDGE \x11", 2, MENU_GOLD);
 
-    let path_str = truncate_path_display(&browser.current_dir, 26);
+    let max_path_chars = if browser.entries.len() > VISIBLE_ROWS {
+        19
+    } else {
+        26
+    };
+    let path_str = truncate_path_display(&browser.current_dir, max_path_chars);
     draw_text_8x8(fb, &path_str, 3, 3, MENU_DARK_GRAY);
 
     draw_separator_line(fb, 4);
@@ -2696,7 +2989,7 @@ fn render_file_browser(
 
                 if !entry.is_dir && entry.size_kb > 0 {
                     let size_str = format!("{}K", entry.size_kb);
-                    let size_x = 28 - size_str.len().min(6);
+                    let size_x = 29 - size_str.len().min(6);
                     // Keep the size fixed while the selected long title scrolls.
                     let max_name_chars = size_x.saturating_sub(3);
                     let prefix_chars = prefix.chars().count();
@@ -2731,13 +3024,14 @@ fn render_file_browser(
         // Scroll position indicator (top-right corner)
         if browser.entries.len() > VISIBLE_ROWS {
             let pos_str = format!("{}/{}", browser.selected + 1, browser.entries.len());
-            let pos_x = 28 - pos_str.len().min(8);
+            let pos_x = 29 - pos_str.len().min(8);
             draw_text_8x8(fb, &pos_str, pos_x, 3, MENU_DARK_GRAY);
         }
     }
 
     draw_separator_line(fb, 25);
-    draw_text_centered_8x8(fb, "ENT:OPEN ESC:BK F:FAV TAB:BM", 26, MENU_DARK_GRAY);
+    draw_text_centered_8x8(fb, "ENT/K:OPEN  ESC:BACK", 26, MENU_DARK_GRAY);
+    draw_text_centered_8x8(fb, "F:FAV  TAB:BM  BKSP/J:UP", 27, MENU_DARK_GRAY);
 
     // Error overlay
     if let Some(ref msg) = browser.error_message {
@@ -2751,7 +3045,8 @@ fn render_file_browser(
                 }
             }
         }
-        draw_text_centered_8x8(fb, &msg_upper, box_row + 1, 0xFFCC44);
+        let disp = truncate_with_ellipsis_chars(&msg_upper, 20);
+        draw_text_centered_8x8(fb, &disp, box_row + 1, 0xFFCC44);
     }
 }
 
@@ -2769,8 +3064,8 @@ fn render_folder_setup(
         FolderPickerLabels {
             heading: "WELCOME!",
             subtitle: "SELECT YOUR ROM FOLDER",
-            navigation_hint: "A:OPEN  B:PARENT",
-            action_hint: "TAB: USE THIS FOLDER",
+            navigation_hint: "ENT/K:OPEN  BKSP/J:UP",
+            action_hint: "TAB:USE THIS  ESC:CANCEL",
         },
     );
 }
@@ -2794,7 +3089,7 @@ fn render_rom_import(
         FolderPickerLabels {
             heading: "ROM LIBRARY",
             subtitle,
-            navigation_hint: "ENTER:OPEN  BKSP:PARENT",
+            navigation_hint: "ENT/K:OPEN  BKSP/J:UP",
             action_hint: "TAB:IMPORT  ESC:CANCEL",
         },
     );
@@ -2831,8 +3126,13 @@ fn render_folder_picker(
     draw_text_centered_8x8(fb, labels.heading, 4, MENU_WHITE);
     draw_text_centered_8x8(fb, labels.subtitle, 6, MENU_GRAY);
 
-    let path_str = truncate_path_display(&browser.current_dir, 28);
-    draw_text_8x8(fb, &path_str, 2, 7, MENU_GOLD);
+    let max_path_chars = if browser.entries.len() > VISIBLE_ROWS {
+        19
+    } else {
+        26
+    };
+    let path_str = truncate_path_display(&browser.current_dir, max_path_chars);
+    draw_text_8x8(fb, &path_str, 3, 7, MENU_GOLD);
 
     draw_separator_line(fb, 8);
 
@@ -2882,7 +3182,7 @@ fn render_folder_picker(
         // Scroll position indicator
         if browser.entries.len() > VISIBLE_ROWS {
             let pos_str = format!("{}/{}", browser.selected + 1, browser.entries.len());
-            let pos_x = 28 - pos_str.len().min(8);
+            let pos_x = 29 - pos_str.len().min(8);
             draw_text_8x8(fb, &pos_str, pos_x, 7, MENU_DARK_GRAY);
         }
     }
@@ -2910,7 +3210,8 @@ fn render_folder_picker(
                 }
             }
         }
-        draw_text_centered_8x8(fb, &msg_upper, box_row + 1, 0xFFCC44);
+        let disp = truncate_with_ellipsis_chars(&msg_upper, 20);
+        draw_text_centered_8x8(fb, &disp, box_row + 1, 0xFFCC44);
     }
 }
 
@@ -3211,6 +3512,7 @@ impl RepeatTracker {
     }
 }
 
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
 struct MenuInput {
     up: bool,
     down: bool,
@@ -3230,22 +3532,7 @@ struct MenuInput {
 
 impl MenuInput {
     fn from_headless_events(events: &[HeadlessMenuEvent]) -> Self {
-        let mut mi = Self {
-            up: false,
-            down: false,
-            left: false,
-            right: false,
-            confirm: false,
-            back: false,
-            backspace: false,
-            page_up: false,
-            page_down: false,
-            favorite: false,
-            select: false,
-            delete: false,
-            open_dialog: false,
-            typed_text: String::new(),
-        };
+        let mut mi = Self::default();
         for event in events {
             match event {
                 HeadlessMenuEvent::Up => mi.up = true,
@@ -3261,10 +3548,30 @@ impl MenuInput {
                 HeadlessMenuEvent::Select => mi.select = true,
                 HeadlessMenuEvent::Delete => mi.delete = true,
                 HeadlessMenuEvent::OpenDialog => mi.open_dialog = true,
+                HeadlessMenuEvent::Pause | HeadlessMenuEvent::Eject => {}
                 HeadlessMenuEvent::TypeText(text) => mi.typed_text.push_str(text),
             }
         }
         mi
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.up |= other.up;
+        self.down |= other.down;
+        self.left |= other.left;
+        self.right |= other.right;
+        self.confirm |= other.confirm;
+        self.back |= other.back;
+        self.backspace |= other.backspace;
+        self.page_up |= other.page_up;
+        self.page_down |= other.page_down;
+        self.favorite |= other.favorite;
+        self.select |= other.select;
+        self.delete |= other.delete;
+        self.open_dialog |= other.open_dialog;
+        if !other.typed_text.is_empty() {
+            self.typed_text.push_str(&other.typed_text);
+        }
     }
 }
 
@@ -3308,100 +3615,349 @@ fn minifb_key_to_search_char(key: Key) -> Option<char> {
         Key::Key9 | Key::NumPad9 => Some('9'),
         Key::Space => Some(' '),
         Key::Minus => Some('-'),
-        Key::Period => Some('.'),
+        Key::Period | Key::NumPadDot => Some('.'),
         _ => None,
     }
+}
+
+fn is_reserved_menu_key(key: Key) -> bool {
+    matches!(
+        key,
+        Key::Up
+            | Key::Down
+            | Key::Left
+            | Key::Right
+            | Key::Enter
+            | Key::NumPadEnter
+            | Key::Escape
+            | Key::Backspace
+            | Key::Tab
+            | Key::F
+            | Key::Delete
+            | Key::PageUp
+            | Key::PageDown
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_menu_input_with_gamepad_dirs(
+    context: MenuInputContext,
+    pressed_keys: &[Key],
+    text_pressed_keys: &[Key],
+    down_keys: &[Key],
+    mod_held: bool,
+    alt_held: bool,
+    shift_held: bool,
+    kb_p1: &oxidenes::config::KeyboardBindings,
+    gamepad_dirs: (bool, bool, bool, bool),
+    repeat: &mut RepeatTracker,
+) -> MenuInput {
+    let has_pressed = |k: Key| pressed_keys.contains(&k);
+    let has_text_pressed = |k: Key| text_pressed_keys.contains(&k);
+    let has_down = |k: Key| down_keys.contains(&k);
+
+    let open_dialog = mod_held && !shift_held && has_pressed(Key::O);
+    let mut confirm =
+        !mod_held && ((!alt_held && has_pressed(Key::Enter)) || has_pressed(Key::NumPadEnter));
+    let mut back = has_pressed(Key::Escape);
+    let mut backspace = if context == MenuInputContext::TextEntry {
+        has_text_pressed(Key::Backspace)
+    } else {
+        has_pressed(Key::Backspace)
+    };
+    let page_up = has_pressed(Key::PageUp);
+    let page_down = has_pressed(Key::PageDown);
+    let favorite = !mod_held && has_pressed(Key::F);
+    let select = has_pressed(Key::Tab);
+    let delete = !mod_held && has_pressed(Key::Delete);
+
+    let mut typed_text = String::new();
+    if !mod_held {
+        match context {
+            MenuInputContext::LiveSearch => {
+                for &key in pressed_keys {
+                    if let Some(ch) = minifb_key_to_search_char(key) {
+                        typed_text.push(ch);
+                    }
+                }
+            }
+            MenuInputContext::TextEntry => {
+                for &key in text_pressed_keys {
+                    if key == Key::Semicolon {
+                        typed_text.push(':');
+                    } else if let Some(ch) = minifb_key_to_search_char(key) {
+                        typed_text.push(ch);
+                    }
+                }
+            }
+            MenuInputContext::Standard | MenuInputContext::FolderBrowser => {}
+        }
+    }
+
+    let mut raw_up = has_down(Key::Up) || gamepad_dirs.0;
+    let mut raw_down = has_down(Key::Down) || gamepad_dirs.1;
+    let mut raw_left = has_down(Key::Left) || gamepad_dirs.2;
+    let mut raw_right = has_down(Key::Right) || gamepad_dirs.3;
+
+    if !mod_held
+        && matches!(
+            context,
+            MenuInputContext::Standard | MenuInputContext::FolderBrowser
+        )
+    {
+        let p1_key =
+            |name: &str| minifb_key_from_binding_name(name).filter(|k| !is_reserved_menu_key(*k));
+        if let Some(k) = p1_key(&kb_p1.up) {
+            raw_up |= has_down(k);
+        }
+        if let Some(k) = p1_key(&kb_p1.down) {
+            raw_down |= has_down(k);
+        }
+        if let Some(k) = p1_key(&kb_p1.left) {
+            raw_left |= has_down(k);
+        }
+        if let Some(k) = p1_key(&kb_p1.right) {
+            raw_right |= has_down(k);
+        }
+        if let Some(k) = p1_key(&kb_p1.a) {
+            confirm |= has_pressed(k);
+        }
+        if let Some(k) = p1_key(&kb_p1.b) {
+            if has_pressed(k) {
+                if context == MenuInputContext::FolderBrowser {
+                    backspace = true;
+                } else {
+                    back = true;
+                }
+            }
+        }
+    }
+
+    let (up, down, left, right) = repeat.process(raw_up, raw_down, raw_left, raw_right);
+
+    MenuInput {
+        up,
+        down,
+        left,
+        right,
+        confirm,
+        back,
+        backspace,
+        page_up,
+        page_down,
+        favorite,
+        select,
+        delete,
+        open_dialog,
+        typed_text,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn build_menu_input_from_keys(
+    context: MenuInputContext,
+    pressed_keys: &[Key],
+    down_keys: &[Key],
+    mod_held: bool,
+    shift_held: bool,
+    kb_p1: &oxidenes::config::KeyboardBindings,
+    repeat: &mut RepeatTracker,
+) -> MenuInput {
+    build_menu_input_with_gamepad_dirs(
+        context,
+        pressed_keys,
+        pressed_keys,
+        down_keys,
+        mod_held,
+        false,
+        shift_held,
+        kb_p1,
+        (false, false, false, false),
+        repeat,
+    )
 }
 
 fn poll_menu_input(
     window: &Window,
     gilrs: &mut Option<Gilrs>,
     repeat: &mut RepeatTracker,
-    menu_deadzone: f32,
+    input_bindings: &InputBindings,
+    context: MenuInputContext,
     stick_state: &mut AnalogStickState,
 ) -> MenuInput {
     let mod_held = window.is_key_down(Key::LeftCtrl)
         || window.is_key_down(Key::RightCtrl)
         || window.is_key_down(Key::LeftSuper)
         || window.is_key_down(Key::RightSuper);
+    let alt_held = window.is_key_down(Key::LeftAlt) || window.is_key_down(Key::RightAlt);
     let shift_held = window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift);
-    let open_dialog = mod_held && !shift_held && window.is_key_pressed(Key::O, KeyRepeat::No);
-    let confirm = window.is_key_pressed(Key::Enter, KeyRepeat::No);
-    let back = window.is_key_pressed(Key::Escape, KeyRepeat::No);
-    let backspace = window.is_key_pressed(Key::Backspace, KeyRepeat::No);
-    let page_up = window.is_key_pressed(Key::PageUp, KeyRepeat::No);
-    let page_down = window.is_key_pressed(Key::PageDown, KeyRepeat::No);
 
-    let mut typed_text = String::new();
-    if !mod_held {
-        for key in window.get_keys_pressed(KeyRepeat::No) {
-            if let Some(ch) = minifb_key_to_search_char(key) {
-                typed_text.push(ch);
-            }
-        }
-    }
-
-    // Raw held state for directional inputs (auto-repeat via RepeatTracker)
-    let mut raw_up = window.is_key_down(Key::Up);
-    let mut raw_down = window.is_key_down(Key::Down);
-    let mut raw_left = window.is_key_down(Key::Left);
-    let mut raw_right = window.is_key_down(Key::Right);
-
-    let mut mi = MenuInput {
-        up: false,
-        down: false,
-        left: false,
-        right: false,
-        confirm,
-        back,
-        backspace,
-        page_up,
-        page_down,
-        favorite: !mod_held && window.is_key_pressed(Key::F, KeyRepeat::No),
-        select: window.is_key_pressed(Key::Tab, KeyRepeat::No),
-        delete: !mod_held && window.is_key_pressed(Key::Delete, KeyRepeat::No),
-        open_dialog,
-        typed_text,
+    let pressed_keys = window.get_keys_pressed(KeyRepeat::No);
+    let text_pressed_keys = if matches!(context, MenuInputContext::TextEntry) {
+        window.get_keys_pressed(KeyRepeat::Yes)
+    } else {
+        Vec::new()
     };
+    let down_keys = window.get_keys();
+
+    let mut gp_confirm = false;
+    let mut gp_back = false;
+    let mut gp_favorite = false;
+    let mut gp_page_up = false;
+    let mut gp_page_down = false;
+    let mut gp_select = false;
+    let mut gp_up = false;
+    let mut gp_down = false;
+    let mut gp_left = false;
+    let mut gp_right = false;
+
+    let ctrl_p1 = &input_bindings.controller_p1;
+    let custom_a = gilrs_button_from_binding_name(&ctrl_p1.a);
+    let custom_b = gilrs_button_from_binding_name(&ctrl_p1.b);
+    let menu_deadzone = ctrl_p1.deadzone;
 
     if let Some(ref mut g) = gilrs {
         // Event-driven for one-shot buttons
         while let Some(event) = g.next_event() {
             if let gilrs::EventType::ButtonPressed(btn, _) = event.event {
+                if Some(btn) == custom_a {
+                    gp_confirm = true;
+                } else if Some(btn) == custom_b {
+                    gp_back = true;
+                }
                 match btn {
-                    Button::Start | Button::South => mi.confirm = true,
-                    Button::East => mi.back = true,
-                    Button::West => mi.favorite = true,
-                    Button::LeftTrigger | Button::LeftTrigger2 => mi.page_up = true,
-                    Button::RightTrigger | Button::RightTrigger2 => mi.page_down = true,
-                    Button::Select => mi.select = true,
+                    Button::Start | Button::South => gp_confirm = true,
+                    Button::East => gp_back = true,
+                    Button::West => gp_favorite = true,
+                    Button::LeftTrigger | Button::LeftTrigger2 => gp_page_up = true,
+                    Button::RightTrigger | Button::RightTrigger2 => gp_page_down = true,
+                    Button::Select => gp_select = true,
                     _ => {}
                 }
             }
         }
         // State-polled for held directions
         if let Some((_id, gamepad)) = g.gamepads().find(|(_, gp)| gp.is_connected()) {
-            raw_up |= gamepad.is_pressed(Button::DPadUp);
-            raw_down |= gamepad.is_pressed(Button::DPadDown);
-            raw_left |= gamepad.is_pressed(Button::DPadLeft);
-            raw_right |= gamepad.is_pressed(Button::DPadRight);
+            gp_up |= gamepad.is_pressed(Button::DPadUp);
+            gp_down |= gamepad.is_pressed(Button::DPadDown);
+            gp_left |= gamepad.is_pressed(Button::DPadLeft);
+            gp_right |= gamepad.is_pressed(Button::DPadRight);
             let stick_x = gamepad.value(Axis::LeftStickX);
             let stick_y = gamepad.value(Axis::LeftStickY);
             let stick_dpad = analog_stick_to_dpad(stick_x, stick_y, menu_deadzone, stick_state);
-            raw_up |= stick_dpad.up;
-            raw_down |= stick_dpad.down;
-            raw_left |= stick_dpad.left;
-            raw_right |= stick_dpad.right;
+            gp_up |= stick_dpad.up;
+            gp_down |= stick_dpad.down;
+            gp_left |= stick_dpad.left;
+            gp_right |= stick_dpad.right;
         }
     }
 
-    let (up, down, left, right) = repeat.process(raw_up, raw_down, raw_left, raw_right);
-    mi.up = mi.up || up;
-    mi.down = mi.down || down;
-    mi.left = mi.left || left;
-    mi.right = mi.right || right;
-
+    let mut mi = build_menu_input_with_gamepad_dirs(
+        context,
+        &pressed_keys,
+        &text_pressed_keys,
+        &down_keys,
+        mod_held,
+        alt_held,
+        shift_held,
+        &input_bindings.keyboard_p1,
+        (gp_up, gp_down, gp_left, gp_right),
+        repeat,
+    );
+    mi.confirm |= gp_confirm;
+    mi.back |= gp_back;
+    mi.favorite |= gp_favorite;
+    mi.page_up |= gp_page_up;
+    mi.page_down |= gp_page_down;
+    mi.select |= gp_select;
     mi
+}
+
+fn hit_test_tv_panel(win_x: usize, win_y: usize) -> Option<TvPanelButton> {
+    if !(804..=836).contains(&win_y) {
+        return None;
+    }
+    if (484..=516).contains(&win_x) {
+        Some(TvPanelButton::Power)
+    } else if (612..=638).contains(&win_x) {
+        Some(TvPanelButton::Av)
+    } else if (640..=666).contains(&win_x) {
+        Some(TvPanelButton::VolDown)
+    } else if (668..=694).contains(&win_x) {
+        Some(TvPanelButton::VolUp)
+    } else if (696..=722).contains(&win_x) {
+        Some(TvPanelButton::ChDown)
+    } else if (724..=752).contains(&win_x) {
+        Some(TvPanelButton::ChUp)
+    } else {
+        None
+    }
+}
+
+fn window_pos_to_frame_coords(
+    mx: f32,
+    my: f32,
+    win_w: usize,
+    win_h: usize,
+) -> Option<(usize, usize)> {
+    if !mx.is_finite() || !my.is_finite() || win_w == 0 || win_h == 0 {
+        return None;
+    }
+    if win_w == WINDOW_WIDTH && win_h == WINDOW_HEIGHT {
+        if mx < 0.0 || my < 0.0 {
+            return None;
+        }
+        let fx = mx as usize;
+        let fy = my as usize;
+        if fx < WINDOW_WIDTH && fy < WINDOW_HEIGHT {
+            return Some((fx, fy));
+        }
+        return None;
+    }
+    let scale = (win_w as f32 / WINDOW_WIDTH as f32).min(win_h as f32 / WINDOW_HEIGHT as f32);
+    if scale <= 0.0 {
+        return None;
+    }
+    let disp_w = WINDOW_WIDTH as f32 * scale;
+    let disp_h = WINDOW_HEIGHT as f32 * scale;
+    let off_x = (win_w as f32 - disp_w) * 0.5;
+    let off_y = (win_h as f32 - disp_h) * 0.5;
+    let fx = (mx - off_x) / scale;
+    let fy = (my - off_y) / scale;
+    if fx < 0.0 || fy < 0.0 || fx >= WINDOW_WIDTH as f32 || fy >= WINDOW_HEIGHT as f32 {
+        None
+    } else {
+        Some((fx as usize, fy as usize))
+    }
+}
+
+fn window_to_nes_coords(
+    win_x: usize,
+    win_y: usize,
+    distortion_table: &[(u32, u32)],
+    screen_curve_table: &[u32],
+) -> Option<(usize, usize)> {
+    if !(SCREEN_X..SCREEN_X + SCREEN_W).contains(&win_x)
+        || !(SCREEN_Y..SCREEN_Y + SCREEN_H).contains(&win_y)
+    {
+        return None;
+    }
+    let sx = win_x - SCREEN_X;
+    let sy = win_y - SCREEN_Y;
+    let idx = sy * SCREEN_W + sx;
+    let sample = *screen_curve_table.get(idx)?;
+    if (sample >> SCREEN_CURVE_COV_SHIFT) == 0 {
+        return None;
+    }
+    let (src_xf, src_yf) = *distortion_table.get(idx)?;
+    if src_xf == 0xFFFF_FFFF {
+        return None;
+    }
+    Some((
+        ((src_xf >> 8) as usize).min(255),
+        ((src_yf >> 8) as usize).min(239),
+    ))
 }
 
 fn generate_menu_tone<P: ringbuf::traits::Producer<Item = f32>>(
@@ -4188,7 +4744,7 @@ fn step_rom_shelf_input(
                 shelf.scroll_offset = shelf.selected.saturating_sub(VISIBLE_ROWS - 1);
             }
         }
-        if input.select {
+        if input.select || (input.favorite && input.typed_text.is_empty()) {
             if let Some(&entry_idx) = shelf.filtered.get(shelf.selected) {
                 let path = shelf.entries[entry_idx].path.clone();
                 let added = toggle_favorite(config, &path);
@@ -4631,6 +5187,725 @@ fn step_rom_library_input(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn step_settings_input(
+    selected: &mut usize,
+    value_flash: &mut u8,
+    input: &MenuInput,
+    config: &mut EmulatorConfig,
+    explicit_config_path: Option<&Path>,
+    save_default_config: bool,
+    crt_enabled: &mut bool,
+    barrel_distortion: &mut bool,
+    audio_volume: &mut u32,
+    glass_intensity: &mut u8,
+    crt_tables: &mut CrtTableRefs<'_>,
+) -> (SubMenuStepResult, Option<PauseSoundEvent>) {
+    let mut sound = None;
+    if input.up && *selected > 0 {
+        *selected -= 1;
+        sound = Some(PauseSoundEvent::Cursor);
+    }
+    if input.down && *selected < 9 {
+        *selected += 1;
+        sound = Some(PauseSoundEvent::Cursor);
+    }
+    if input.confirm || input.left || input.right {
+        match *selected {
+            0 => {
+                *crt_enabled = !*crt_enabled;
+                config.crt_enabled = *crt_enabled;
+                persist_config_target(config, explicit_config_path, save_default_config);
+                sound = Some(PauseSoundEvent::Confirm);
+            }
+            1 => {
+                *barrel_distortion = !*barrel_distortion;
+                config.barrel_distortion = *barrel_distortion;
+                persist_config_target(config, explicit_config_path, save_default_config);
+                sound = Some(PauseSoundEvent::Confirm);
+            }
+            2 => {
+                if (input.right || input.confirm) && *glass_intensity < 100 {
+                    *glass_intensity = (*glass_intensity + 5).min(100);
+                }
+                if input.left {
+                    *glass_intensity = glass_intensity.saturating_sub(5);
+                }
+                config.glass_intensity = *glass_intensity;
+                *crt_tables.ca_table = build_ca_table(SCREEN_W, SCREEN_H, *glass_intensity);
+                *crt_tables.ghost_alpha_table = build_ghost_alpha_table(*glass_intensity);
+                persist_config_target(config, explicit_config_path, save_default_config);
+                *value_flash = 8;
+                sound = Some(PauseSoundEvent::Confirm);
+            }
+            3 => {
+                if (input.right || input.confirm) && *audio_volume < 100 {
+                    *audio_volume = (*audio_volume + 5).min(100);
+                }
+                if input.left {
+                    *audio_volume = audio_volume.saturating_sub(5);
+                }
+                config.audio_volume = *audio_volume;
+                persist_config_target(config, explicit_config_path, save_default_config);
+                *value_flash = 8;
+                sound = Some(PauseSoundEvent::Confirm);
+            }
+            4 => {
+                config.region = if config.region == "pal" {
+                    "ntsc".to_string()
+                } else {
+                    "pal".to_string()
+                };
+                persist_config_target(config, explicit_config_path, save_default_config);
+                sound = Some(PauseSoundEvent::Confirm);
+            }
+            5 => {
+                return (
+                    SubMenuStepResult::ToSubMenu(SubMenu::CrtSettings {
+                        selected: 0,
+                        tables_dirty: false,
+                        value_flash: 0,
+                    }),
+                    Some(PauseSoundEvent::Confirm),
+                );
+            }
+            6 => {
+                return (
+                    SubMenuStepResult::ToSubMenu(SubMenu::InputSettings(InputSettingsState {
+                        tab: 0,
+                        selected: 0,
+                        waiting_for_input: false,
+                        bindings: config.input_bindings.clone(),
+                        conflict_message: None,
+                        conflict_timer: 0,
+                    })),
+                    Some(PauseSoundEvent::Confirm),
+                );
+            }
+            7 => {
+                config.check_for_updates = !config.check_for_updates;
+                persist_config_target(config, explicit_config_path, save_default_config);
+                sound = Some(PauseSoundEvent::Confirm);
+            }
+            8 => {
+                return (
+                    SubMenuStepResult::ToSubMenu(SubMenu::RomLibrary(RomLibraryState::new(0))),
+                    Some(PauseSoundEvent::Confirm),
+                );
+            }
+            9 if input.confirm => {
+                return (SubMenuStepResult::ToHome, Some(PauseSoundEvent::Back));
+            }
+            _ => {}
+        }
+    } else if input.back {
+        return (SubMenuStepResult::ToHome, Some(PauseSoundEvent::Back));
+    }
+
+    (SubMenuStepResult::Stay, sound)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_crt_settings_input(
+    selected: &mut usize,
+    tables_dirty: &mut bool,
+    value_flash: &mut u8,
+    input: &MenuInput,
+    config: &mut EmulatorConfig,
+    explicit_config_path: Option<&Path>,
+    save_default_config: bool,
+    glass_intensity: &mut u8,
+    crt_tables: &mut CrtTableRefs<'_>,
+) -> (
+    SubMenuStepResult,
+    Option<PauseSoundEvent>,
+    Option<(OsdType, i32)>,
+) {
+    let mut sound = None;
+    let mut osd = None;
+    if input.up && *selected > 0 {
+        *selected -= 1;
+        sound = Some(PauseSoundEvent::Cursor);
+    }
+    if input.down && *selected < 10 {
+        *selected += 1;
+        sound = Some(PauseSoundEvent::Cursor);
+    }
+    if (input.left || input.right) && *selected <= 9 {
+        let delta: i16 = if input.right { 5 } else { -5 };
+        match *selected {
+            0 => {
+                config.crt_config.scanline_intensity =
+                    (config.crt_config.scanline_intensity as i16 + delta).clamp(0, 100) as u8;
+                apply_scanline_intensity_change(
+                    crt_tables.sv_table,
+                    crt_tables.vignette_table,
+                    config.crt_config.scanline_intensity,
+                );
+                *tables_dirty = true;
+            }
+            1 => {
+                config.crt_config.phosphor_warmth =
+                    (config.crt_config.phosphor_warmth as i16 + delta).clamp(0, 100) as u8;
+                *tables_dirty = true;
+            }
+            2 => {
+                config.crt_config.vignette_strength =
+                    (config.crt_config.vignette_strength as i16 + delta).clamp(0, 100) as u8;
+                apply_vignette_strength_change(
+                    crt_tables.sv_table,
+                    crt_tables.vignette_table,
+                    config.crt_config.vignette_strength,
+                    config.crt_config.scanline_intensity,
+                );
+                *tables_dirty = true;
+            }
+            3 => {
+                config.crt_config.blur_amount =
+                    (config.crt_config.blur_amount as i16 + delta).clamp(0, 100) as u8;
+                *tables_dirty = true;
+            }
+            4 => {
+                config.crt_config.curvature_strength =
+                    (config.crt_config.curvature_strength as i16 + delta).clamp(0, 100) as u8;
+                *tables_dirty = true;
+            }
+            5 => {
+                *glass_intensity = (*glass_intensity as i16 + delta).clamp(0, 100) as u8;
+                config.glass_intensity = *glass_intensity;
+                *crt_tables.ca_table = build_ca_table(SCREEN_W, SCREEN_H, *glass_intensity);
+                *crt_tables.ghost_alpha_table = build_ghost_alpha_table(*glass_intensity);
+            }
+            6 => {
+                config.crt_config.mask_mode = match config.crt_config.mask_mode {
+                    CrtMaskMode::Off => {
+                        if input.right {
+                            CrtMaskMode::ShadowMask
+                        } else {
+                            CrtMaskMode::SlotMask
+                        }
+                    }
+                    CrtMaskMode::ShadowMask => {
+                        if input.right {
+                            CrtMaskMode::ApertureGrille
+                        } else {
+                            CrtMaskMode::Off
+                        }
+                    }
+                    CrtMaskMode::ApertureGrille => {
+                        if input.right {
+                            CrtMaskMode::SlotMask
+                        } else {
+                            CrtMaskMode::ShadowMask
+                        }
+                    }
+                    CrtMaskMode::SlotMask => {
+                        if input.right {
+                            CrtMaskMode::Off
+                        } else {
+                            CrtMaskMode::ApertureGrille
+                        }
+                    }
+                };
+                *crt_tables.mask_table = build_mask_table(
+                    &config.crt_config.mask_mode,
+                    config.crt_config.mask_intensity,
+                );
+                *tables_dirty = true;
+            }
+            7 => {
+                config.crt_config.mask_intensity =
+                    (config.crt_config.mask_intensity as i16 + delta).clamp(0, 100) as u8;
+                *crt_tables.mask_table = build_mask_table(
+                    &config.crt_config.mask_mode,
+                    config.crt_config.mask_intensity,
+                );
+                *tables_dirty = true;
+            }
+            8 => {
+                config.crt_config.brightness =
+                    (config.crt_config.brightness as i16 + delta).clamp(-50, 50) as i8;
+                osd = Some((OsdType::Brightness, config.crt_config.brightness as i32));
+            }
+            9 => {
+                config.crt_config.contrast =
+                    (config.crt_config.contrast as i16 + delta).clamp(-50, 50) as i8;
+                osd = Some((OsdType::Contrast, config.crt_config.contrast as i32));
+            }
+            _ => {}
+        }
+        persist_config_target(config, explicit_config_path, save_default_config);
+        *value_flash = 8;
+        sound = Some(PauseSoundEvent::Confirm);
+    }
+
+    if input.back || (input.confirm && *selected == 10) {
+        if *tables_dirty {
+            *crt_tables.vignette_table =
+                build_vignette_table_with_strength(config.crt_config.vignette_strength);
+            *crt_tables.distortion_table =
+                build_distortion_table_with_curvature(config.crt_config.curvature_strength);
+            *crt_tables.sv_table = build_sv_table(
+                crt_tables.vignette_table,
+                config.crt_config.scanline_intensity,
+            );
+        }
+        return (
+            SubMenuStepResult::ToSubMenu(SubMenu::Settings {
+                selected: 5,
+                value_flash: 0,
+            }),
+            Some(PauseSoundEvent::Back),
+            osd,
+        );
+    }
+
+    (SubMenuStepResult::Stay, sound, osd)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum InputSettingsStepOutcome {
+    Stay,
+    StartRebind,
+    ExitToSettings,
+}
+
+fn step_input_settings_nav(
+    state: &mut InputSettingsState,
+    input: &MenuInput,
+    config: &mut EmulatorConfig,
+    explicit_config_path: Option<&Path>,
+    save_default_config: bool,
+) -> (InputSettingsStepOutcome, Option<PauseSoundEvent>) {
+    let back_idx = if state.tab < 2 { 10 } else { 7 };
+    let mut sound = None;
+
+    if input.up && state.selected > 0 {
+        state.selected -= 1;
+        sound = Some(PauseSoundEvent::Cursor);
+    }
+    if input.down && state.selected < back_idx {
+        state.selected += 1;
+        sound = Some(PauseSoundEvent::Cursor);
+    }
+
+    let deadzone_active = state.tab >= 2 && state.selected == 6;
+    if input.select {
+        state.tab = (state.tab + 1) % 4;
+        state.selected = 0;
+        sound = Some(PauseSoundEvent::Cursor);
+    } else if input.left && state.tab > 0 && !deadzone_active {
+        state.tab -= 1;
+        state.selected = 0;
+        sound = Some(PauseSoundEvent::Cursor);
+    } else if input.right && state.tab < 3 && !deadzone_active {
+        state.tab += 1;
+        state.selected = 0;
+        sound = Some(PauseSoundEvent::Cursor);
+    } else if deadzone_active && (input.left || input.right) {
+        let deadzone = if state.tab == 2 {
+            &mut state.bindings.controller_p1.deadzone
+        } else {
+            &mut state.bindings.controller_p2.deadzone
+        };
+        if input.left {
+            *deadzone = (*deadzone - 0.05).max(0.10);
+        }
+        if input.right {
+            *deadzone = (*deadzone + 0.05).min(0.80);
+        }
+        sound = Some(PauseSoundEvent::Cursor);
+    }
+
+    if input.back || (input.confirm && state.selected == back_idx) {
+        config.input_bindings = state.bindings.clone();
+        persist_config_target(config, explicit_config_path, save_default_config);
+        return (
+            InputSettingsStepOutcome::ExitToSettings,
+            Some(PauseSoundEvent::Back),
+        );
+    }
+
+    if input.confirm && !deadzone_active {
+        return (
+            InputSettingsStepOutcome::StartRebind,
+            Some(PauseSoundEvent::Confirm),
+        );
+    }
+
+    (InputSettingsStepOutcome::Stay, sound)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_folder_setup_input(
+    browser: &mut FileBrowser,
+    return_to: FolderSetupReturn,
+    input: &MenuInput,
+    config: &mut EmulatorConfig,
+    explicit_config_path: Option<&Path>,
+    save_default_config: bool,
+    romdb: &RomDatabase,
+    discovery_worker: Option<&mut DiscoveryWorker>,
+) -> (SubMenuStepResult, Option<PauseSoundEvent>) {
+    let mut sound = None;
+    let count = browser.entries.len();
+    if count > 0 {
+        if input.up && browser.selected > 0 {
+            browser.selected -= 1;
+            if browser.selected < browser.scroll_offset {
+                browser.scroll_offset = browser.selected;
+            }
+            sound = Some(PauseSoundEvent::Cursor);
+        }
+        if input.down && browser.selected < count - 1 {
+            browser.selected += 1;
+            if browser.selected >= browser.scroll_offset + 14 {
+                browser.scroll_offset = browser.selected.saturating_sub(13);
+            }
+            sound = Some(PauseSoundEvent::Cursor);
+        }
+        if input.confirm && browser.entries[browser.selected].is_dir {
+            let entry_path = browser.entries[browser.selected].full_path.clone();
+            browser.navigate_to(&entry_path);
+            sound = Some(PauseSoundEvent::Confirm);
+        }
+    }
+
+    let cancel_result = || match return_to {
+        FolderSetupReturn::MainMenu => SubMenuStepResult::ToHome,
+        FolderSetupReturn::WatchFolder => {
+            SubMenuStepResult::ToSubMenu(SubMenu::RomLibrary(RomLibraryState::new(2)))
+        }
+        FolderSetupReturn::RomLibrary => {
+            SubMenuStepResult::ToSubMenu(SubMenu::RomLibrary(RomLibraryState::new(8)))
+        }
+    };
+
+    if input.select {
+        let picked_dir = browser.current_dir.clone();
+        let next = match return_to {
+            FolderSetupReturn::MainMenu => {
+                config.rom_directory = Some(picked_dir.to_string_lossy().to_string());
+                persist_config_target(config, explicit_config_path, save_default_config);
+                SubMenuStepResult::ToHome
+            }
+            FolderSetupReturn::RomLibrary => {
+                config.rom_directory = Some(picked_dir.to_string_lossy().to_string());
+                persist_config_target(config, explicit_config_path, save_default_config);
+                SubMenuStepResult::ToSubMenu(SubMenu::RomLibrary(RomLibraryState::with_status(
+                    8,
+                    "ACTIVE FOLDER UPDATED".to_string(),
+                )))
+            }
+            FolderSetupReturn::WatchFolder => {
+                let added = add_watch_directory_and_persist(
+                    config,
+                    &picked_dir,
+                    explicit_config_path,
+                    save_default_config,
+                );
+                let msg = if let Some(worker) = discovery_worker {
+                    if added {
+                        worker.trigger_scan(config);
+                        "WATCH FOLDER ADDED".to_string()
+                    } else {
+                        "ALREADY WATCHED".to_string()
+                    }
+                } else {
+                    let summary =
+                        run_discovery_scan(&[picked_dir], &default_rom_library_dir(), romdb);
+                    format!("WATCHED (+{} LINKED)", summary.newly_linked)
+                };
+                SubMenuStepResult::ToSubMenu(SubMenu::RomLibrary(RomLibraryState::with_status(
+                    2, msg,
+                )))
+            }
+        };
+        return (next, Some(PauseSoundEvent::Confirm));
+    }
+
+    if input.back {
+        return (cancel_result(), Some(PauseSoundEvent::Back));
+    }
+
+    if input.backspace {
+        if let Some(parent) = browser.current_dir.parent().map(Path::to_path_buf) {
+            if !parent.as_os_str().is_empty() {
+                browser.navigate_to(&parent);
+                return (SubMenuStepResult::Stay, Some(PauseSoundEvent::Back));
+            }
+        }
+        return (cancel_result(), Some(PauseSoundEvent::Back));
+    }
+
+    (SubMenuStepResult::Stay, sound)
+}
+
+fn apply_menu_mouse_interaction(
+    menu: &mut MenuState,
+    config: &EmulatorConfig,
+    favorites_valid: &[bool],
+    nes_pos: Option<(usize, usize)>,
+    hover_moved: bool,
+    left_click: bool,
+    right_click: bool,
+) -> MenuInput {
+    let mut mi = MenuInput::default();
+    if right_click {
+        mi.back = true;
+        return mi;
+    }
+    if !left_click && !hover_moved {
+        return mi;
+    }
+    let Some((nx, ny)) = nes_pos else {
+        return mi;
+    };
+    let col = nx / 8;
+    let row = ny / 8;
+
+    if left_click {
+        match &menu.submenu {
+            Some(SubMenu::Settings { .. })
+            | Some(SubMenu::CrtSettings { .. })
+            | Some(SubMenu::RomLibrary(_))
+                if row == 2 && (3..26).contains(&col) =>
+            {
+                mi.back = true;
+                return mi;
+            }
+            Some(SubMenu::InputSettings(state))
+                if !state.waiting_for_input && row == 3 && (3..26).contains(&col) =>
+            {
+                mi.back = true;
+                return mi;
+            }
+            _ => {}
+        }
+    }
+
+    match &mut menu.submenu {
+        None => {
+            if !(2..29).contains(&col) {
+                return mi;
+            }
+            let layout = compute_home_layout(config, menu.favorites_page, favorites_valid);
+            let mut current_row = 4usize;
+            let mut item_index = 0usize;
+            let mut target_idx = None;
+
+            if !layout.fav_page.is_empty() {
+                if left_click
+                    && layout.total_pages > 1
+                    && row == current_row
+                    && (24..29).contains(&col)
+                {
+                    mi.select = true;
+                    return mi;
+                }
+                current_row += 1;
+                for _ in &layout.fav_page {
+                    if current_row >= 24 {
+                        break;
+                    }
+                    if row == current_row {
+                        target_idx = Some(item_index);
+                    }
+                    item_index += 1;
+                    current_row += 1;
+                }
+                current_row += 1;
+            }
+
+            if !layout.recent_items.is_empty() {
+                current_row += 1;
+                for _ in &layout.recent_items {
+                    if current_row >= 24 {
+                        break;
+                    }
+                    if row == current_row {
+                        target_idx = Some(item_index);
+                    }
+                    item_index += 1;
+                    current_row += 1;
+                }
+                current_row += 1;
+            } else if layout.fav_page.is_empty() {
+                current_row += 1;
+            }
+
+            for _ in 0..5 {
+                if current_row >= 24 {
+                    break;
+                }
+                if row == current_row {
+                    target_idx = Some(item_index);
+                }
+                item_index += 1;
+                current_row += 1;
+            }
+
+            if let Some(idx) = target_idx {
+                if idx < layout.actions.len() {
+                    if left_click {
+                        menu.selected = idx;
+                        mi.confirm = true;
+                    } else if hover_moved {
+                        menu.selected = idx;
+                    }
+                }
+            }
+        }
+        Some(SubMenu::RomShelf(shelf)) => {
+            const FIRST_ROW: usize = 5;
+            const VISIBLE_ROWS: usize = 19;
+            if (2..29).contains(&col) && (FIRST_ROW..FIRST_ROW + VISIBLE_ROWS).contains(&row) {
+                let idx = shelf.scroll_offset + (row - FIRST_ROW);
+                if idx < shelf.filtered.len() {
+                    if left_click {
+                        shelf.selected = idx;
+                        mi.confirm = true;
+                    } else if hover_moved {
+                        shelf.selected = idx;
+                    }
+                }
+            }
+        }
+        Some(SubMenu::CartridgeInspector(state)) => {
+            if left_click
+                && state.info.existing_slots.len() > 1
+                && (168..236).contains(&nx)
+                && (54..118).contains(&ny)
+            {
+                state.selected_action = 0;
+                mi.right = true;
+                return mi;
+            }
+            if (2..29).contains(&col) && (18..24).contains(&row) {
+                let idx = row - 18;
+                if idx < state.action_count() {
+                    if left_click {
+                        state.selected_action = idx;
+                        mi.confirm = true;
+                    } else if hover_moved {
+                        state.selected_action = idx;
+                    }
+                }
+            }
+        }
+        Some(SubMenu::Settings { selected, .. }) => {
+            const SETTING_ROWS: [usize; 10] = [6, 8, 10, 12, 14, 16, 18, 20, 22, 24];
+            if (3..29).contains(&col) {
+                if let Some(idx) = SETTING_ROWS.iter().position(|&r| r == row) {
+                    if left_click {
+                        *selected = idx;
+                        mi.confirm = true;
+                    } else if hover_moved {
+                        *selected = idx;
+                    }
+                }
+            }
+        }
+        Some(SubMenu::CrtSettings { selected, .. }) => {
+            if (3..29).contains(&col) {
+                if let Some(idx) = CRT_SETTING_ROWS.iter().position(|&r| r == row) {
+                    if left_click {
+                        *selected = idx;
+                        if idx == 10 {
+                            mi.confirm = true;
+                        } else if (14..21).contains(&col) {
+                            mi.left = true;
+                        } else {
+                            mi.right = true;
+                        }
+                    } else if hover_moved {
+                        *selected = idx;
+                    }
+                }
+            }
+        }
+        Some(SubMenu::InputSettings(state)) => {
+            if state.waiting_for_input {
+                return mi;
+            }
+            if left_click && row == 4 {
+                if (3..10).contains(&col) {
+                    state.tab = 0;
+                    state.selected = 0;
+                    return mi;
+                } else if (10..17).contains(&col) {
+                    state.tab = 1;
+                    state.selected = 0;
+                    return mi;
+                } else if (17..23).contains(&col) {
+                    state.tab = 2;
+                    state.selected = 0;
+                    return mi;
+                } else if (23..29).contains(&col) {
+                    state.tab = 3;
+                    state.selected = 0;
+                    return mi;
+                }
+            }
+            let item_count = if state.tab < 2 { 11 } else { 8 };
+            if (3..29).contains(&col) && row >= 7 && row < 7 + item_count {
+                let idx = row - 7;
+                if left_click {
+                    state.selected = idx;
+                    mi.confirm = true;
+                } else if hover_moved {
+                    state.selected = idx;
+                }
+            }
+        }
+        Some(SubMenu::RomLibrary(state)) => {
+            if (3..29).contains(&col) && (9..19).contains(&row) {
+                let idx = row - 9;
+                if left_click {
+                    state.selected = idx;
+                    mi.confirm = true;
+                } else if hover_moved {
+                    state.selected = idx;
+                }
+            }
+        }
+        Some(SubMenu::FileBrowser(browser)) => {
+            const FIRST_ROW: usize = 5;
+            const VISIBLE_ROWS: usize = 20;
+            if (2..29).contains(&col) && (FIRST_ROW..FIRST_ROW + VISIBLE_ROWS).contains(&row) {
+                let idx = browser.scroll_offset + (row - FIRST_ROW);
+                if idx < browser.entries.len() {
+                    if left_click {
+                        browser.selected = idx;
+                        mi.confirm = true;
+                    } else if hover_moved {
+                        browser.selected = idx;
+                    }
+                }
+            }
+        }
+        Some(SubMenu::FolderSetup { browser, .. }) | Some(SubMenu::RomImport { browser, .. }) => {
+            if left_click && row == 25 && (3..29).contains(&col) {
+                mi.select = true;
+                return mi;
+            }
+            if (2..29).contains(&col) && (9..23).contains(&row) {
+                let idx = browser.scroll_offset + (row - 9);
+                if idx < browser.entries.len() {
+                    if left_click {
+                        browser.selected = idx;
+                        mi.confirm = true;
+                    } else if hover_moved {
+                        browser.selected = idx;
+                    }
+                }
+            }
+        }
+    }
+
+    mi
+}
+
+#[allow(clippy::too_many_arguments)]
 fn step_headless_menu_frame(
     menu: &mut MenuState,
     events: &[HeadlessMenuEvent],
@@ -4766,87 +6041,31 @@ fn step_headless_menu_frame(
             ref mut selected,
             ref mut value_flash,
         }) => {
-            if input.up && *selected > 0 {
-                *selected -= 1;
-            }
-            if input.down && *selected < 8 {
-                *selected += 1;
-            }
-            if input.confirm || input.left || input.right {
-                match *selected {
-                    0 => {
-                        *crt_enabled = !*crt_enabled;
-                        config.crt_enabled = *crt_enabled;
-                        persist_headless_config(config, config_save_path);
-                    }
-                    1 => {
-                        *barrel_distortion = !*barrel_distortion;
-                        config.barrel_distortion = *barrel_distortion;
-                        persist_headless_config(config, config_save_path);
-                    }
-                    2 => {
-                        if (input.right || input.confirm) && *glass_intensity < 100 {
-                            *glass_intensity = (*glass_intensity + 5).min(100);
-                        }
-                        if input.left {
-                            *glass_intensity = glass_intensity.saturating_sub(5);
-                        }
-                        config.glass_intensity = *glass_intensity;
-                        compositor.refresh_glass(*glass_intensity);
-                        persist_headless_config(config, config_save_path);
-                        *value_flash = 8;
-                    }
-                    3 => {
-                        if (input.right || input.confirm) && *audio_volume < 100 {
-                            *audio_volume = (*audio_volume + 5).min(100);
-                        }
-                        if input.left {
-                            *audio_volume = audio_volume.saturating_sub(5);
-                        }
-                        config.audio_volume = *audio_volume;
-                        persist_headless_config(config, config_save_path);
-                        *value_flash = 8;
-                    }
-                    4 => {
-                        config.region = if config.region == "pal" {
-                            "ntsc".to_string()
-                        } else {
-                            "pal".to_string()
-                        };
-                        persist_headless_config(config, config_save_path);
-                    }
-                    5 => {
-                        menu.submenu = Some(SubMenu::CrtSettings {
-                            selected: 0,
-                            tables_dirty: false,
-                            value_flash: 0,
-                        });
-                        menu.transition_timer = 6;
-                    }
-                    6 => {
-                        menu.submenu = Some(SubMenu::InputSettings(InputSettingsState {
-                            tab: 0,
-                            selected: 0,
-                            waiting_for_input: false,
-                            bindings: config.input_bindings.clone(),
-                            conflict_message: None,
-                            conflict_timer: 0,
-                        }));
-                        menu.transition_timer = 6;
-                    }
-                    7 => {
-                        config.check_for_updates = !config.check_for_updates;
-                        persist_headless_config(config, config_save_path);
-                    }
-                    8 => {
-                        menu.submenu = Some(SubMenu::RomLibrary(RomLibraryState::new(0)));
-                        menu.transition_timer = 6;
-                    }
-                    _ => {}
+            let mut tables = compositor.as_table_refs();
+            let (step, _) = step_settings_input(
+                selected,
+                value_flash,
+                &input,
+                config,
+                config_save_path,
+                false,
+                crt_enabled,
+                barrel_distortion,
+                audio_volume,
+                glass_intensity,
+                &mut tables,
+            );
+            match step {
+                SubMenuStepResult::Stay => {}
+                SubMenuStepResult::ToHome => {
+                    menu.submenu = None;
+                    menu.transition_timer = 6;
                 }
-            } else if input.back {
-                menu.submenu = None;
-                menu.transition_timer = 6;
+                SubMenuStepResult::ToSubMenu(sub) => {
+                    menu.submenu = Some(sub);
+                    menu.transition_timer = 6;
+                }
+                SubMenuStepResult::Action(act) => action = Some(act),
             }
         }
         Some(SubMenu::CrtSettings {
@@ -4854,134 +6073,35 @@ fn step_headless_menu_frame(
             ref mut tables_dirty,
             ref mut value_flash,
         }) => {
-            if input.up && *selected > 0 {
-                *selected -= 1;
-            }
-            if input.down && *selected < 8 {
-                *selected += 1;
-            }
-            if input.left || input.right {
-                let delta: i16 = if input.right { 5 } else { -5 };
-                match *selected {
-                    0 => {
-                        config.crt_config.scanline_intensity =
-                            (config.crt_config.scanline_intensity as i16 + delta).clamp(0, 100)
-                                as u8;
-                        apply_scanline_intensity_change(
-                            &mut compositor.sv_table,
-                            &compositor.vignette_table,
-                            config.crt_config.scanline_intensity,
-                        );
-                        *tables_dirty = true;
-                    }
-                    1 => {
-                        config.crt_config.phosphor_warmth =
-                            (config.crt_config.phosphor_warmth as i16 + delta).clamp(0, 100) as u8;
-                        *tables_dirty = true;
-                    }
-                    2 => {
-                        config.crt_config.vignette_strength =
-                            (config.crt_config.vignette_strength as i16 + delta).clamp(0, 100)
-                                as u8;
-                        apply_vignette_strength_change(
-                            &mut compositor.sv_table,
-                            &mut compositor.vignette_table,
-                            config.crt_config.vignette_strength,
-                            config.crt_config.scanline_intensity,
-                        );
-                        *tables_dirty = true;
-                    }
-                    3 => {
-                        config.crt_config.blur_amount =
-                            (config.crt_config.blur_amount as i16 + delta).clamp(0, 100) as u8;
-                        *tables_dirty = true;
-                    }
-                    4 => {
-                        config.crt_config.curvature_strength =
-                            (config.crt_config.curvature_strength as i16 + delta).clamp(0, 100)
-                                as u8;
-                        *tables_dirty = true;
-                    }
-                    5 => {
-                        *glass_intensity = (*glass_intensity as i16 + delta).clamp(0, 100) as u8;
-                        config.glass_intensity = *glass_intensity;
-                        compositor.refresh_glass(*glass_intensity);
-                    }
-                    6 => {
-                        config.crt_config.mask_mode = match config.crt_config.mask_mode {
-                            CrtMaskMode::Off => {
-                                if input.right {
-                                    CrtMaskMode::ShadowMask
-                                } else {
-                                    CrtMaskMode::SlotMask
-                                }
-                            }
-                            CrtMaskMode::ShadowMask => {
-                                if input.right {
-                                    CrtMaskMode::ApertureGrille
-                                } else {
-                                    CrtMaskMode::Off
-                                }
-                            }
-                            CrtMaskMode::ApertureGrille => {
-                                if input.right {
-                                    CrtMaskMode::SlotMask
-                                } else {
-                                    CrtMaskMode::ShadowMask
-                                }
-                            }
-                            CrtMaskMode::SlotMask => {
-                                if input.right {
-                                    CrtMaskMode::Off
-                                } else {
-                                    CrtMaskMode::ApertureGrille
-                                }
-                            }
-                        };
-                        compositor.refresh_mask(&config.crt_config);
-                        *tables_dirty = true;
-                    }
-                    7 => {
-                        config.crt_config.mask_intensity =
-                            (config.crt_config.mask_intensity as i16 + delta).clamp(0, 100) as u8;
-                        compositor.refresh_mask(&config.crt_config);
-                        *tables_dirty = true;
-                    }
-                    8 => {
-                        config.crt_config.brightness =
-                            (config.crt_config.brightness as i16 + delta).clamp(-50, 50) as i8;
-                    }
-                    _ => {}
+            let mut tables = compositor.as_table_refs();
+            let (step, _, _) = step_crt_settings_input(
+                selected,
+                tables_dirty,
+                value_flash,
+                &input,
+                config,
+                config_save_path,
+                false,
+                glass_intensity,
+                &mut tables,
+            );
+            match step {
+                SubMenuStepResult::Stay => {}
+                SubMenuStepResult::ToHome => {
+                    menu.submenu = None;
+                    menu.transition_timer = 6;
                 }
-                persist_headless_config(config, config_save_path);
-                *value_flash = 8;
-            }
-            if input.back || (input.confirm && *selected == 8) {
-                if *tables_dirty {
-                    compositor.refresh_crt_tables(&config.crt_config);
+                SubMenuStepResult::ToSubMenu(sub) => {
+                    menu.submenu = Some(sub);
+                    menu.transition_timer = 6;
                 }
-                menu.submenu = Some(SubMenu::Settings {
-                    selected: 5,
-                    value_flash: 0,
-                });
-                menu.transition_timer = 6;
+                SubMenuStepResult::Action(act) => action = Some(act),
             }
         }
         Some(SubMenu::InputSettings(ref mut state)) => {
-            let max_items = if state.tab < 2 { 9 } else { 6 };
-            if input.up && state.selected > 0 {
-                state.selected -= 1;
-            }
-            if input.down && state.selected < max_items {
-                state.selected += 1;
-            }
-            if input.select {
-                state.tab = (state.tab + 1) % 4;
-                state.selected = 0;
-            }
-            if input.back {
-                config.input_bindings = state.bindings.clone();
-                persist_headless_config(config, config_save_path);
+            let (outcome, _) =
+                step_input_settings_nav(state, &input, config, config_save_path, false);
+            if outcome == InputSettingsStepOutcome::ExitToSettings {
                 menu.submenu = Some(SubMenu::Settings {
                     selected: 6,
                     value_flash: 0,
@@ -5147,75 +6267,27 @@ fn step_headless_menu_frame(
             ref mut browser,
             return_to,
         }) => {
-            let count = browser.entries.len();
-            if count > 0 {
-                if input.up && browser.selected > 0 {
-                    browser.selected -= 1;
-                    if browser.selected < browser.scroll_offset {
-                        browser.scroll_offset = browser.selected;
-                    }
+            let (step, _) = step_folder_setup_input(
+                browser,
+                return_to,
+                &input,
+                config,
+                config_save_path,
+                false,
+                romdb,
+                None,
+            );
+            match step {
+                SubMenuStepResult::Stay => {}
+                SubMenuStepResult::ToHome => {
+                    menu.submenu = None;
+                    menu.transition_timer = 6;
                 }
-                if input.down && browser.selected < count - 1 {
-                    browser.selected += 1;
-                    if browser.selected >= browser.scroll_offset + 14 {
-                        browser.scroll_offset = browser.selected.saturating_sub(13);
-                    }
+                SubMenuStepResult::ToSubMenu(sub) => {
+                    menu.submenu = Some(sub);
+                    menu.transition_timer = 6;
                 }
-                if input.confirm && browser.entries[browser.selected].is_dir {
-                    let entry_path = browser.entries[browser.selected].full_path.clone();
-                    browser.navigate_to(&entry_path);
-                }
-            }
-            if input.select {
-                let picked_dir = browser.current_dir.clone();
-                menu.submenu = match return_to {
-                    FolderSetupReturn::MainMenu => {
-                        config.rom_directory = Some(picked_dir.to_string_lossy().to_string());
-                        persist_headless_config(config, config_save_path);
-                        None
-                    }
-                    FolderSetupReturn::RomLibrary => {
-                        config.rom_directory = Some(picked_dir.to_string_lossy().to_string());
-                        persist_headless_config(config, config_save_path);
-                        Some(SubMenu::RomLibrary(RomLibraryState::with_status(
-                            8,
-                            "ACTIVE FOLDER UPDATED".to_string(),
-                        )))
-                    }
-                    FolderSetupReturn::WatchFolder => {
-                        add_watch_directory_and_persist(
-                            config,
-                            &picked_dir,
-                            config_save_path,
-                            false,
-                        );
-                        let summary =
-                            run_discovery_scan(&[picked_dir], &default_rom_library_dir(), romdb);
-                        Some(SubMenu::RomLibrary(RomLibraryState::with_status(
-                            2,
-                            format!("WATCHED (+{} LINKED)", summary.newly_linked),
-                        )))
-                    }
-                };
-                menu.transition_timer = 6;
-            } else if input.back || input.backspace {
-                if let Some(parent) = browser.current_dir.parent().map(Path::to_path_buf) {
-                    if !parent.as_os_str().is_empty() {
-                        browser.navigate_to(&parent);
-                    } else if !matches!(return_to, FolderSetupReturn::MainMenu) {
-                        let sel = match return_to {
-                            FolderSetupReturn::WatchFolder => 2,
-                            _ => 8,
-                        };
-                        menu.submenu = Some(SubMenu::RomLibrary(RomLibraryState::new(sel)));
-                    }
-                } else if !matches!(return_to, FolderSetupReturn::MainMenu) {
-                    let sel = match return_to {
-                        FolderSetupReturn::WatchFolder => 2,
-                        _ => 8,
-                    };
-                    menu.submenu = Some(SubMenu::RomLibrary(RomLibraryState::new(sel)));
-                }
+                SubMenuStepResult::Action(act) => action = Some(act),
             }
         }
     }
@@ -5374,6 +6446,1887 @@ fn mapper_id_from_enum(mapper: &oxidenes::mapper::MapperEnum) -> u16 {
     }
 }
 
+const PAUSE_MODAL_LEFT: usize = 3;
+const PAUSE_MODAL_RIGHT: usize = 29;
+const PAUSE_MODAL_TOP: usize = 2;
+const PAUSE_MODAL_BOTTOM: usize = 28;
+const PAUSE_MAIN_ROWS: [usize; PauseMainItem::COUNT] = [6, 8, 10, 12, 14, 16, 18, 22];
+const PAUSE_TOOLS_ROWS: [usize; PauseToolsItem::COUNT] = [6, 8, 10, 12, 14, 16, 18, 20, 23];
+const PAUSE_NETPLAY_ROWS: [usize; 5] = [11, 13, 15, 17, 19];
+const QUICK_OVERLAY_LEFT: usize = 3;
+const QUICK_OVERLAY_RIGHT: usize = 29;
+const QUICK_OVERLAY_TOP: usize = 7;
+const QUICK_OVERLAY_BOTTOM: usize = 22;
+const PAUSE_QUICK_ROWS: [usize; 6] = [10, 11, 12, 14, 15, 17];
+
+fn eject_hotkey_tag() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "CMD+E"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "CTL+E"
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eject_game_to_metaos(
+    game_bus: &mut Option<Bus>,
+    game_cpu: &mut Option<Cpu>,
+    config: &EmulatorConfig,
+    favorites_valid: &mut Vec<bool>,
+    recents_valid: &mut Vec<bool>,
+    netplay: &mut NetplaySession,
+    script_engine: &mut Option<ScriptEngine>,
+    game_ui: &mut GameUiState,
+    repeat_tracker: &mut RepeatTracker,
+    achievement_engine: &mut AchievementEngine,
+    recorder: &mut InputRecording,
+    rom_sha256: &mut [u8; 32],
+    current_rom_name: &mut String,
+    current_rom_path: &mut String,
+    save_sram: bool,
+) -> MenuState {
+    if save_sram {
+        if let Some(ref bus) = *game_bus {
+            auto_save_sram(bus, config);
+        }
+    }
+    netplay.disconnect();
+    *script_engine = None;
+    *game_bus = None;
+    *game_cpu = None;
+    game_ui.reset_for_eject();
+    *repeat_tracker = RepeatTracker::new();
+    *achievement_engine = AchievementEngine::new();
+    *recorder = InputRecording::new([0u8; 32]);
+    *rom_sha256 = [0u8; 32];
+    current_rom_name.clear();
+    current_rom_path.clear();
+    refresh_valid_lists(config, favorites_valid, recents_valid);
+    MenuState::new()
+}
+
+fn draw_modal_box(
+    fb: &mut [u32],
+    box_left: usize,
+    box_right: usize,
+    box_top: usize,
+    box_bottom: usize,
+    bg_color: u32,
+    border_color: u32,
+) {
+    let x_start = (box_left * 8).min(256);
+    let x_end = (box_right * 8).min(256);
+    let y_start = (box_top * 8).min(240);
+    let y_end = (box_bottom * 8).min(240);
+    if x_start >= x_end || y_start >= y_end {
+        return;
+    }
+
+    for y in y_start..y_end {
+        let row_off = y * 256;
+        for x in x_start..x_end {
+            fb[row_off + x] = bg_color;
+        }
+    }
+
+    for x in x_start..x_end {
+        fb[y_start * 256 + x] = border_color;
+        if y_start + 1 < y_end {
+            fb[(y_start + 1) * 256 + x] = border_color;
+        }
+        fb[(y_end - 1) * 256 + x] = border_color;
+        if y_end - 2 >= y_start {
+            fb[(y_end - 2) * 256 + x] = border_color;
+        }
+    }
+
+    for y in y_start..y_end {
+        let row_off = y * 256;
+        fb[row_off + x_start] = border_color;
+        if x_start + 1 < x_end {
+            fb[row_off + x_start + 1] = border_color;
+        }
+        fb[row_off + x_end - 1] = border_color;
+        if x_end - 2 >= x_start {
+            fb[row_off + x_end - 2] = border_color;
+        }
+    }
+}
+
+fn short_binding_label(binding: &str) -> String {
+    match binding {
+        "RightShift" => "RSHFT".to_string(),
+        "LeftShift" => "LSHFT".to_string(),
+        "Backspace" => "BKSP".to_string(),
+        "Escape" => "ESC".to_string(),
+        "Enter" => "ENT".to_string(),
+        "RightAlt" => "RALT".to_string(),
+        "LeftAlt" => "LALT".to_string(),
+        "RightCtrl" => "RCTL".to_string(),
+        "LeftCtrl" => "LCTL".to_string(),
+        "RightSuper" => "RCMD".to_string(),
+        "LeftSuper" => "LCMD".to_string(),
+        "Space" => "SPC".to_string(),
+        _ => binding.to_uppercase().chars().take(5).collect(),
+    }
+}
+
+fn apply_pause_mouse_interaction(
+    ui: &mut GameUiState,
+    cheats_len: usize,
+    nes_pos: Option<(usize, usize)>,
+    hover_moved: bool,
+    left_click: bool,
+    right_click: bool,
+) -> MenuInput {
+    let mut mi = MenuInput::default();
+    if right_click {
+        mi.back = true;
+        return mi;
+    }
+    if !left_click && !hover_moved {
+        return mi;
+    }
+    let Some((nx, ny)) = nes_pos else {
+        return mi;
+    };
+    let col = nx / 8;
+    let row = ny / 8;
+
+    match &mut ui.submenu {
+        PauseSubMenu::Controls => {
+            if left_click {
+                mi.back = true;
+            }
+        }
+        PauseSubMenu::Achievements => {
+            if left_click {
+                mi.back = true;
+            }
+        }
+        PauseSubMenu::Cheats {
+            selected,
+            input_mode,
+            ..
+        } => {
+            if !(PAUSE_MODAL_LEFT..PAUSE_MODAL_RIGHT).contains(&col) || !(4..26).contains(&row) {
+                if left_click {
+                    mi.back = true;
+                }
+                return mi;
+            }
+            if *input_mode {
+                if left_click && !(18..22).contains(&row) {
+                    mi.back = true;
+                }
+                return mi;
+            }
+            let total_items = cheats_len + 3;
+            let max_visible = 10usize;
+            let scroll_offset = if *selected >= max_visible {
+                *selected - max_visible + 1
+            } else {
+                0
+            };
+            if (4..28).contains(&col) && row >= 7 && row < 7 + max_visible {
+                let item_idx = scroll_offset + (row - 7);
+                if item_idx < total_items {
+                    *selected = item_idx;
+                    if left_click {
+                        mi.confirm = true;
+                    }
+                }
+            }
+        }
+        PauseSubMenu::Netplay {
+            selected,
+            editing_port,
+            editing_ip,
+        } => {
+            if !(PAUSE_MODAL_LEFT..PAUSE_MODAL_RIGHT).contains(&col) || !(7..25).contains(&row) {
+                if left_click {
+                    mi.back = true;
+                }
+                return mi;
+            }
+            if *editing_port || *editing_ip {
+                if left_click && !(19..24).contains(&row) {
+                    mi.back = true;
+                }
+                return mi;
+            }
+            if (4..28).contains(&col) {
+                for (i, &r) in PAUSE_NETPLAY_ROWS.iter().enumerate() {
+                    if row == r {
+                        *selected = i;
+                        if left_click {
+                            mi.confirm = true;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        PauseSubMenu::Tools { selected } => {
+            if !(PAUSE_MODAL_LEFT..PAUSE_MODAL_RIGHT).contains(&col)
+                || !(PAUSE_MODAL_TOP..PAUSE_MODAL_BOTTOM).contains(&row)
+            {
+                if left_click {
+                    mi.back = true;
+                }
+                return mi;
+            }
+            if (4..28).contains(&col) {
+                for (i, &r) in PAUSE_TOOLS_ROWS.iter().enumerate() {
+                    if row == r {
+                        *selected = i;
+                        if left_click {
+                            mi.confirm = true;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        PauseSubMenu::None => {
+            if !(PAUSE_MODAL_LEFT..PAUSE_MODAL_RIGHT).contains(&col)
+                || !(PAUSE_MODAL_TOP..PAUSE_MODAL_BOTTOM).contains(&row)
+            {
+                if left_click {
+                    mi.back = true;
+                }
+                return mi;
+            }
+            if left_click && (158..226).contains(&nx) && (46..120).contains(&ny) {
+                ui.pause_selected = PauseMainItem::LoadState as usize;
+                mi.right = true;
+                return mi;
+            }
+            for (i, &r) in PAUSE_MAIN_ROWS.iter().enumerate() {
+                if row == r {
+                    if i <= 4 {
+                        if !(4..19).contains(&col) {
+                            continue;
+                        }
+                        ui.pause_selected = i;
+                        if left_click {
+                            if (i == PauseMainItem::SaveState as usize
+                                || i == PauseMainItem::LoadState as usize)
+                                && col == 15
+                            {
+                                mi.left = true;
+                            } else if (i == PauseMainItem::SaveState as usize
+                                || i == PauseMainItem::LoadState as usize)
+                                && col == 17
+                            {
+                                mi.right = true;
+                            } else {
+                                mi.confirm = true;
+                            }
+                        }
+                    } else if (4..28).contains(&col) {
+                        ui.pause_selected = i;
+                        if left_click {
+                            mi.confirm = true;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    mi
+}
+
+fn apply_quick_overlay_mouse_interaction(
+    ui: &mut GameUiState,
+    nes_pos: Option<(usize, usize)>,
+    hover_moved: bool,
+    left_click: bool,
+    right_click: bool,
+) -> MenuInput {
+    let mut mi = MenuInput::default();
+    if right_click {
+        mi.back = true;
+        return mi;
+    }
+    if !left_click && !hover_moved {
+        return mi;
+    }
+    let Some((nx, ny)) = nes_pos else {
+        return mi;
+    };
+    let col = nx / 8;
+    let row = ny / 8;
+
+    if !(QUICK_OVERLAY_LEFT..QUICK_OVERLAY_RIGHT).contains(&col)
+        || !(QUICK_OVERLAY_TOP..QUICK_OVERLAY_BOTTOM).contains(&row)
+    {
+        if left_click {
+            mi.back = true;
+        }
+        return mi;
+    }
+
+    if (4..28).contains(&col) {
+        for (i, &r) in PAUSE_QUICK_ROWS.iter().enumerate() {
+            if row == r {
+                ui.quick_overlay_selected = i;
+                if left_click {
+                    if (i == 1 || i == 2) && col == 15 {
+                        mi.left = true;
+                    } else if (i == 1 || i == 2) && col == 17 {
+                        mi.right = true;
+                    } else {
+                        mi.confirm = true;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    mi
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_pause_ui_interaction(
+    ui: &mut GameUiState,
+    input: &MenuInput,
+    text_keys: &[Key],
+    bus: &mut Bus,
+    cpu: &mut Cpu,
+    config: &mut EmulatorConfig,
+    favorites_valid: &mut Vec<bool>,
+    recents_valid: &mut Vec<bool>,
+    netplay: &mut NetplaySession,
+    script_engine: &mut Option<ScriptEngine>,
+    default_script_path: Option<&str>,
+    recorder: &mut InputRecording,
+    netplay_port_input: &mut String,
+    netplay_ip_input: &mut String,
+    current_rom_name: &str,
+    current_rom_path: &str,
+    saves_dir: &Path,
+) -> PauseUiStepResult {
+    let mut result = PauseUiStepResult::default();
+    let mut submenu = std::mem::replace(&mut ui.submenu, PauseSubMenu::None);
+
+    match &mut submenu {
+        PauseSubMenu::Controls => {
+            if input.back || input.confirm {
+                result.sound = Some(PauseSoundEvent::Back);
+                ui.submenu = PauseSubMenu::None;
+                return result;
+            }
+            ui.submenu = submenu;
+        }
+        PauseSubMenu::Achievements => {
+            if input.back || input.confirm {
+                result.sound = Some(PauseSoundEvent::Back);
+                ui.submenu = PauseSubMenu::Tools {
+                    selected: PauseToolsItem::Achievements as usize,
+                };
+                return result;
+            }
+            ui.submenu = submenu;
+        }
+        PauseSubMenu::Cheats {
+            selected,
+            input_mode,
+            input_buffer,
+            message,
+            message_timer,
+        } => {
+            if *input_mode {
+                let mut cancel = input.back;
+                let mut submit = false;
+                for &key in text_keys {
+                    match key {
+                        Key::A
+                        | Key::E
+                        | Key::G
+                        | Key::I
+                        | Key::K
+                        | Key::L
+                        | Key::N
+                        | Key::O
+                        | Key::P
+                        | Key::S
+                        | Key::T
+                        | Key::U
+                        | Key::V
+                        | Key::X
+                        | Key::Y
+                        | Key::Z => {
+                            if input_buffer.len() < 8 {
+                                if let Some(ch) = minifb_key_to_search_char(key) {
+                                    input_buffer.push(ch);
+                                }
+                            }
+                        }
+                        Key::Backspace => {
+                            input_buffer.pop();
+                        }
+                        Key::Enter | Key::NumPadEnter => submit = true,
+                        Key::Escape => cancel = true,
+                        _ => {}
+                    }
+                }
+                for ch in input.typed_text.chars() {
+                    let up = ch.to_ascii_uppercase();
+                    if matches!(
+                        up,
+                        'A' | 'E'
+                            | 'G'
+                            | 'I'
+                            | 'K'
+                            | 'L'
+                            | 'N'
+                            | 'O'
+                            | 'P'
+                            | 'S'
+                            | 'T'
+                            | 'U'
+                            | 'V'
+                            | 'X'
+                            | 'Y'
+                            | 'Z'
+                    ) && input_buffer.len() < 8
+                    {
+                        input_buffer.push(up);
+                    }
+                }
+                if input.backspace {
+                    input_buffer.pop();
+                }
+                if cancel {
+                    *input_mode = false;
+                    input_buffer.clear();
+                    result.sound = Some(PauseSoundEvent::Back);
+                } else if submit {
+                    if input_buffer.len() == 6 || input_buffer.len() == 8 {
+                        if let Some(code) = oxidenes::bus::GameGenieCode::decode(input_buffer) {
+                            bus.cheats.push(code);
+                            bus.update_cheats_cache();
+                            save_cheats(current_rom_name, &bus.cheats);
+                            *message = Some(format!("ADDED: {}", input_buffer));
+                            *message_timer = 120;
+                            *input_mode = false;
+                            result.sound = Some(PauseSoundEvent::Confirm);
+                        } else {
+                            *message = Some("INVALID CODE".to_string());
+                            *message_timer = 90;
+                            result.sound = Some(PauseSoundEvent::Error);
+                        }
+                    } else {
+                        *message = Some("NEED 6 OR 8 CHARS".to_string());
+                        *message_timer = 90;
+                        result.sound = Some(PauseSoundEvent::Error);
+                    }
+                    input_buffer.clear();
+                }
+                ui.submenu = submenu;
+                return result;
+            }
+
+            let item_count = bus.cheats.len() + 3;
+            if *selected >= item_count {
+                *selected = item_count.saturating_sub(1);
+            }
+            if input.up {
+                *selected = if *selected == 0 {
+                    item_count - 1
+                } else {
+                    *selected - 1
+                };
+                result.sound = Some(PauseSoundEvent::Cursor);
+            }
+            if input.down {
+                *selected = (*selected + 1) % item_count;
+                result.sound = Some(PauseSoundEvent::Cursor);
+            }
+            if input.confirm {
+                if *selected < bus.cheats.len() {
+                    bus.cheats[*selected].enabled = !bus.cheats[*selected].enabled;
+                    bus.update_cheats_cache();
+                    save_cheats(current_rom_name, &bus.cheats);
+                    result.sound = Some(PauseSoundEvent::Cursor);
+                } else if *selected == bus.cheats.len() {
+                    *input_mode = true;
+                    input_buffer.clear();
+                    result.sound = Some(PauseSoundEvent::Confirm);
+                } else if *selected == bus.cheats.len() + 1 {
+                    bus.cheats.clear();
+                    bus.update_cheats_cache();
+                    save_cheats(current_rom_name, &bus.cheats);
+                    *selected = 0;
+                    *message = Some("ALL CHEATS CLEARED".to_string());
+                    *message_timer = 90;
+                    result.sound = Some(PauseSoundEvent::Confirm);
+                } else {
+                    result.sound = Some(PauseSoundEvent::Back);
+                    ui.submenu = PauseSubMenu::Tools {
+                        selected: PauseToolsItem::Cheats as usize,
+                    };
+                    return result;
+                }
+            }
+            if input.backspace && *selected < bus.cheats.len() {
+                bus.cheats.remove(*selected);
+                bus.update_cheats_cache();
+                save_cheats(current_rom_name, &bus.cheats);
+                let new_count = bus.cheats.len() + 3;
+                if *selected >= new_count {
+                    *selected = new_count.saturating_sub(1);
+                }
+                result.sound = Some(PauseSoundEvent::Confirm);
+            }
+            if input.back {
+                result.sound = Some(PauseSoundEvent::Back);
+                ui.submenu = PauseSubMenu::Tools {
+                    selected: PauseToolsItem::Cheats as usize,
+                };
+                return result;
+            }
+            ui.submenu = submenu;
+        }
+        PauseSubMenu::Netplay {
+            selected,
+            editing_port,
+            editing_ip,
+        } => {
+            if *editing_port {
+                let mut cancel = input.back;
+                let mut finish = false;
+                for &key in text_keys {
+                    match key {
+                        Key::Key0 | Key::NumPad0 => {
+                            if netplay_port_input.len() < 5 {
+                                netplay_port_input.push('0');
+                            }
+                        }
+                        Key::Key1 | Key::NumPad1 => {
+                            if netplay_port_input.len() < 5 {
+                                netplay_port_input.push('1');
+                            }
+                        }
+                        Key::Key2 | Key::NumPad2 => {
+                            if netplay_port_input.len() < 5 {
+                                netplay_port_input.push('2');
+                            }
+                        }
+                        Key::Key3 | Key::NumPad3 => {
+                            if netplay_port_input.len() < 5 {
+                                netplay_port_input.push('3');
+                            }
+                        }
+                        Key::Key4 | Key::NumPad4 => {
+                            if netplay_port_input.len() < 5 {
+                                netplay_port_input.push('4');
+                            }
+                        }
+                        Key::Key5 | Key::NumPad5 => {
+                            if netplay_port_input.len() < 5 {
+                                netplay_port_input.push('5');
+                            }
+                        }
+                        Key::Key6 | Key::NumPad6 => {
+                            if netplay_port_input.len() < 5 {
+                                netplay_port_input.push('6');
+                            }
+                        }
+                        Key::Key7 | Key::NumPad7 => {
+                            if netplay_port_input.len() < 5 {
+                                netplay_port_input.push('7');
+                            }
+                        }
+                        Key::Key8 | Key::NumPad8 => {
+                            if netplay_port_input.len() < 5 {
+                                netplay_port_input.push('8');
+                            }
+                        }
+                        Key::Key9 | Key::NumPad9 => {
+                            if netplay_port_input.len() < 5 {
+                                netplay_port_input.push('9');
+                            }
+                        }
+                        Key::Backspace => {
+                            netplay_port_input.pop();
+                        }
+                        Key::Enter | Key::NumPadEnter => finish = true,
+                        Key::Escape => cancel = true,
+                        _ => {}
+                    }
+                }
+                if input.backspace {
+                    netplay_port_input.pop();
+                }
+                if finish || cancel {
+                    *editing_port = false;
+                    result.sound = Some(if finish {
+                        PauseSoundEvent::Confirm
+                    } else {
+                        PauseSoundEvent::Back
+                    });
+                }
+                ui.submenu = submenu;
+                return result;
+            }
+
+            if *editing_ip {
+                let mut cancel = input.back;
+                let mut submit = false;
+                for &key in text_keys {
+                    match key {
+                        Key::Key0 | Key::NumPad0 => netplay_ip_input.push('0'),
+                        Key::Key1 | Key::NumPad1 => netplay_ip_input.push('1'),
+                        Key::Key2 | Key::NumPad2 => netplay_ip_input.push('2'),
+                        Key::Key3 | Key::NumPad3 => netplay_ip_input.push('3'),
+                        Key::Key4 | Key::NumPad4 => netplay_ip_input.push('4'),
+                        Key::Key5 | Key::NumPad5 => netplay_ip_input.push('5'),
+                        Key::Key6 | Key::NumPad6 => netplay_ip_input.push('6'),
+                        Key::Key7 | Key::NumPad7 => netplay_ip_input.push('7'),
+                        Key::Key8 | Key::NumPad8 => netplay_ip_input.push('8'),
+                        Key::Key9 | Key::NumPad9 => netplay_ip_input.push('9'),
+                        Key::Period | Key::NumPadDot => netplay_ip_input.push('.'),
+                        Key::Semicolon => netplay_ip_input.push(':'),
+                        Key::Backspace => {
+                            netplay_ip_input.pop();
+                        }
+                        Key::Enter | Key::NumPadEnter => submit = true,
+                        Key::Escape => cancel = true,
+                        _ => {}
+                    }
+                }
+                if input.backspace {
+                    netplay_ip_input.pop();
+                }
+                if cancel {
+                    *editing_ip = false;
+                    result.sound = Some(PauseSoundEvent::Back);
+                    ui.submenu = submenu;
+                    return result;
+                }
+                if submit {
+                    *editing_ip = false;
+                    match netplay.join(netplay_ip_input) {
+                        Ok(()) => {
+                            result.overlay_message =
+                                Some((format!("JOINING {}", netplay_ip_input), 120));
+                            ui.paused = false;
+                            ui.submenu = PauseSubMenu::None;
+                            result.sound = Some(PauseSoundEvent::Confirm);
+                            return result;
+                        }
+                        Err(e) => {
+                            result.overlay_message = Some((format!("JOIN FAILED: {}", e), 120));
+                            result.sound = Some(PauseSoundEvent::Error);
+                        }
+                    }
+                }
+                ui.submenu = submenu;
+                return result;
+            }
+
+            if input.up {
+                *selected = if *selected == 0 { 4 } else { *selected - 1 };
+                result.sound = Some(PauseSoundEvent::Cursor);
+            }
+            if input.down {
+                *selected = (*selected + 1) % 5;
+                result.sound = Some(PauseSoundEvent::Cursor);
+            }
+            if input.confirm {
+                match *selected {
+                    0 => {
+                        *editing_port = true;
+                        result.sound = Some(PauseSoundEvent::Confirm);
+                    }
+                    1 => {
+                        if let Ok(port) = netplay_port_input.parse::<u16>() {
+                            netplay.port = port;
+                            match netplay.host() {
+                                Ok(()) => {
+                                    result.overlay_message =
+                                        Some((format!("HOSTING PORT {}", netplay.port), 120));
+                                    ui.paused = false;
+                                    ui.submenu = PauseSubMenu::None;
+                                    result.sound = Some(PauseSoundEvent::Confirm);
+                                    return result;
+                                }
+                                Err(e) => {
+                                    result.overlay_message =
+                                        Some((format!("HOST FAILED: {}", e), 120));
+                                    result.sound = Some(PauseSoundEvent::Error);
+                                }
+                            }
+                        } else {
+                            result.overlay_message = Some(("INVALID PORT".to_string(), 120));
+                            result.sound = Some(PauseSoundEvent::Error);
+                        }
+                    }
+                    2 => {
+                        *editing_ip = true;
+                        result.sound = Some(PauseSoundEvent::Confirm);
+                    }
+                    3 => {
+                        netplay.disconnect();
+                        result.overlay_message = Some(("NETPLAY DISCONNECTED".to_string(), 90));
+                        result.sound = Some(PauseSoundEvent::Confirm);
+                        ui.submenu = PauseSubMenu::Tools {
+                            selected: PauseToolsItem::Netplay as usize,
+                        };
+                        return result;
+                    }
+                    4 => {
+                        netplay.input_delay = if netplay.input_delay >= 5 {
+                            1
+                        } else {
+                            netplay.input_delay + 1
+                        };
+                        result.sound = Some(PauseSoundEvent::Cursor);
+                    }
+                    _ => {}
+                }
+            }
+            if input.back {
+                result.sound = Some(PauseSoundEvent::Back);
+                ui.submenu = PauseSubMenu::Tools {
+                    selected: PauseToolsItem::Netplay as usize,
+                };
+                return result;
+            }
+            ui.submenu = submenu;
+        }
+        PauseSubMenu::Tools { selected } => {
+            if input.up {
+                *selected = if *selected == 0 {
+                    PauseToolsItem::COUNT - 1
+                } else {
+                    *selected - 1
+                };
+                result.sound = Some(PauseSoundEvent::Cursor);
+            }
+            if input.down {
+                *selected = (*selected + 1) % PauseToolsItem::COUNT;
+                result.sound = Some(PauseSoundEvent::Cursor);
+            }
+            if input.back {
+                result.sound = Some(PauseSoundEvent::Back);
+                ui.submenu = PauseSubMenu::None;
+                return result;
+            }
+            if input.confirm {
+                match PauseToolsItem::from_index(*selected) {
+                    Some(PauseToolsItem::Cheats) => {
+                        result.sound = Some(PauseSoundEvent::Confirm);
+                        ui.submenu = PauseSubMenu::Cheats {
+                            selected: 0,
+                            input_mode: false,
+                            input_buffer: String::new(),
+                            message: None,
+                            message_timer: 0,
+                        };
+                        return result;
+                    }
+                    Some(PauseToolsItem::Netplay) => {
+                        result.sound = Some(PauseSoundEvent::Confirm);
+                        ui.submenu = PauseSubMenu::Netplay {
+                            selected: 0,
+                            editing_port: false,
+                            editing_ip: false,
+                        };
+                        return result;
+                    }
+                    Some(PauseToolsItem::Achievements) => {
+                        result.sound = Some(PauseSoundEvent::Confirm);
+                        ui.submenu = PauseSubMenu::Achievements;
+                        return result;
+                    }
+                    Some(PauseToolsItem::LoadScript) => {
+                        let path = script_engine
+                            .as_ref()
+                            .and_then(|s| s.script_path.clone())
+                            .or_else(|| default_script_path.map(ToString::to_string));
+                        if let Some(spath) = path {
+                            let mut engine = ScriptEngine::init();
+                            match engine.load_script(&spath) {
+                                Ok(()) => {
+                                    *script_engine = Some(engine);
+                                    result.overlay_message =
+                                        Some(("SCRIPT LOADED".to_string(), 90));
+                                    result.sound = Some(PauseSoundEvent::Confirm);
+                                }
+                                Err(e) => {
+                                    eprintln!("[scripting] {}", e);
+                                    result.overlay_message = Some(("SCRIPT ERROR".to_string(), 90));
+                                    result.sound = Some(PauseSoundEvent::Error);
+                                }
+                            }
+                        } else {
+                            result.overlay_message =
+                                Some(("NO SCRIPT SET (--script)".to_string(), 90));
+                            result.sound = Some(PauseSoundEvent::Error);
+                        }
+                        ui.paused = false;
+                        ui.submenu = PauseSubMenu::None;
+                        return result;
+                    }
+                    Some(PauseToolsItem::UnloadScript) => {
+                        if let Some(ref mut engine) = *script_engine {
+                            engine.unload();
+                            result.overlay_message = Some(("SCRIPT UNLOADED".to_string(), 90));
+                            result.sound = Some(PauseSoundEvent::Confirm);
+                        } else {
+                            result.overlay_message = Some(("NO ACTIVE SCRIPT".to_string(), 90));
+                            result.sound = Some(PauseSoundEvent::Back);
+                        }
+                        *script_engine = None;
+                        ui.paused = false;
+                        ui.submenu = PauseSubMenu::None;
+                        return result;
+                    }
+                    Some(PauseToolsItem::SaveRecording) => {
+                        if recorder.frame_count() > 0 {
+                            if let Some(base) = recordings_dir() {
+                                let _ = std::fs::create_dir_all(&base);
+                                let path = base.join(format!("{}.nrec", current_rom_name));
+                                match recorder
+                                    .save_to_file(path.to_str().unwrap_or("recording.nrec"))
+                                {
+                                    Ok(()) => {
+                                        result.overlay_message =
+                                            Some(("RECORDING SAVED".to_string(), 90));
+                                        result.sound = Some(PauseSoundEvent::Confirm);
+                                    }
+                                    Err(e) => {
+                                        eprintln!("[recording] Save error: {}", e);
+                                        result.overlay_message =
+                                            Some(("SAVE FAILED".to_string(), 90));
+                                        result.sound = Some(PauseSoundEvent::Error);
+                                    }
+                                }
+                            }
+                        } else {
+                            result.overlay_message = Some(("NO RECORDING DATA".to_string(), 90));
+                            result.sound = Some(PauseSoundEvent::Error);
+                        }
+                        ui.paused = false;
+                        ui.submenu = PauseSubMenu::None;
+                        return result;
+                    }
+                    Some(PauseToolsItem::LoadRecording) => {
+                        if let Some(base) = recordings_dir() {
+                            let path = base.join(format!("{}.nrec", current_rom_name));
+                            match InputRecording::load_from_file(path.to_str().unwrap_or("")) {
+                                Ok(loaded) => {
+                                    let count = loaded.frame_count();
+                                    *recorder = loaded;
+                                    result.overlay_message =
+                                        Some((format!("LOADED {} FRAMES", count), 90));
+                                    result.sound = Some(PauseSoundEvent::Confirm);
+                                }
+                                Err(e) => {
+                                    eprintln!("[recording] Load error: {}", e);
+                                    result.overlay_message = Some(("LOAD FAILED".to_string(), 90));
+                                    result.sound = Some(PauseSoundEvent::Error);
+                                }
+                            }
+                        }
+                        ui.paused = false;
+                        ui.submenu = PauseSubMenu::None;
+                        return result;
+                    }
+                    Some(PauseToolsItem::ExportFm2) => {
+                        if recorder.frame_count() > 0 {
+                            if let Some(base) = recordings_dir() {
+                                let _ = std::fs::create_dir_all(&base);
+                                let path = base.join(format!("{}.fm2", current_rom_name));
+                                match recorder.export_fm2(
+                                    path.to_str().unwrap_or("recording.fm2"),
+                                    current_rom_name,
+                                ) {
+                                    Ok(()) => {
+                                        result.overlay_message =
+                                            Some(("FM2 EXPORTED".to_string(), 90));
+                                        result.sound = Some(PauseSoundEvent::Confirm);
+                                    }
+                                    Err(e) => {
+                                        eprintln!("[recording] FM2 export error: {}", e);
+                                        result.overlay_message =
+                                            Some(("EXPORT FAILED".to_string(), 90));
+                                        result.sound = Some(PauseSoundEvent::Error);
+                                    }
+                                }
+                            }
+                        } else {
+                            result.overlay_message = Some(("NO RECORDING DATA".to_string(), 90));
+                            result.sound = Some(PauseSoundEvent::Error);
+                        }
+                        ui.paused = false;
+                        ui.submenu = PauseSubMenu::None;
+                        return result;
+                    }
+                    Some(PauseToolsItem::Back) | None => {
+                        result.sound = Some(PauseSoundEvent::Back);
+                        ui.submenu = PauseSubMenu::None;
+                        return result;
+                    }
+                }
+            }
+            ui.submenu = submenu;
+        }
+        PauseSubMenu::None => {
+            if input.up {
+                ui.pause_selected = if ui.pause_selected == 0 {
+                    PauseMainItem::COUNT - 1
+                } else {
+                    ui.pause_selected - 1
+                };
+                result.sound = Some(PauseSoundEvent::Cursor);
+            }
+            if input.down {
+                ui.pause_selected = (ui.pause_selected + 1) % PauseMainItem::COUNT;
+                result.sound = Some(PauseSoundEvent::Cursor);
+            }
+            if ui.pause_selected == PauseMainItem::SaveState as usize
+                || ui.pause_selected == PauseMainItem::LoadState as usize
+            {
+                if input.left {
+                    ui.cycle_save_slot(-1);
+                    result.sound = Some(PauseSoundEvent::Cursor);
+                }
+                if input.right {
+                    ui.cycle_save_slot(1);
+                    result.sound = Some(PauseSoundEvent::Cursor);
+                }
+            }
+            if input.confirm {
+                match PauseMainItem::from_index(ui.pause_selected) {
+                    Some(PauseMainItem::ResumeGame) => {
+                        ui.paused = false;
+                        ui.submenu = PauseSubMenu::None;
+                        result.sound = Some(PauseSoundEvent::Confirm);
+                        return result;
+                    }
+                    Some(PauseMainItem::SaveState) => {
+                        if save_state(bus, cpu, config, ui.current_save_slot) {
+                            let idx = (ui.current_save_slot as usize).saturating_sub(1).min(4);
+                            ui.thumbnail_cache[idx] = if !current_rom_path.is_empty() {
+                                load_rom_slot_thumbnail(
+                                    saves_dir,
+                                    current_rom_path,
+                                    ui.current_save_slot,
+                                )
+                            } else {
+                                load_thumbnail(config, ui.current_save_slot)
+                            };
+                            result.overlay_message =
+                                Some((format!("STATE {} SAVED", ui.current_save_slot), 90));
+                            result.sound = Some(PauseSoundEvent::Confirm);
+                            ui.paused = false;
+                        } else {
+                            result.overlay_message = Some(("SAVE FAILED".to_string(), 90));
+                            result.sound = Some(PauseSoundEvent::Error);
+                        }
+                        ui.submenu = PauseSubMenu::None;
+                        return result;
+                    }
+                    Some(PauseMainItem::LoadState) => {
+                        if load_state(bus, cpu, config, ui.current_save_slot) {
+                            result.overlay_message =
+                                Some((format!("STATE {} LOADED", ui.current_save_slot), 90));
+                            result.sound = Some(PauseSoundEvent::Confirm);
+                            ui.paused = false;
+                        } else {
+                            result.overlay_message = Some(("NO SAVE FOUND".to_string(), 90));
+                            result.sound = Some(PauseSoundEvent::Error);
+                        }
+                        ui.submenu = PauseSubMenu::None;
+                        return result;
+                    }
+                    Some(PauseMainItem::ResetGame) => {
+                        cpu.reset(bus);
+                        result.overlay_message = Some(("GAME RESET".to_string(), 90));
+                        result.sound = Some(PauseSoundEvent::Confirm);
+                        ui.paused = false;
+                        ui.submenu = PauseSubMenu::None;
+                        return result;
+                    }
+                    Some(PauseMainItem::ToggleFavorite) => {
+                        if !current_rom_path.is_empty() {
+                            let added = toggle_favorite(config, current_rom_path);
+                            save_config(config);
+                            refresh_valid_lists(config, favorites_valid, recents_valid);
+                            if added {
+                                result.overlay_message =
+                                    Some(("ADDED TO FAVORITES".to_string(), 90));
+                                result.sound = Some(PauseSoundEvent::Confirm);
+                            } else {
+                                result.overlay_message =
+                                    Some(("REMOVED FROM FAVORITES".to_string(), 90));
+                                result.sound = Some(PauseSoundEvent::Back);
+                            }
+                        } else {
+                            result.overlay_message = Some(("NO CARTRIDGE PATH".to_string(), 90));
+                            result.sound = Some(PauseSoundEvent::Error);
+                        }
+                        ui.submenu = PauseSubMenu::None;
+                        return result;
+                    }
+                    Some(PauseMainItem::ToolsAndExtras) => {
+                        result.sound = Some(PauseSoundEvent::Confirm);
+                        ui.submenu = PauseSubMenu::Tools { selected: 0 };
+                        return result;
+                    }
+                    Some(PauseMainItem::ControlsAndShortcuts) => {
+                        result.sound = Some(PauseSoundEvent::Confirm);
+                        ui.submenu = PauseSubMenu::Controls;
+                        return result;
+                    }
+                    Some(PauseMainItem::EjectCartridge) => {
+                        result.eject_to_metaos = true;
+                        result.save_sram_on_eject = true;
+                        result.sound = Some(PauseSoundEvent::Back);
+                        ui.submenu = PauseSubMenu::None;
+                        return result;
+                    }
+                    None => {}
+                }
+            }
+            if input.back {
+                ui.paused = false;
+                ui.submenu = PauseSubMenu::None;
+                result.sound = Some(PauseSoundEvent::Back);
+                return result;
+            }
+            ui.submenu = submenu;
+        }
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_quick_overlay_interaction(
+    ui: &mut GameUiState,
+    input: &MenuInput,
+    bus: &mut Bus,
+    cpu: &mut Cpu,
+    config: &mut EmulatorConfig,
+    favorites_valid: &mut Vec<bool>,
+    recents_valid: &mut Vec<bool>,
+    current_rom_path: &str,
+    saves_dir: &Path,
+) -> PauseUiStepResult {
+    let mut result = PauseUiStepResult::default();
+    let overlay_item_count = PAUSE_QUICK_ROWS.len();
+
+    if input.up {
+        ui.quick_overlay_selected = if ui.quick_overlay_selected == 0 {
+            overlay_item_count - 1
+        } else {
+            ui.quick_overlay_selected - 1
+        };
+        result.sound = Some(PauseSoundEvent::Cursor);
+    }
+    if input.down {
+        ui.quick_overlay_selected = (ui.quick_overlay_selected + 1) % overlay_item_count;
+        result.sound = Some(PauseSoundEvent::Cursor);
+    }
+    if ui.quick_overlay_selected == 1 || ui.quick_overlay_selected == 2 {
+        if input.left {
+            ui.cycle_save_slot(-1);
+            result.sound = Some(PauseSoundEvent::Cursor);
+        }
+        if input.right {
+            ui.cycle_save_slot(1);
+            result.sound = Some(PauseSoundEvent::Cursor);
+        }
+    }
+    if input.confirm {
+        match ui.quick_overlay_selected {
+            0 => {
+                ui.quick_overlay = false;
+                result.sound = Some(PauseSoundEvent::Confirm);
+            }
+            1 => {
+                if save_state(bus, cpu, config, ui.current_save_slot) {
+                    let idx = (ui.current_save_slot as usize).saturating_sub(1).min(4);
+                    ui.thumbnail_cache[idx] = if !current_rom_path.is_empty() {
+                        load_rom_slot_thumbnail(saves_dir, current_rom_path, ui.current_save_slot)
+                    } else {
+                        load_thumbnail(config, ui.current_save_slot)
+                    };
+                    result.overlay_message =
+                        Some((format!("STATE {} SAVED", ui.current_save_slot), 90));
+                    result.sound = Some(PauseSoundEvent::Confirm);
+                } else {
+                    result.overlay_message = Some(("SAVE FAILED".to_string(), 90));
+                    result.sound = Some(PauseSoundEvent::Error);
+                }
+                ui.quick_overlay = false;
+            }
+            2 => {
+                if load_state(bus, cpu, config, ui.current_save_slot) {
+                    result.overlay_message =
+                        Some((format!("STATE {} LOADED", ui.current_save_slot), 90));
+                    result.sound = Some(PauseSoundEvent::Confirm);
+                } else {
+                    result.overlay_message = Some(("NO SAVE FOUND".to_string(), 90));
+                    result.sound = Some(PauseSoundEvent::Error);
+                }
+                ui.quick_overlay = false;
+            }
+            3 => {
+                if !current_rom_path.is_empty() {
+                    let added = toggle_favorite(config, current_rom_path);
+                    save_config(config);
+                    refresh_valid_lists(config, favorites_valid, recents_valid);
+                    if added {
+                        result.overlay_message = Some(("ADDED TO FAVORITES".to_string(), 90));
+                        result.sound = Some(PauseSoundEvent::Confirm);
+                    } else {
+                        result.overlay_message = Some(("REMOVED FROM FAVORITES".to_string(), 90));
+                        result.sound = Some(PauseSoundEvent::Back);
+                    }
+                } else {
+                    result.overlay_message = Some(("NO CARTRIDGE PATH".to_string(), 90));
+                    result.sound = Some(PauseSoundEvent::Error);
+                }
+                ui.quick_overlay = false;
+            }
+            4 => {
+                ui.open_pause(config, saves_dir, current_rom_path);
+                result.sound = Some(PauseSoundEvent::Confirm);
+            }
+            5 => {
+                ui.quick_overlay = false;
+                result.eject_to_metaos = true;
+                result.save_sram_on_eject = true;
+                result.sound = Some(PauseSoundEvent::Back);
+            }
+            _ => {}
+        }
+    } else if input.back {
+        ui.quick_overlay = false;
+        result.sound = Some(PauseSoundEvent::Back);
+    }
+
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_pause_ui_to_fb(
+    fb: &mut [u32],
+    game_frame: &[u32],
+    ui: &mut GameUiState,
+    config: &EmulatorConfig,
+    cheats: &[oxidenes::bus::GameGenieCode],
+    netplay: &NetplaySession,
+    script_engine: Option<&ScriptEngine>,
+    achievement_engine: &AchievementEngine,
+    recorder: &InputRecording,
+    netplay_port_input: &str,
+    netplay_ip_input: &str,
+    current_rom_name: &str,
+    current_rom_path: &str,
+) {
+    for i in 0..fb.len().min(game_frame.len()) {
+        let p = game_frame[i];
+        let r = ((p >> 16) & 0xFF) / 3;
+        let g = ((p >> 8) & 0xFF) / 3;
+        let b = (p & 0xFF) / 3;
+        fb[i] = (r << 16) | (g << 8) | b;
+    }
+
+    match &mut ui.submenu {
+        PauseSubMenu::Controls => {
+            paint_menu_background(fb);
+            draw_double_border_top(fb, 1);
+            draw_double_border_bottom(fb, 28);
+            draw_side_borders(fb);
+            draw_text_centered_8x8(fb, "\x11 CONTROLS & SHORTCUTS \x11", 2, MENU_GOLD);
+            draw_separator_line(fb, 3);
+
+            draw_text_8x8(fb, "KEY", 3, 4, MENU_DARK_GRAY);
+            draw_text_8x8(fb, "KB P1", 9, 4, MENU_GOLD);
+            draw_text_8x8(fb, "KB P2", 16, 4, MENU_GOLD);
+            draw_text_8x8(fb, "PAD1", 23, 4, MENU_GOLD);
+
+            let kb1 = &config.input_bindings.keyboard_p1;
+            let kb2 = &config.input_bindings.keyboard_p2;
+            let pad1 = &config.input_bindings.controller_p1;
+            let rows: [(&str, &str, &str, &str); 10] = [
+                ("UP", &kb1.up, &kb2.up, "DPAD"),
+                ("DN", &kb1.down, &kb2.down, "DPAD"),
+                ("LF", &kb1.left, &kb2.left, "DPAD"),
+                ("RT", &kb1.right, &kb2.right, "DPAD"),
+                ("A", &kb1.a, &kb2.a, &pad1.a),
+                ("B", &kb1.b, &kb2.b, &pad1.b),
+                ("STRT", &kb1.start, &kb2.start, &pad1.start),
+                ("SEL", &kb1.select, &kb2.select, &pad1.select),
+                ("TRBA", &kb1.turbo_a, &kb2.turbo_a, &pad1.turbo_a),
+                ("TRBB", &kb1.turbo_b, &kb2.turbo_b, &pad1.turbo_b),
+            ];
+            for (i, (label, k1, k2, p1)) in rows.iter().enumerate() {
+                let r = 5 + i;
+                draw_text_8x8(fb, label, 3, r, MENU_GRAY);
+                draw_text_8x8(fb, &short_binding_label(k1), 9, r, MENU_WHITE);
+                draw_text_8x8(fb, &short_binding_label(k2), 16, r, MENU_WHITE);
+                draw_text_8x8(fb, &short_binding_label(p1), 23, r, MENU_LIGHT_BLUE);
+            }
+
+            draw_separator_line(fb, 15);
+            draw_text_centered_8x8(fb, "SYSTEM SHORTCUTS", 16, MENU_GOLD);
+
+            let sys_left: [(&str, &str); 6] = [
+                ("PAUSE", "ESC"),
+                ("EJECT", eject_hotkey_tag()),
+                ("SAVE", "F5"),
+                ("LOAD", "F9"),
+                ("RESET", "F7"),
+                ("REC", "SH+R"),
+            ];
+            let sys_right: [(&str, &str); 6] = [
+                ("RWND", "BKSP"),
+                ("FFWD", "TAB"),
+                ("SHOT", "F8"),
+                ("CRT", "F1"),
+                ("MUTE", "M"),
+                ("HELP", "F12"),
+            ];
+            for (i, ((ll, lv), (rl, rv))) in sys_left.iter().zip(sys_right.iter()).enumerate() {
+                let r = 17 + i;
+                draw_text_8x8(fb, ll, 3, r, MENU_GRAY);
+                draw_text_8x8(fb, lv, 10, r, MENU_WHITE);
+                draw_text_8x8(fb, rl, 17, r, MENU_GRAY);
+                draw_text_8x8(fb, rv, 24, r, MENU_WHITE);
+            }
+            draw_text_8x8(fb, "SLOTS", 3, 23, MENU_GRAY);
+            draw_text_8x8(fb, "F2-4,6", 10, 23, MENU_LIGHT_BLUE);
+            draw_text_8x8(fb, "QUICK", 17, 23, MENU_GRAY);
+            draw_text_8x8(fb, "L+R", 24, 23, MENU_LIGHT_BLUE);
+            draw_text_centered_8x8(fb, "ESC / J / CLICK TO BACK", 26, MENU_DARK_GRAY);
+        }
+        PauseSubMenu::Achievements => {
+            draw_modal_box(
+                fb,
+                PAUSE_MODAL_LEFT,
+                PAUSE_MODAL_RIGHT,
+                3,
+                27,
+                MENU_PANEL,
+                MENU_GOLD,
+            );
+            let title_core = if achievement_engine.game_title.is_empty() {
+                "ACHIEVEMENTS".to_string()
+            } else {
+                truncate_with_ellipsis_chars(&achievement_engine.game_title.to_uppercase(), 24)
+            };
+            draw_text_centered_8x8(fb, &title_core, 4, MENU_GOLD);
+            let stats = format!(
+                "{}/{} UNLOCKED {}PTS",
+                achievement_engine.unlocked_count,
+                achievement_engine.achievements.len(),
+                achievement_engine.total_points
+            );
+            draw_text_centered_8x8(fb, &truncate_with_ellipsis_chars(&stats, 24), 5, MENU_WHITE);
+            for x in 32..224 {
+                if x % 4 < 2 {
+                    fb[52 * 256 + x] = MENU_DARK_GRAY;
+                }
+            }
+            if achievement_engine.achievements.is_empty() {
+                draw_text_centered_8x8(fb, "NO ACHIEVEMENTS LOADED", 11, MENU_DARK_GRAY);
+                draw_text_centered_8x8(fb, "PLACE JSON FILES IN", 13, MENU_DARK_GRAY);
+                draw_text_centered_8x8(fb, "~/.nes-emulator/", 15, MENU_DARK_GRAY);
+                draw_text_centered_8x8(fb, "achievements/", 16, MENU_DARK_GRAY);
+            } else {
+                let max_visible = 16usize.min(achievement_engine.achievements.len());
+                for (i, ach) in achievement_engine
+                    .achievements
+                    .iter()
+                    .take(max_visible)
+                    .enumerate()
+                {
+                    let row = 7 + i;
+                    let icon = if ach.unlocked { "\x0F" } else { "." };
+                    let raw = format!("{} {} ({})", icon, ach.title, ach.points);
+                    let label = truncate_with_ellipsis_chars(&raw, 23);
+                    let color = if ach.unlocked { 0x44FF44 } else { MENU_GRAY };
+                    draw_text_8x8(fb, &label, 5, row, color);
+                }
+            }
+            draw_text_centered_8x8(fb, "ESC / J / CLICK:BACK", 25, MENU_DARK_GRAY);
+        }
+        PauseSubMenu::Cheats {
+            selected,
+            input_mode,
+            input_buffer,
+            message,
+            message_timer,
+        } => {
+            draw_modal_box(
+                fb,
+                PAUSE_MODAL_LEFT,
+                PAUSE_MODAL_RIGHT,
+                4,
+                26,
+                MENU_PANEL,
+                MENU_LIGHT_BLUE,
+            );
+            draw_text_centered_8x8(fb, "\x11 CHEATS \x11", 5, MENU_GOLD);
+            for x in 32..224 {
+                if x % 4 < 2 {
+                    fb[52 * 256 + x] = MENU_DARK_GRAY;
+                }
+            }
+            let total_items = cheats.len() + 3;
+            let max_visible = 10usize;
+            let scroll_offset = if *selected >= max_visible {
+                *selected - max_visible + 1
+            } else {
+                0
+            };
+            for i in 0..max_visible.min(total_items) {
+                let item_idx = scroll_offset + i;
+                if item_idx >= total_items {
+                    break;
+                }
+                let row = 7 + i;
+                let is_sel = item_idx == *selected;
+                if is_sel {
+                    draw_menu_selection(fb, row, 28, 228);
+                    if ui.pause_cursor_visible {
+                        draw_char_8x8(fb, '\x10', 4, row, MENU_WHITE);
+                    }
+                }
+                let color = if is_sel { MENU_WHITE } else { MENU_GRAY };
+                let label = if item_idx < cheats.len() {
+                    let status = if cheats[item_idx].enabled {
+                        "ON "
+                    } else {
+                        "OFF"
+                    };
+                    truncate_with_ellipsis_chars(
+                        &format!("[{}] {}", status, cheats[item_idx].code_str),
+                        22,
+                    )
+                } else if item_idx == cheats.len() {
+                    "ADD CODE...".to_string()
+                } else if item_idx == cheats.len() + 1 {
+                    "CLEAR ALL".to_string()
+                } else {
+                    "BACK".to_string()
+                };
+                draw_text_8x8(fb, &label, 5, row, color);
+            }
+
+            if *input_mode {
+                draw_modal_box(fb, 5, 27, 18, 22, MENU_BG, MENU_GOLD);
+                draw_text_8x8(fb, "GAME GENIE CODE:", 6, 19, MENU_GOLD);
+                let display = if input_buffer.is_empty() {
+                    "________"
+                } else {
+                    input_buffer.as_str()
+                };
+                draw_text_8x8(fb, display, 6, 20, MENU_WHITE);
+            }
+
+            if *message_timer > 0 {
+                *message_timer -= 1;
+                if let Some(ref msg) = *message {
+                    draw_text_centered_8x8(
+                        fb,
+                        &truncate_with_ellipsis_chars(msg, 24),
+                        23,
+                        0x44FF44,
+                    );
+                }
+                if *message_timer == 0 {
+                    *message = None;
+                }
+            }
+
+            draw_text_centered_8x8(fb, "ESC:BACK BS:DEL ENT:GO", 24, MENU_DARK_GRAY);
+        }
+        PauseSubMenu::Netplay {
+            selected,
+            editing_port,
+            editing_ip,
+        } => {
+            draw_modal_box(
+                fb,
+                PAUSE_MODAL_LEFT,
+                PAUSE_MODAL_RIGHT,
+                7,
+                25,
+                MENU_PANEL,
+                MENU_LIGHT_BLUE,
+            );
+            draw_text_centered_8x8(fb, "\x11 NETPLAY \x11", 8, MENU_GOLD);
+            let status_color = if netplay.is_connected() {
+                0x44FF44
+            } else {
+                MENU_GRAY
+            };
+            draw_text_centered_8x8(
+                fb,
+                &truncate_with_ellipsis_chars(netplay.status_text(), 24),
+                9,
+                status_color,
+            );
+            for x in 32..224 {
+                if x % 4 < 2 {
+                    fb[84 * 256 + x] = MENU_DARK_GRAY;
+                }
+            }
+
+            let port_str = if *editing_port {
+                format!("PORT: {}_", netplay_port_input)
+            } else {
+                format!("PORT: {}", netplay_port_input)
+            };
+            let host_str = format!("HOST (PORT {})", netplay.port);
+            let delay_str = format!("INPUT DELAY: {}", netplay.input_delay);
+            let items: [String; 5] = [
+                truncate_with_ellipsis_chars(&port_str, 22),
+                truncate_with_ellipsis_chars(&host_str, 22),
+                "JOIN...".to_string(),
+                "DISCONNECT".to_string(),
+                truncate_with_ellipsis_chars(&delay_str, 22),
+            ];
+            for (i, item) in items.iter().enumerate() {
+                let row = PAUSE_NETPLAY_ROWS[i];
+                let is_sel = i == *selected;
+                if is_sel {
+                    draw_menu_selection(fb, row, 28, 228);
+                    if ui.pause_cursor_visible {
+                        draw_char_8x8(fb, '\x10', 4, row, MENU_WHITE);
+                    }
+                }
+                let color = if is_sel { MENU_WHITE } else { MENU_GRAY };
+                draw_text_8x8(fb, item, 5, row, color);
+            }
+
+            if *editing_ip {
+                draw_modal_box(fb, 4, 28, 19, 23, MENU_BG, MENU_GOLD);
+                draw_text_8x8(fb, "IP:PORT:", 5, 20, MENU_GOLD);
+                let ip_disp = if netplay_ip_input.is_empty() {
+                    "_"
+                } else {
+                    netplay_ip_input
+                };
+                draw_text_8x8(
+                    fb,
+                    &truncate_with_ellipsis_chars(ip_disp, 22),
+                    5,
+                    21,
+                    MENU_WHITE,
+                );
+            } else if *editing_port {
+                draw_modal_box(fb, 6, 26, 19, 23, MENU_BG, MENU_GOLD);
+                draw_text_8x8(fb, "PORT (ENTER):", 7, 20, MENU_GOLD);
+                let p_disp = if netplay_port_input.is_empty() {
+                    "_"
+                } else {
+                    netplay_port_input
+                };
+                draw_text_8x8(
+                    fb,
+                    &truncate_with_ellipsis_chars(p_disp, 18),
+                    7,
+                    21,
+                    MENU_WHITE,
+                );
+            }
+
+            draw_text_centered_8x8(fb, "ESC:BACK  ENT/K:SELECT", 23, MENU_DARK_GRAY);
+        }
+        PauseSubMenu::Tools { selected } => {
+            draw_modal_box(
+                fb,
+                PAUSE_MODAL_LEFT,
+                PAUSE_MODAL_RIGHT,
+                PAUSE_MODAL_TOP,
+                PAUSE_MODAL_BOTTOM,
+                MENU_BG,
+                MENU_LIGHT_BLUE,
+            );
+            draw_text_centered_8x8(fb, "\x11 TOOLS & EXTRAS \x11", 3, MENU_GOLD);
+            for x in 32..224 {
+                if x % 4 < 2 {
+                    fb[36 * 256 + x] = MENU_DARK_GRAY;
+                }
+            }
+
+            let net_status = match &netplay.state {
+                NetplayState::Connected => format!("NETPLAY ({}MS)", netplay.ping_ms),
+                NetplayState::Hosting { .. } => "NETPLAY (HOSTING)".to_string(),
+                NetplayState::Connecting => "NETPLAY (...)".to_string(),
+                _ => "NETPLAY".to_string(),
+            };
+            let script_status = if script_engine.is_some_and(|s| s.active) {
+                "RELOAD SCRIPT".to_string()
+            } else {
+                "LOAD SCRIPT".to_string()
+            };
+            let ach_label = if achievement_engine.achievements.is_empty() {
+                "ACHIEVEMENTS".to_string()
+            } else {
+                format!(
+                    "ACHIEVEMENTS ({}/{})",
+                    achievement_engine.unlocked_count,
+                    achievement_engine.achievements.len()
+                )
+            };
+            let rec_label = if recorder.is_recording() {
+                format!("SAVE REC ({} FR)", recorder.frame_count())
+            } else {
+                "SAVE RECORDING".to_string()
+            };
+            let cheat_label = format!("CHEATS ({})", cheats.len());
+            let items: [String; PauseToolsItem::COUNT] = [
+                truncate_with_ellipsis_chars(&cheat_label, 22),
+                truncate_with_ellipsis_chars(&net_status, 22),
+                truncate_with_ellipsis_chars(&ach_label, 22),
+                script_status,
+                "UNLOAD SCRIPT".to_string(),
+                truncate_with_ellipsis_chars(&rec_label, 22),
+                "LOAD RECORDING".to_string(),
+                "EXPORT FM2".to_string(),
+                "BACK TO PAUSE MENU".to_string(),
+            ];
+            for (i, (item, &row)) in items.iter().zip(PAUSE_TOOLS_ROWS.iter()).enumerate() {
+                if i == *selected {
+                    draw_menu_selection(fb, row, 28, 228);
+                    if ui.pause_cursor_visible {
+                        draw_char_8x8(fb, '\x10', 4, row, MENU_WHITE);
+                    }
+                }
+                let color = if i == *selected {
+                    MENU_WHITE
+                } else if i == PauseToolsItem::Back as usize {
+                    MENU_GOLD
+                } else {
+                    MENU_GRAY
+                };
+                draw_text_8x8(fb, item, 5, row, color);
+            }
+            for x in 32..224 {
+                if x % 4 < 2 {
+                    fb[(21 * 8 + 4) * 256 + x] = MENU_DARK_GRAY;
+                }
+            }
+            draw_text_centered_8x8(fb, "ESC/J:BACK  ENT/K:GO", 26, MENU_DARK_GRAY);
+        }
+        PauseSubMenu::None => {
+            draw_modal_box(
+                fb,
+                PAUSE_MODAL_LEFT,
+                PAUSE_MODAL_RIGHT,
+                PAUSE_MODAL_TOP,
+                PAUSE_MODAL_BOTTOM,
+                MENU_BG,
+                MENU_LIGHT_BLUE,
+            );
+            let title_core = if current_rom_name.is_empty() {
+                "PAUSED".to_string()
+            } else {
+                truncate_with_ellipsis_chars(&current_rom_name.to_uppercase(), 20)
+            };
+            draw_text_centered_8x8(fb, &format!("\x11 {} \x11", title_core), 3, MENU_GOLD);
+            for x in 32..224 {
+                if x % 4 < 2 {
+                    fb[36 * 256 + x] = MENU_DARK_GRAY;
+                }
+            }
+
+            let save_label = format!("SAVE SLOT <{}>", ui.current_save_slot);
+            let load_label = format!("LOAD SLOT <{}>", ui.current_save_slot);
+            let fav_label = if !current_rom_path.is_empty() && is_favorite(config, current_rom_path)
+            {
+                "FAVORITE: YES"
+            } else {
+                "FAVORITE: NO"
+            };
+            let eject_label = format!("EJECT CARTRIDGE  {}", eject_hotkey_tag());
+
+            let items: [&str; PauseMainItem::COUNT] = [
+                "RESUME GAME",
+                &save_label,
+                &load_label,
+                "RESET GAME",
+                fav_label,
+                "TOOLS & EXTRAS      >",
+                "CONTROLS & HELP     >",
+                &eject_label,
+            ];
+
+            for (i, (&item, &row)) in items.iter().zip(PAUSE_MAIN_ROWS.iter()).enumerate() {
+                let is_selected = i == ui.pause_selected;
+                let x_right = if i <= 4 { 154 } else { 228 };
+                if is_selected {
+                    draw_menu_selection(fb, row, 28, x_right);
+                    if ui.pause_cursor_visible {
+                        draw_char_8x8(fb, '\x10', 4, row, MENU_WHITE);
+                    }
+                }
+                let color = if i == PauseMainItem::EjectCartridge as usize {
+                    MENU_GOLD
+                } else if is_selected {
+                    MENU_WHITE
+                } else {
+                    MENU_GRAY
+                };
+                draw_text_8x8(fb, item, 5, row, color);
+            }
+
+            // Inline 64x60 save-slot thumbnail preview inside modal box
+            let pbox_x = 158usize;
+            let pbox_y = 46usize;
+            let pbox_w = 68usize;
+            let pbox_h = 64usize;
+            let slot_idx = (ui.current_save_slot as usize).saturating_sub(1).min(4);
+            let has_thumb = ui.thumbnail_cache[slot_idx]
+                .as_ref()
+                .is_some_and(|t| t.len() >= 64 * 60 * 3);
+            let border_hi = if has_thumb {
+                MENU_GOLD
+            } else {
+                MENU_LIGHT_BLUE
+            };
+            for dy in 0..pbox_h {
+                for dx in 0..pbox_w {
+                    let px = pbox_x + dx;
+                    let py = pbox_y + dy;
+                    let outer = dx == 0 || dx == pbox_w - 1 || dy == 0 || dy == pbox_h - 1;
+                    let inner = dx == 1 || dx == pbox_w - 2 || dy == 1 || dy == pbox_h - 2;
+                    fb[py * 256 + px] = if outer {
+                        border_hi
+                    } else if inner {
+                        MENU_BORDER_DIM
+                    } else {
+                        MENU_PANEL
+                    };
+                }
+            }
+            if let Some(ref thumb) = ui.thumbnail_cache[slot_idx] {
+                if thumb.len() >= 64 * 60 * 3 {
+                    for ty in 0..60usize {
+                        for tx in 0..64usize {
+                            let off = (ty * 64 + tx) * 3;
+                            let r = thumb[off] as u32;
+                            let g = thumb[off + 1] as u32;
+                            let b = thumb[off + 2] as u32;
+                            fb[(pbox_y + 2 + ty) * 256 + (pbox_x + 2 + tx)] =
+                                (r << 16) | (g << 8) | b;
+                        }
+                    }
+                }
+            } else {
+                draw_text_8x8(fb, "EMPTY", 21, 9, MENU_DARK_GRAY);
+            }
+            draw_text_8x8(
+                fb,
+                &format!("F5/F9 S{}", ui.current_save_slot),
+                20,
+                14,
+                if has_thumb { MENU_GOLD } else { MENU_GRAY },
+            );
+
+            for x in 32..224 {
+                if x % 4 < 2 {
+                    fb[(15 * 8 + 4) * 256 + x] = MENU_DARK_GRAY;
+                    fb[(20 * 8 + 4) * 256 + x] = MENU_DARK_GRAY;
+                }
+            }
+            let subhint = if ui.pause_selected == PauseMainItem::SaveState as usize
+                || ui.pause_selected == PauseMainItem::LoadState as usize
+            {
+                "L/R:SLOT F5:SAVE F9:LOAD"
+            } else if ui.pause_selected == PauseMainItem::EjectCartridge as usize {
+                "SAVE SRAM -> METAOS HOME"
+            } else {
+                "USE EJECT TO SWAP ROM"
+            };
+            draw_text_centered_8x8(fb, subhint, 24, MENU_GRAY);
+            draw_text_centered_8x8(fb, "ESC/J:RESUME  ENT/K:GO", 26, MENU_DARK_GRAY);
+        }
+    }
+}
+
+fn render_quick_overlay_to_fb(
+    fb: &mut [u32],
+    game_frame: &[u32],
+    ui: &GameUiState,
+    config: &EmulatorConfig,
+    current_rom_path: &str,
+) {
+    for i in 0..fb.len().min(game_frame.len()) {
+        let p = game_frame[i];
+        let r = ((p >> 16) & 0xFF) >> 1;
+        let g = ((p >> 8) & 0xFF) >> 1;
+        let b = (p & 0xFF) >> 1;
+        fb[i] = (r << 16) | (g << 8) | b;
+    }
+
+    draw_modal_box(
+        fb,
+        QUICK_OVERLAY_LEFT,
+        QUICK_OVERLAY_RIGHT,
+        QUICK_OVERLAY_TOP,
+        QUICK_OVERLAY_BOTTOM,
+        MENU_PANEL,
+        MENU_LIGHT_BLUE,
+    );
+    draw_text_centered_8x8(fb, "\x11 QUICK MENU \x11", 8, MENU_GOLD);
+    for x in 32..224 {
+        if x % 4 < 2 {
+            fb[(9 * 8 + 4) * 256 + x] = MENU_DARK_GRAY;
+            fb[(13 * 8 + 4) * 256 + x] = MENU_DARK_GRAY;
+            fb[(16 * 8 + 4) * 256 + x] = MENU_DARK_GRAY;
+        }
+    }
+
+    let save_label = format!("SAVE SLOT <{}>", ui.current_save_slot);
+    let load_label = format!("LOAD SLOT <{}>", ui.current_save_slot);
+    let fav_label = if !current_rom_path.is_empty() && is_favorite(config, current_rom_path) {
+        "FAVORITE: YES"
+    } else {
+        "FAVORITE: NO"
+    };
+    let items: [&str; 6] = [
+        "RESUME GAME",
+        &save_label,
+        &load_label,
+        fav_label,
+        "FULL PAUSE MENU      >",
+        "EJECT CARTRIDGE",
+    ];
+    for (i, (&item, &row)) in items.iter().zip(PAUSE_QUICK_ROWS.iter()).enumerate() {
+        let is_selected = i == ui.quick_overlay_selected;
+        if is_selected {
+            draw_menu_selection(fb, row, 28, 228);
+            if ui.pause_cursor_visible {
+                draw_char_8x8(fb, '\x10', 4, row, MENU_WHITE);
+            }
+        }
+        let color = if i == 5 {
+            MENU_GOLD
+        } else if is_selected {
+            MENU_WHITE
+        } else {
+            MENU_GRAY
+        };
+        draw_text_8x8(fb, item, 5, row, color);
+    }
+
+    draw_text_centered_8x8(fb, "ESC/J:CLOSE  L/R:SLOT", 20, MENU_DARK_GRAY);
+}
+
+fn render_help_overlay_on_composite(composite_buffer: &mut [u32]) {
+    for y in SCREEN_Y..(SCREEN_Y + SCREEN_H) {
+        for x in SCREEN_X..(SCREEN_X + SCREEN_W) {
+            let idx = y * WINDOW_WIDTH + x;
+            if idx < composite_buffer.len() {
+                let p = composite_buffer[idx];
+                let r = ((p >> 16) & 0xFF) / 3;
+                let g = ((p >> 8) & 0xFF) / 3;
+                let b = (p & 0xFF) / 3;
+                composite_buffer[idx] = (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+
+    let help_x = SCREEN_X + 40;
+    let mut help_y = SCREEN_Y + 26;
+    let color = 0x44FF44;
+    let dim = 0x888888;
+
+    draw_text(
+        composite_buffer,
+        "=== CONTROLS ===",
+        help_x,
+        help_y,
+        0xFFFF00,
+        WINDOW_WIDTH,
+    );
+    help_y += 18;
+    let lines = [
+        "WASD/ARROWS  D-PAD",
+        "K / J        A / B BUTTON",
+        "ENTER        START",
+        "RSHIFT       SELECT",
+        "Z / X        TURBO A / B",
+    ];
+    for line in lines {
+        draw_text(composite_buffer, line, help_x, help_y, color, WINDOW_WIDTH);
+        help_y += 12;
+    }
+
+    help_y += 16;
+    draw_text(
+        composite_buffer,
+        "=== EMULATOR ===",
+        help_x,
+        help_y,
+        0xFFFF00,
+        WINDOW_WIDTH,
+    );
+    help_y += 18;
+    let eject_line = format!("{}      EJECT CARTRIDGE", eject_hotkey_tag());
+    let emu_lines: [&str; 9] = [
+        "ESC          PAUSE MENU",
+        &eject_line,
+        "TAB          FAST FORWARD",
+        "BACKSPACE    REWIND",
+        "M            MUTE / UNMUTE",
+        "F1           CRT FILTER",
+        "F2-F4,F6     SAVE SLOT 1-4",
+        "F5 / F9      SAVE / LOAD STATE",
+        "F7 / F8      RESET / SCREENSHOT",
+    ];
+    for line in emu_lines {
+        draw_text(composite_buffer, line, help_x, help_y, color, WINDOW_WIDTH);
+        help_y += 12;
+    }
+    draw_text(
+        composite_buffer,
+        "F10 / F12    PERF / HELP",
+        help_x,
+        help_y,
+        color,
+        WINDOW_WIDTH,
+    );
+    help_y += 20;
+    draw_text(
+        composite_buffer,
+        "ESC, ENTER, F12, OR CLICK TO CLOSE",
+        help_x,
+        help_y,
+        dim,
+        WINDOW_WIDTH,
+    );
+}
+
+fn should_dismiss_help_overlay(
+    keys_pressed: &[Key],
+    p1_b_key: Option<Key>,
+    left_click: bool,
+    right_click: bool,
+) -> bool {
+    if left_click || right_click {
+        return true;
+    }
+    keys_pressed.iter().any(|&k| {
+        matches!(k, Key::Escape | Key::Enter | Key::NumPadEnter | Key::F12) || Some(k) == p1_b_key
+    })
+}
+
 fn run_headless_cli(opts: &ParsedCliArgs) -> ! {
     match run_headless_cli_inner(opts) {
         Ok(report) => {
@@ -5442,6 +8395,17 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
     let mut rom_label = "metaos".to_string();
     let mut mapper_id: Option<u16> = None;
     let mut has_battery = false;
+    let mut game_ui = GameUiState::new();
+    let mut repeat_tracker = RepeatTracker::new();
+    let mut netplay = NetplaySession::new();
+    let mut achievement_engine = AchievementEngine::new();
+    let mut recorder = InputRecording::new([0u8; 32]);
+    let mut rom_sha256 = [0u8; 32];
+    let mut current_rom_name = String::new();
+    let mut current_rom_path = String::new();
+    let mut netplay_port_input = "7777".to_string();
+    let mut netplay_ip_input = "127.0.0.1:7777".to_string();
+    let saves_dir = save_state_dir();
 
     fn load_headless_rom_bytes(
         romdb: &RomDatabase,
@@ -5477,26 +8441,29 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
     let mode_label = if start_in_menu { "metaos" } else { "game" }.to_string();
 
     if !start_in_menu {
-        let (label, rom_bytes) = if opts.diagnostic_rom {
+        let (label, rom_bytes, vpath) = if opts.diagnostic_rom {
             (
                 "oxidenes-diagnostic".to_string(),
                 oxidenes::diagnostic::build_diagnostic_cartridge()?,
+                "oxidenes-diagnostic".to_string(),
             )
         } else if opts.test_game {
             (
                 oxidenes::test_game::TEST_GAME_TITLE.to_string(),
                 oxidenes::test_game::build_test_game_rom(),
+                TEST_GAME_VIRTUAL_PATH.to_string(),
             )
         } else if let Some(ref rom_path) = opts.rom_path {
             if oxidenes::test_game::is_builtin_test_game_path(rom_path) {
                 (
                     oxidenes::test_game::TEST_GAME_TITLE.to_string(),
                     oxidenes::test_game::build_test_game_rom(),
+                    TEST_GAME_VIRTUAL_PATH.to_string(),
                 )
             } else {
                 let bytes = read_rom_bytes(Path::new(rom_path))
                     .map_err(|e| format!("failed to read ROM '{rom_path}': {e}"))?;
-                (rom_path.clone(), bytes)
+                (rom_path.clone(), bytes, rom_path.clone())
             }
         } else {
             return Err("no ROM source provided".to_string());
@@ -5515,6 +8482,14 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                 return Err(format!("invalid save state payload in '{state_path}'"));
             }
         }
+        current_rom_name = display.clone();
+        current_rom_path = vpath;
+        rom_sha256 = sha256(&rom_bytes);
+        achievement_engine = AchievementEngine::load_for_rom(&md5_hex(&rom_bytes));
+        recorder = InputRecording::new(rom_sha256);
+        bus.cheats = load_cheats(&current_rom_name);
+        bus.update_cheats_cache();
+        game_ui.reset_for_eject();
         game_bus = Some(bus);
         game_cpu = Some(cpu);
         rom_label = display;
@@ -5565,24 +8540,139 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                 }
             }
             EmulatorState::Game => {
-                if let (Some(ref mut bus), Some(ref mut cpu)) = (&mut game_bus, &mut game_cpu) {
-                    if frame_input.reset {
-                        cpu.reset(bus);
+                if frame_input.menu_events.contains(&HeadlessMenuEvent::Eject) {
+                    let menu = eject_game_to_metaos(
+                        &mut game_bus,
+                        &mut game_cpu,
+                        &config,
+                        &mut favorites_valid,
+                        &mut recents_valid,
+                        &mut netplay,
+                        &mut script_engine,
+                        &mut game_ui,
+                        &mut repeat_tracker,
+                        &mut achievement_engine,
+                        &mut recorder,
+                        &mut rom_sha256,
+                        &mut current_rom_name,
+                        &mut current_rom_path,
+                        true,
+                    );
+                    rom_label = "metaos".to_string();
+                    mapper_id = None;
+                    has_battery = false;
+                    emulator_state = EmulatorState::Menu(menu);
+                } else if let (Some(ref mut bus), Some(ref mut cpu)) =
+                    (&mut game_bus, &mut game_cpu)
+                {
+                    let toggled_pause = frame_input.menu_events.contains(&HeadlessMenuEvent::Pause);
+                    if toggled_pause {
+                        if game_ui.paused {
+                            game_ui.paused = false;
+                            game_ui.submenu = PauseSubMenu::None;
+                        } else {
+                            game_ui.open_pause(&config, &saves_dir, &current_rom_path);
+                        }
                     }
-                    apply_joypad_mask(&mut bus.joypad1, frame_input.p1_mask);
-                    apply_joypad_mask(&mut bus.joypad2, frame_input.p2_mask);
-                    step_nes_frame(bus, cpu);
-                    let samples = bus.apu.drain_samples();
-                    audio_acc.add_samples(&samples);
-                    if let Some(ref mut script) = script_engine {
-                        let ram_snapshot = bus.ram_snapshot();
-                        script.on_frame(&ram_snapshot, frame_idx as u64)?;
-                        for (x, y, color) in script.overlay_pixels.drain(..) {
-                            if x < 256 && y < 240 {
-                                bus.ppu.frame_data[y * 256 + x] = color;
+
+                    if (frame_input.p1_mask & 0x0C) == 0x0C {
+                        game_ui.quit_hold_frames += 1;
+                    } else {
+                        game_ui.quit_hold_frames = 0;
+                    }
+
+                    if game_ui.quit_hold_frames >= 60 {
+                        let menu = eject_game_to_metaos(
+                            &mut game_bus,
+                            &mut game_cpu,
+                            &config,
+                            &mut favorites_valid,
+                            &mut recents_valid,
+                            &mut netplay,
+                            &mut script_engine,
+                            &mut game_ui,
+                            &mut repeat_tracker,
+                            &mut achievement_engine,
+                            &mut recorder,
+                            &mut rom_sha256,
+                            &mut current_rom_name,
+                            &mut current_rom_path,
+                            true,
+                        );
+                        rom_label = "metaos".to_string();
+                        mapper_id = None;
+                        has_battery = false;
+                        emulator_state = EmulatorState::Menu(menu);
+                    } else if game_ui.paused {
+                        game_ui.pause_cursor_timer += 1;
+                        if game_ui.pause_cursor_timer >= 30 {
+                            game_ui.pause_cursor_timer = 0;
+                            game_ui.pause_cursor_visible = !game_ui.pause_cursor_visible;
+                        }
+                        if !toggled_pause && !frame_input.menu_events.is_empty() {
+                            let mi = MenuInput::from_headless_events(&frame_input.menu_events);
+                            let step_res = step_pause_ui_interaction(
+                                &mut game_ui,
+                                &mi,
+                                &[],
+                                bus,
+                                cpu,
+                                &mut config,
+                                &mut favorites_valid,
+                                &mut recents_valid,
+                                &mut netplay,
+                                &mut script_engine,
+                                opts.script_path.as_deref(),
+                                &mut recorder,
+                                &mut netplay_port_input,
+                                &mut netplay_ip_input,
+                                &current_rom_name,
+                                &current_rom_path,
+                                &saves_dir,
+                            );
+                            if step_res.eject_to_metaos {
+                                let menu = eject_game_to_metaos(
+                                    &mut game_bus,
+                                    &mut game_cpu,
+                                    &config,
+                                    &mut favorites_valid,
+                                    &mut recents_valid,
+                                    &mut netplay,
+                                    &mut script_engine,
+                                    &mut game_ui,
+                                    &mut repeat_tracker,
+                                    &mut achievement_engine,
+                                    &mut recorder,
+                                    &mut rom_sha256,
+                                    &mut current_rom_name,
+                                    &mut current_rom_path,
+                                    step_res.save_sram_on_eject,
+                                );
+                                rom_label = "metaos".to_string();
+                                mapper_id = None;
+                                has_battery = false;
+                                emulator_state = EmulatorState::Menu(menu);
                             }
                         }
-                        script.messages.clear();
+                    } else {
+                        if frame_input.reset {
+                            cpu.reset(bus);
+                        }
+                        apply_joypad_mask(&mut bus.joypad1, frame_input.p1_mask);
+                        apply_joypad_mask(&mut bus.joypad2, frame_input.p2_mask);
+                        step_nes_frame(bus, cpu);
+                        let samples = bus.apu.drain_samples();
+                        audio_acc.add_samples(&samples);
+                        if let Some(ref mut script) = script_engine {
+                            let ram_snapshot = bus.ram_snapshot();
+                            script.on_frame(&ram_snapshot, frame_idx as u64)?;
+                            for (x, y, color) in script.overlay_pixels.drain(..) {
+                                if x < 256 && y < 240 {
+                                    bus.ppu.frame_data[y * 256 + x] = color;
+                                }
+                            }
+                            script.messages.clear();
+                        }
                     }
                 }
             }
@@ -5630,6 +8720,18 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
             add_recent_game(&mut config, &path);
             persist_headless_config(&config, config_save_path.as_deref());
             refresh_valid_lists(&config, &mut favorites_valid, &mut recents_valid);
+            current_rom_name = display.clone();
+            current_rom_path = if is_builtin_test_game_path(&path) {
+                TEST_GAME_VIRTUAL_PATH.to_string()
+            } else {
+                path
+            };
+            rom_sha256 = sha256(&bytes);
+            achievement_engine = AchievementEngine::load_for_rom(&md5_hex(&bytes));
+            recorder = InputRecording::new(rom_sha256);
+            bus.cheats = load_cheats(&current_rom_name);
+            bus.update_cheats_cache();
+            game_ui.reset_for_eject();
             game_bus = Some(bus);
             game_cpu = Some(cpu);
             rom_label = display;
@@ -5646,20 +8748,57 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
         let want_final_capture = opts.screenshot.is_some() && frame_num == opts.frames;
 
         if want_dir_capture || want_final_capture {
-            let is_menu = matches!(emulator_state, EmulatorState::Menu(_));
-            if let EmulatorState::Menu(ref mut menu) = emulator_state {
-                render_menu_state_to_fb(
-                    &mut menu_framebuffer,
-                    menu,
-                    &config,
-                    &favorites_valid,
-                    &recents_valid,
-                    audio_volume,
-                    glass_intensity,
-                );
+            let is_menu = match &emulator_state {
+                EmulatorState::Menu(_) => true,
+                EmulatorState::Game => game_ui.paused || game_ui.quick_overlay,
+            };
+            match emulator_state {
+                EmulatorState::Menu(ref mut menu) => {
+                    render_menu_state_to_fb(
+                        &mut menu_framebuffer,
+                        menu,
+                        &config,
+                        &favorites_valid,
+                        &recents_valid,
+                        audio_volume,
+                        glass_intensity,
+                    );
+                }
+                EmulatorState::Game if game_ui.paused => {
+                    if let Some(ref bus) = game_bus {
+                        render_pause_ui_to_fb(
+                            &mut menu_framebuffer,
+                            &bus.ppu.frame_data,
+                            &mut game_ui,
+                            &config,
+                            &bus.cheats,
+                            &netplay,
+                            script_engine.as_ref(),
+                            &achievement_engine,
+                            &recorder,
+                            &netplay_port_input,
+                            &netplay_ip_input,
+                            &current_rom_name,
+                            &current_rom_path,
+                        );
+                    }
+                }
+                EmulatorState::Game if game_ui.quick_overlay => {
+                    if let Some(ref bus) = game_bus {
+                        render_quick_overlay_to_fb(
+                            &mut menu_framebuffer,
+                            &bus.ppu.frame_data,
+                            &game_ui,
+                            &config,
+                            &current_rom_path,
+                        );
+                    }
+                }
+                EmulatorState::Game => {}
             }
             let raw_pixels: &[u32] = match emulator_state {
                 EmulatorState::Menu(_) => &menu_framebuffer,
+                EmulatorState::Game if game_ui.paused || game_ui.quick_overlay => &menu_framebuffer,
                 EmulatorState::Game => game_bus
                     .as_ref()
                     .map(|b| b.ppu.frame_data.as_slice())
@@ -6030,7 +9169,6 @@ fn main() {
     let mut game_bus: Option<Bus> = None;
     let mut game_cpu: Option<Cpu> = None;
     let mut frame_counter: u32 = 0;
-    let mut quit_hold_frames: u32 = 0;
     let mut repeat_tracker = RepeatTracker::new();
     let mut overlay_message: Option<String> = None;
     let mut overlay_timer: u32 = 0;
@@ -6050,42 +9188,23 @@ fn main() {
     let mut stick_state_p2 = AnalogStickState::default();
     let mut stick_state_menu = AnalogStickState::default();
 
-    // Pause menu state
-    let mut paused: bool = false;
-    let mut pause_selected: usize = 0;
-    let mut pause_cursor_timer: u32 = 0;
-    let mut pause_cursor_visible: bool = true;
-    // Quick overlay state (L+R menu)
-    let mut quick_overlay: bool = false;
-    let mut quick_overlay_selected: usize = 0;
-    let mut quick_overlay_lr_frames: u8 = 0; // debounce counter
-    let mut current_save_slot: u8 = 1;
-    let mut pause_save_label = format!("SAVE STATE  (F5)  [SLOT {}]", current_save_slot);
-    let mut pause_load_label = format!("LOAD STATE  (F9)  [SLOT {}]", current_save_slot);
-    let mut cheat_input_mode = false;
-    let mut cheat_input_buffer = String::new();
-    let mut cheat_message: Option<String> = None;
-    let mut cheat_message_timer: u32 = 0;
-    let mut cheats_submenu = false;
-    let mut cheats_selected: usize = 0;
+    // Unified pause, quick overlay, help, and eject UI state
+    let mut game_ui = GameUiState::new();
+    let mut prev_mouse_left = false;
+    let mut prev_mouse_right = false;
+    let mut last_mouse_nes_tile: Option<(usize, usize)> = None;
     let mut rewind_buffer = RewindBuffer::new();
     let mut is_rewinding = false;
-    let mut thumbnail_cache: [Option<Vec<u8>>; 4] = [None, None, None, None];
 
     // Netplay state
     let mut netplay = NetplaySession::new();
-    let mut netplay_submenu: bool = false;
-    let mut netplay_selected: usize = 0;
     let mut netplay_ip_input: String = "127.0.0.1:7777".to_string();
-    let mut netplay_ip_editing: bool = false;
     let mut netplay_port_input: String = "7777".to_string();
-    let mut netplay_editing_port: bool = false;
 
     // Lua scripting state
     let mut script_engine: Option<ScriptEngine> = None;
 
     let mut overlay_level = PerfOverlayLevel::Off;
-    let mut show_help = false;
     let mut fps_timer = std::time::Instant::now();
     let mut fps_frames: u32 = 0;
     let mut fps_display: String = String::new();
@@ -6094,13 +9213,10 @@ fn main() {
     let mut detail_tick: u32 = 0;
     let mut frame_start = std::time::Instant::now();
 
-    // Achievement system state
+    // Achievement, recording, and ROM identity state
     let mut achievement_engine = AchievementEngine::new();
-    let mut achievement_submenu = false;
-    let mut controls_submenu = false;
-
-    // Recording & playback state
     let mut recorder = InputRecording::new([0u8; 32]);
+    let mut rom_sha256 = [0u8; 32];
     let mut current_rom_name = String::new();
     let mut current_rom_path = String::new();
 
@@ -6176,9 +9292,11 @@ fn main() {
                 let rom_md5 = md5_hex(&rom_data);
                 achievement_engine = AchievementEngine::load_for_rom(&rom_md5);
                 let rom_sha = sha256(&rom_data);
+                rom_sha256 = rom_sha;
                 recorder = InputRecording::new(rom_sha);
                 current_rom_name = game_name;
                 current_rom_path = rom_path;
+                game_ui.reset_for_eject();
                 // Load persisted Game Genie cheats for this ROM
                 if let Some(ref mut bus) = game_bus {
                     bus.cheats = load_cheats(&current_rom_name);
@@ -6245,8 +9363,8 @@ fn main() {
 
         if mod_held
             && !(matches!(emulator_state, EmulatorState::Game)
-                && paused
-                && (cheat_input_mode || netplay_ip_editing || netplay_editing_port))
+                && game_ui.paused
+                && matches!(game_ui.input_context(), MenuInputContext::TextEntry))
         {
             if window.is_key_pressed(Key::O, KeyRepeat::No) {
                 if shift_held {
@@ -6265,7 +9383,9 @@ fn main() {
                     push_unique_action(DesktopMenuAction::OpenRomShelf);
                 }
             }
-            if window.is_key_pressed(Key::W, KeyRepeat::No) {
+            if (!shift_held && window.is_key_pressed(Key::E, KeyRepeat::No))
+                || window.is_key_pressed(Key::W, KeyRepeat::No)
+            {
                 push_unique_action(DesktopMenuAction::CloseRomToMetaOs);
             }
             if !shift_held && window.is_key_pressed(Key::P, KeyRepeat::No) {
@@ -6286,6 +9406,119 @@ fn main() {
             }
             if window.is_key_pressed(Key::Q, KeyRepeat::No) {
                 push_unique_action(DesktopMenuAction::QuitApp);
+            }
+        }
+
+        let mouse_left_down = window.get_mouse_down(MouseButton::Left);
+        let mouse_right_down = window.get_mouse_down(MouseButton::Right);
+        let mut mouse_left_click = mouse_left_down && !prev_mouse_left;
+        prev_mouse_left = mouse_left_down;
+        let mouse_right_click = mouse_right_down && !prev_mouse_right;
+        prev_mouse_right = mouse_right_down;
+
+        let win_size = window.get_size();
+        let mouse_frame_pos = window
+            .get_mouse_pos(MouseMode::Discard)
+            .and_then(|(mx, my)| window_pos_to_frame_coords(mx, my, win_size.0, win_size.1));
+        let mouse_nes_pos = mouse_frame_pos.and_then(|(fx, fy)| {
+            let active_dt = if barrel_distortion {
+                &distortion_table
+            } else {
+                &flat_distortion_table
+            };
+            window_to_nes_coords(fx, fy, active_dt, &screen_curve_table)
+        });
+        let current_nes_tile = mouse_nes_pos.map(|(nx, ny)| (nx / 8, ny / 8));
+        let hover_moved = current_nes_tile.is_some() && current_nes_tile != last_mouse_nes_tile;
+        if current_nes_tile.is_some() {
+            last_mouse_nes_tile = current_nes_tile;
+        }
+
+        let mut tv_panel_nav: Option<MenuInput> = None;
+        if mouse_left_click {
+            if let Some(panel_btn) = mouse_frame_pos.and_then(|(fx, fy)| hit_test_tv_panel(fx, fy))
+            {
+                mouse_left_click = false;
+                match panel_btn {
+                    TvPanelButton::Power => match emulator_state {
+                        EmulatorState::Game => {
+                            push_unique_action(DesktopMenuAction::CloseRomToMetaOs);
+                        }
+                        EmulatorState::Menu(ref menu) if menu.submenu.is_some() => {
+                            push_unique_action(DesktopMenuAction::CloseRomToMetaOs);
+                        }
+                        EmulatorState::Menu(_) => {}
+                    },
+                    TvPanelButton::Av => match emulator_state {
+                        EmulatorState::Game => {
+                            if game_ui.paused {
+                                push_unique_action(DesktopMenuAction::CloseRomToMetaOs);
+                            } else {
+                                push_unique_action(DesktopMenuAction::TogglePause);
+                            }
+                        }
+                        EmulatorState::Menu(ref menu) => {
+                            if matches!(menu.submenu, Some(SubMenu::RomShelf(_))) {
+                                push_unique_action(DesktopMenuAction::CloseRomToMetaOs);
+                            } else {
+                                push_unique_action(DesktopMenuAction::OpenRomShelf);
+                            }
+                        }
+                    },
+                    TvPanelButton::VolDown | TvPanelButton::VolUp => {
+                        let delta: i32 = if matches!(panel_btn, TvPanelButton::VolUp) {
+                            10
+                        } else {
+                            -10
+                        };
+                        audio_volume = (audio_volume as i32 + delta).clamp(0, 100) as u32;
+                        config.audio_volume = audio_volume;
+                        save_config(&config);
+                        play_menu_sound(
+                            &mut producer,
+                            MenuSound::Cursor,
+                            actual_sample_rate,
+                            audio_volume as f32 / 100.0,
+                        );
+                        if matches!(emulator_state, EmulatorState::Game) {
+                            let bars = (audio_volume / 10) as usize;
+                            let bar: String = "#".repeat(bars) + &".".repeat(10 - bars);
+                            overlay_message = Some(format!("VOLUME: [{}] {}%", bar, audio_volume));
+                            overlay_timer = 60;
+                        }
+                    }
+                    TvPanelButton::ChDown | TvPanelButton::ChUp => {
+                        if matches!(emulator_state, EmulatorState::Menu(_))
+                            || game_ui.paused
+                            || game_ui.quick_overlay
+                        {
+                            let mut mi = MenuInput::default();
+                            if matches!(panel_btn, TvPanelButton::ChDown) {
+                                mi.down = true;
+                            } else {
+                                mi.up = true;
+                            }
+                            tv_panel_nav = Some(mi);
+                        } else if matches!(emulator_state, EmulatorState::Game) {
+                            game_ui.cycle_save_slot(
+                                if matches!(panel_btn, TvPanelButton::ChDown) {
+                                    -1
+                                } else {
+                                    1
+                                },
+                            );
+                            play_menu_sound(
+                                &mut producer,
+                                MenuSound::Cursor,
+                                actual_sample_rate,
+                                audio_volume as f32 / 100.0,
+                            );
+                            overlay_message =
+                                Some(format!("SLOT {} SELECTED", game_ui.current_save_slot));
+                            overlay_timer = 60;
+                        }
+                    }
+                }
             }
         }
 
@@ -6353,7 +9586,6 @@ fn main() {
                     }
                 }
                 let mut action: Option<MenuAction> = None;
-                let mut input_back_crt = false;
                 let mut handled_open_dialog = false;
 
                 if let Some(queued_path) = queued_paths.into_iter().next() {
@@ -6506,13 +9738,27 @@ fn main() {
                     }
                 }
 
-                let input = poll_menu_input(
+                let mut input = poll_menu_input(
                     &window,
                     &mut gilrs,
                     &mut repeat_tracker,
-                    config.input_bindings.controller_p1.deadzone,
+                    &config.input_bindings,
+                    menu.input_context(),
                     &mut stick_state_menu,
                 );
+                let mouse_input = apply_menu_mouse_interaction(
+                    menu,
+                    &config,
+                    &favorites_valid,
+                    mouse_nes_pos,
+                    hover_moved,
+                    mouse_left_click,
+                    mouse_right_click,
+                );
+                input.merge(&mouse_input);
+                if let Some(ref panel_mi) = tv_panel_nav {
+                    input.merge(panel_mi);
+                }
 
                 if action.is_none() && input.open_dialog && !handled_open_dialog {
                     match open_rom_dialog_or_browser(&mut config, None, true, true) {
@@ -6599,11 +9845,10 @@ fn main() {
                                     };
                                     open_external_url(&url);
                                     update_dismissed = true;
+                                } else if input.back {
+                                    update_dismissed = true;
                                 }
                             }
-                        }
-                        if input.back {
-                            break;
                         }
                     }
                     Some(SubMenu::RomShelf(ref mut shelf)) => {
@@ -6706,172 +9951,82 @@ fn main() {
                         ref mut selected,
                         ref mut value_flash,
                     }) => {
-                        if input.up && *selected > 0 {
-                            *selected -= 1;
+                        let prev_sel = *selected;
+                        let mut crt_tables = CrtTableRefs {
+                            vignette_table: &mut vignette_table,
+                            sv_table: &mut sv_table,
+                            distortion_table: &mut distortion_table,
+                            mask_table: &mut mask_table,
+                            ca_table: &mut ca_table,
+                            ghost_alpha_table: &mut ghost_alpha_table,
+                        };
+                        let (step, sound) = step_settings_input(
+                            selected,
+                            value_flash,
+                            &input,
+                            &mut config,
+                            None,
+                            true,
+                            &mut crt_enabled,
+                            &mut barrel_distortion,
+                            &mut audio_volume,
+                            &mut glass_intensity,
+                            &mut crt_tables,
+                        );
+                        if *selected != prev_sel {
                             menu.cursor_timer = 0;
                             menu.cursor_visible = true;
-                            if sound_cooldown == 0 {
-                                play_menu_sound(
+                        }
+                        if let Some(ev) = sound {
+                            match ev {
+                                PauseSoundEvent::Cursor => {
+                                    if sound_cooldown == 0 {
+                                        play_menu_sound(
+                                            &mut producer,
+                                            MenuSound::Cursor,
+                                            actual_sample_rate,
+                                            audio_volume as f32 / 100.0,
+                                        );
+                                        sound_cooldown = 3;
+                                    }
+                                }
+                                PauseSoundEvent::Confirm => play_menu_sound(
                                     &mut producer,
-                                    MenuSound::Cursor,
+                                    MenuSound::Confirm,
                                     actual_sample_rate,
                                     audio_volume as f32 / 100.0,
-                                );
-                                sound_cooldown = 3; // skip 3 frames between beeps
-                            }
-                        }
-                        if input.down && *selected < 8 {
-                            *selected += 1;
-                            menu.cursor_timer = 0;
-                            menu.cursor_visible = true;
-                            if sound_cooldown == 0 {
-                                play_menu_sound(
+                                ),
+                                PauseSoundEvent::Back => play_menu_sound(
                                     &mut producer,
-                                    MenuSound::Cursor,
+                                    MenuSound::Back,
                                     actual_sample_rate,
                                     audio_volume as f32 / 100.0,
-                                );
-                                sound_cooldown = 3; // skip 3 frames between beeps
-                            }
-                        }
-                        if input.confirm || input.left || input.right {
-                            let is_slider_adjust =
-                                (input.left || input.right) && (*selected == 2 || *selected == 3);
-                            let mut skip_confirm_sound = false;
-                            match *selected {
-                                0 => {
-                                    crt_enabled = !crt_enabled;
-                                    config.crt_enabled = crt_enabled;
-                                    save_config(&config);
-                                }
-                                1 => {
-                                    barrel_distortion = !barrel_distortion;
-                                    config.barrel_distortion = barrel_distortion;
-                                    save_config(&config);
-                                }
-                                2 => {
-                                    if (input.right || input.confirm) && glass_intensity < 100 {
-                                        glass_intensity = (glass_intensity + 5).min(100);
-                                    }
-                                    if input.left {
-                                        glass_intensity = glass_intensity.saturating_sub(5);
-                                    }
-                                    config.glass_intensity = glass_intensity;
-                                    ca_table = build_ca_table(SCREEN_W, SCREEN_H, glass_intensity);
-                                    ghost_alpha_table = build_ghost_alpha_table(glass_intensity);
-                                    save_config(&config);
-                                    *value_flash = 8;
-                                }
-                                3 => {
-                                    if (input.right || input.confirm) && audio_volume < 100 {
-                                        audio_volume = (audio_volume + 5).min(100);
-                                    }
-                                    if input.left {
-                                        audio_volume = audio_volume.saturating_sub(5);
-                                    }
-                                    config.audio_volume = audio_volume;
-                                    save_config(&config);
-                                    *value_flash = 8;
-                                }
-                                4 => {
-                                    // Toggle region
-                                    if config.region == "pal" {
-                                        config.region = "ntsc".to_string();
-                                    } else {
-                                        config.region = "pal".to_string();
-                                    }
-                                    save_config(&config);
-                                }
-                                5 => {
-                                    // Open CRT settings
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Confirm,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                    menu.submenu = Some(SubMenu::CrtSettings {
-                                        selected: 0,
-                                        tables_dirty: false,
-                                        value_flash: 0,
-                                    });
-                                    menu.cursor_timer = 0;
-                                    menu.cursor_visible = true;
-                                    menu.transition_timer = 6;
-                                    menu.transition_out = false;
-                                    skip_confirm_sound = true;
-                                }
-                                6 => {
-                                    // Open input settings
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Confirm,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                    menu.submenu =
-                                        Some(SubMenu::InputSettings(InputSettingsState {
-                                            tab: 0,
-                                            selected: 0,
-                                            waiting_for_input: false,
-                                            bindings: config.input_bindings.clone(),
-                                            conflict_message: None,
-                                            conflict_timer: 0,
-                                        }));
-                                    menu.cursor_timer = 0;
-                                    menu.cursor_visible = true;
-                                    menu.transition_timer = 6;
-                                    menu.transition_out = false;
-                                    skip_confirm_sound = true;
-                                }
-                                7 => {
-                                    // Toggle check for updates
-                                    config.check_for_updates = !config.check_for_updates;
-                                    save_config(&config);
-                                }
-                                8 => {
-                                    // Open ROM library management
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Confirm,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                    menu.submenu =
-                                        Some(SubMenu::RomLibrary(RomLibraryState::new(0)));
-                                    menu.cursor_timer = 0;
-                                    menu.cursor_visible = true;
-                                    menu.transition_timer = 6;
-                                    menu.transition_out = false;
-                                    skip_confirm_sound = true;
-                                }
-                                _ => {}
-                            }
-                            if !skip_confirm_sound {
-                                play_menu_sound(
+                                ),
+                                PauseSoundEvent::Error => play_menu_sound(
                                     &mut producer,
-                                    if is_slider_adjust {
-                                        MenuSound::Adjust
-                                    } else {
-                                        MenuSound::Confirm
-                                    },
+                                    MenuSound::Error,
                                     actual_sample_rate,
                                     audio_volume as f32 / 100.0,
-                                );
+                                ),
                             }
                         }
-                        if input.back {
-                            play_menu_sound(
-                                &mut producer,
-                                MenuSound::Back,
-                                actual_sample_rate,
-                                audio_volume as f32 / 100.0,
-                            );
-                            menu.submenu = None;
-                            menu.cursor_timer = 0;
-                            menu.cursor_visible = true;
-                            menu.transition_timer = 6;
-                            menu.transition_out = false;
+                        match step {
+                            SubMenuStepResult::ToHome => {
+                                menu.submenu = None;
+                                menu.cursor_timer = 0;
+                                menu.cursor_visible = true;
+                                menu.transition_timer = 6;
+                                menu.transition_out = false;
+                            }
+                            SubMenuStepResult::ToSubMenu(sub) => {
+                                menu.submenu = Some(sub);
+                                menu.cursor_timer = 0;
+                                menu.cursor_visible = true;
+                                menu.transition_timer = 6;
+                                menu.transition_out = false;
+                            }
+                            SubMenuStepResult::Action(act) => action = Some(act),
+                            SubMenuStepResult::Stay => {}
                         }
                     }
                     Some(SubMenu::CrtSettings {
@@ -6879,198 +10034,70 @@ fn main() {
                         ref mut tables_dirty,
                         ref mut value_flash,
                     }) => {
-                        if input.up && *selected > 0 {
-                            *selected -= 1;
+                        let prev_sel = *selected;
+                        let mut crt_tables = CrtTableRefs {
+                            vignette_table: &mut vignette_table,
+                            sv_table: &mut sv_table,
+                            distortion_table: &mut distortion_table,
+                            mask_table: &mut mask_table,
+                            ca_table: &mut ca_table,
+                            ghost_alpha_table: &mut ghost_alpha_table,
+                        };
+                        let (step, sound, osd) = step_crt_settings_input(
+                            selected,
+                            tables_dirty,
+                            value_flash,
+                            &input,
+                            &mut config,
+                            None,
+                            true,
+                            &mut glass_intensity,
+                            &mut crt_tables,
+                        );
+                        if *selected != prev_sel {
                             menu.cursor_timer = 0;
                             menu.cursor_visible = true;
-                            if sound_cooldown == 0 {
-                                play_menu_sound(
+                        }
+                        if let Some((kind, value)) = osd {
+                            osd_type = kind;
+                            osd_value = value;
+                            osd_timer = 120;
+                        }
+                        if let Some(ev) = sound {
+                            match ev {
+                                PauseSoundEvent::Cursor => {
+                                    if sound_cooldown == 0 {
+                                        play_menu_sound(
+                                            &mut producer,
+                                            MenuSound::Cursor,
+                                            actual_sample_rate,
+                                            audio_volume as f32 / 100.0,
+                                        );
+                                        sound_cooldown = 3;
+                                    }
+                                }
+                                PauseSoundEvent::Confirm => play_menu_sound(
                                     &mut producer,
-                                    MenuSound::Cursor,
+                                    MenuSound::Adjust,
                                     actual_sample_rate,
                                     audio_volume as f32 / 100.0,
-                                );
-                                sound_cooldown = 3;
-                            }
-                        }
-                        if input.down && *selected < 8 {
-                            *selected += 1;
-                            menu.cursor_timer = 0;
-                            menu.cursor_visible = true;
-                            if sound_cooldown == 0 {
-                                play_menu_sound(
+                                ),
+                                PauseSoundEvent::Back => play_menu_sound(
                                     &mut producer,
-                                    MenuSound::Cursor,
+                                    MenuSound::Back,
                                     actual_sample_rate,
                                     audio_volume as f32 / 100.0,
-                                );
-                                sound_cooldown = 3;
+                                ),
+                                PauseSoundEvent::Error => play_menu_sound(
+                                    &mut producer,
+                                    MenuSound::Error,
+                                    actual_sample_rate,
+                                    audio_volume as f32 / 100.0,
+                                ),
                             }
                         }
-                        if input.left || input.right {
-                            let delta: i16 = if input.right { 5 } else { -5 };
-                            match *selected {
-                                0 => {
-                                    config.crt_config.scanline_intensity =
-                                        (config.crt_config.scanline_intensity as i16 + delta)
-                                            .clamp(0, 100)
-                                            as u8;
-                                    apply_scanline_intensity_change(
-                                        &mut sv_table,
-                                        &vignette_table,
-                                        config.crt_config.scanline_intensity,
-                                    );
-                                    *tables_dirty = true;
-                                }
-                                1 => {
-                                    config.crt_config.phosphor_warmth =
-                                        (config.crt_config.phosphor_warmth as i16 + delta)
-                                            .clamp(0, 100)
-                                            as u8;
-                                    *tables_dirty = true;
-                                }
-                                2 => {
-                                    config.crt_config.vignette_strength =
-                                        (config.crt_config.vignette_strength as i16 + delta)
-                                            .clamp(0, 100)
-                                            as u8;
-                                    apply_vignette_strength_change(
-                                        &mut sv_table,
-                                        &mut vignette_table,
-                                        config.crt_config.vignette_strength,
-                                        config.crt_config.scanline_intensity,
-                                    );
-                                    *tables_dirty = true;
-                                }
-                                3 => {
-                                    config.crt_config.blur_amount = (config.crt_config.blur_amount
-                                        as i16
-                                        + delta)
-                                        .clamp(0, 100)
-                                        as u8;
-                                    *tables_dirty = true;
-                                }
-                                4 => {
-                                    config.crt_config.curvature_strength =
-                                        (config.crt_config.curvature_strength as i16 + delta)
-                                            .clamp(0, 100)
-                                            as u8;
-                                    *tables_dirty = true;
-                                }
-                                5 => {
-                                    // Glass intensity (existing field)
-                                    glass_intensity =
-                                        (glass_intensity as i16 + delta).clamp(0, 100) as u8;
-                                    config.glass_intensity = glass_intensity;
-                                    ca_table = build_ca_table(SCREEN_W, SCREEN_H, glass_intensity);
-                                    ghost_alpha_table = build_ghost_alpha_table(glass_intensity);
-                                }
-                                6 => {
-                                    // Cycle mask mode
-                                    config.crt_config.mask_mode = match config.crt_config.mask_mode
-                                    {
-                                        CrtMaskMode::Off => {
-                                            if input.right {
-                                                CrtMaskMode::ShadowMask
-                                            } else {
-                                                CrtMaskMode::SlotMask
-                                            }
-                                        }
-                                        CrtMaskMode::ShadowMask => {
-                                            if input.right {
-                                                CrtMaskMode::ApertureGrille
-                                            } else {
-                                                CrtMaskMode::Off
-                                            }
-                                        }
-                                        CrtMaskMode::ApertureGrille => {
-                                            if input.right {
-                                                CrtMaskMode::SlotMask
-                                            } else {
-                                                CrtMaskMode::ShadowMask
-                                            }
-                                        }
-                                        CrtMaskMode::SlotMask => {
-                                            if input.right {
-                                                CrtMaskMode::Off
-                                            } else {
-                                                CrtMaskMode::ApertureGrille
-                                            }
-                                        }
-                                    };
-                                    mask_table = build_mask_table(
-                                        &config.crt_config.mask_mode,
-                                        config.crt_config.mask_intensity,
-                                    );
-                                    *tables_dirty = true;
-                                }
-                                7 => {
-                                    config.crt_config.mask_intensity =
-                                        (config.crt_config.mask_intensity as i16 + delta)
-                                            .clamp(0, 100)
-                                            as u8;
-                                    mask_table = build_mask_table(
-                                        &config.crt_config.mask_mode,
-                                        config.crt_config.mask_intensity,
-                                    );
-                                    *tables_dirty = true;
-                                }
-                                8 => {
-                                    config.crt_config.brightness = (config.crt_config.brightness
-                                        as i16
-                                        + delta)
-                                        .clamp(-50, 50)
-                                        as i8;
-                                    osd_type = OsdType::Brightness;
-                                    osd_value = config.crt_config.brightness as i32;
-                                    osd_timer = 120;
-                                }
-                                9 => {
-                                    config.crt_config.contrast =
-                                        (config.crt_config.contrast as i16 + delta).clamp(-50, 50)
-                                            as i8;
-                                    osd_type = OsdType::Contrast;
-                                    osd_value = config.crt_config.contrast as i32;
-                                    osd_timer = 120;
-                                }
-                                _ => {}
-                            }
-                            play_menu_sound(
-                                &mut producer,
-                                MenuSound::Adjust,
-                                actual_sample_rate,
-                                audio_volume as f32 / 100.0,
-                            );
-                            save_config(&config);
-                            *value_flash = 8;
-                        }
-                        if input.confirm && *selected == 8 {
-                            // BACK
-                            input_back_crt = true;
-                        }
-                        if input.back || input_back_crt {
-                            if *tables_dirty {
-                                vignette_table = build_vignette_table_with_strength(
-                                    config.crt_config.vignette_strength,
-                                );
-                                distortion_table = build_distortion_table_with_curvature(
-                                    config.crt_config.curvature_strength,
-                                );
-                                sv_table = build_sv_table(
-                                    &vignette_table,
-                                    config.crt_config.scanline_intensity,
-                                );
-                            }
-                            play_menu_sound(
-                                &mut producer,
-                                MenuSound::Back,
-                                actual_sample_rate,
-                                audio_volume as f32 / 100.0,
-                            );
-                            menu.submenu = Some(SubMenu::Settings {
-                                selected: 5,
-                                value_flash: 0,
-                            });
+                        if let SubMenuStepResult::ToSubMenu(sub) = step {
+                            menu.submenu = Some(sub);
                             menu.cursor_timer = 0;
                             menu.cursor_visible = true;
                             menu.transition_timer = 6;
@@ -7635,146 +10662,66 @@ fn main() {
                                 );
                             }
                         } else {
-                            // Normal navigation mode
-                            let max_items = if state.tab < 2 { 9 } else { 6 }; // 10 keyboard items (0-9), 7 controller items (0-6, including deadzone)
-
-                            if input.up && state.selected > 0 {
-                                state.selected -= 1;
-                                menu.cursor_timer = 0;
-                                menu.cursor_visible = true;
-                                if sound_cooldown == 0 {
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Cursor,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                    sound_cooldown = 3;
-                                }
-                            }
-                            if input.down && state.selected < max_items {
-                                state.selected += 1;
-                                menu.cursor_timer = 0;
-                                menu.cursor_visible = true;
-                                if sound_cooldown == 0 {
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Cursor,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                    sound_cooldown = 3;
-                                }
-                            }
-
-                            // Tab switching (skip when deadzone row is active on controller tabs)
-                            let deadzone_active = state.tab >= 2 && state.selected == 6;
-                            if input.left && state.tab > 0 && !deadzone_active {
-                                state.tab -= 1;
-                                state.selected = 0;
-                                menu.cursor_timer = 0;
-                                menu.cursor_visible = true;
-                                if sound_cooldown == 0 {
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Cursor,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                    sound_cooldown = 3;
-                                }
-                            }
-                            if input.right && state.tab < 3 && !deadzone_active {
-                                state.tab += 1;
-                                state.selected = 0;
-                                menu.cursor_timer = 0;
-                                menu.cursor_visible = true;
-                                if sound_cooldown == 0 {
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Cursor,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                    sound_cooldown = 3;
-                                }
-                            }
-
-                            // Handle Tab key for switching tabs
+                            let mut nav_input = input.clone();
                             if window.is_key_pressed(Key::Tab, KeyRepeat::No) {
-                                state.tab = (state.tab + 1) % 4;
-                                state.selected = 0;
+                                nav_input.select = true;
+                            }
+                            let prev_selected = state.selected;
+                            let prev_tab = state.tab;
+                            let (outcome, sound) =
+                                step_input_settings_nav(state, &nav_input, &mut config, None, true);
+                            if state.selected != prev_selected || state.tab != prev_tab {
                                 menu.cursor_timer = 0;
                                 menu.cursor_visible = true;
-                                if sound_cooldown == 0 {
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Cursor,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                    sound_cooldown = 3;
-                                }
                             }
-
-                            if input.confirm {
-                                // Start rebinding process
-                                if state.tab >= 2 && state.selected == 6 {
-                                    // Special case for deadzone - adjust with left/right instead of rebinding
-                                } else {
-                                    state.waiting_for_input = true;
-                                    play_menu_sound(
+                            if let Some(ev) = sound {
+                                match ev {
+                                    PauseSoundEvent::Cursor => {
+                                        if sound_cooldown == 0 {
+                                            play_menu_sound(
+                                                &mut producer,
+                                                MenuSound::Cursor,
+                                                actual_sample_rate,
+                                                audio_volume as f32 / 100.0,
+                                            );
+                                            sound_cooldown = 3;
+                                        }
+                                    }
+                                    PauseSoundEvent::Confirm => play_menu_sound(
                                         &mut producer,
                                         MenuSound::Confirm,
                                         actual_sample_rate,
                                         audio_volume as f32 / 100.0,
-                                    );
-                                }
-                            }
-
-                            // Handle deadzone adjustment for controller tabs
-                            if state.tab >= 2 && state.selected == 6 && (input.left || input.right)
-                            {
-                                let deadzone = if state.tab == 2 {
-                                    &mut state.bindings.controller_p1.deadzone
-                                } else {
-                                    &mut state.bindings.controller_p2.deadzone
-                                };
-                                if input.left {
-                                    *deadzone = (*deadzone - 0.05).max(0.10);
-                                }
-                                if input.right {
-                                    *deadzone = (*deadzone + 0.05).min(0.80);
-                                }
-                                if sound_cooldown == 0 {
-                                    play_menu_sound(
+                                    ),
+                                    PauseSoundEvent::Back => play_menu_sound(
                                         &mut producer,
-                                        MenuSound::Cursor,
+                                        MenuSound::Back,
                                         actual_sample_rate,
                                         audio_volume as f32 / 100.0,
-                                    );
-                                    sound_cooldown = 3;
+                                    ),
+                                    PauseSoundEvent::Error => play_menu_sound(
+                                        &mut producer,
+                                        MenuSound::Error,
+                                        actual_sample_rate,
+                                        audio_volume as f32 / 100.0,
+                                    ),
                                 }
                             }
-
-                            if input.back {
-                                // Save and go back
-                                config.input_bindings = state.bindings.clone();
-                                save_config(&config);
-                                play_menu_sound(
-                                    &mut producer,
-                                    MenuSound::Back,
-                                    actual_sample_rate,
-                                    audio_volume as f32 / 100.0,
-                                );
-                                menu.submenu = Some(SubMenu::Settings {
-                                    selected: 4,
-                                    value_flash: 0,
-                                }); // Return to settings, INPUT SETTINGS selected
-                                menu.cursor_timer = 0;
-                                menu.cursor_visible = true;
-                                menu.transition_timer = 6;
-                                menu.transition_out = false;
+                            match outcome {
+                                InputSettingsStepOutcome::Stay => {}
+                                InputSettingsStepOutcome::StartRebind => {
+                                    state.waiting_for_input = true;
+                                }
+                                InputSettingsStepOutcome::ExitToSettings => {
+                                    menu.submenu = Some(SubMenu::Settings {
+                                        selected: 6,
+                                        value_flash: 0,
+                                    });
+                                    menu.cursor_timer = 0;
+                                    menu.cursor_visible = true;
+                                    menu.transition_timer = 6;
+                                    menu.transition_out = false;
+                                }
                             }
                         }
                     }
@@ -7991,165 +10938,78 @@ fn main() {
                         ref mut browser,
                         return_to,
                     }) => {
-                        // Update error timer
                         if browser.error_timer > 0 {
                             browser.error_timer -= 1;
                             if browser.error_timer == 0 {
                                 browser.error_message = None;
                             }
                         }
-
-                        let count = browser.entries.len();
-                        if count > 0 {
-                            if input.up && browser.selected > 0 {
-                                browser.selected -= 1;
-                                menu.cursor_timer = 0;
-                                menu.cursor_visible = true;
-                                if sound_cooldown == 0 {
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Cursor,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                    sound_cooldown = 3;
-                                }
-                                if browser.selected < browser.scroll_offset {
-                                    browser.scroll_offset = browser.selected;
-                                }
-                            }
-                            if input.down && browser.selected < count - 1 {
-                                browser.selected += 1;
-                                menu.cursor_timer = 0;
-                                menu.cursor_visible = true;
-                                if sound_cooldown == 0 {
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Cursor,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                    sound_cooldown = 3;
-                                }
-                                if browser.selected >= browser.scroll_offset + 14 {
-                                    browser.scroll_offset = browser.selected.saturating_sub(13);
-                                }
-                            }
-                            if input.confirm {
-                                let entry_is_dir = browser.entries[browser.selected].is_dir;
-                                let entry_path =
-                                    browser.entries[browser.selected].full_path.clone();
-                                if entry_is_dir {
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Confirm,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                    browser.navigate_to(&entry_path);
-                                    menu.cursor_timer = 0;
-                                    menu.cursor_visible = true;
-                                }
-                                // Files are not selectable in folder setup mode
-                            }
+                        let prev_selected = browser.selected;
+                        let prev_dir = browser.current_dir.clone();
+                        let (step, sound) = step_folder_setup_input(
+                            browser,
+                            return_to,
+                            &input,
+                            &mut config,
+                            None,
+                            true,
+                            &romdb,
+                            Some(&mut discovery_worker),
+                        );
+                        if browser.selected != prev_selected || browser.current_dir != prev_dir {
+                            menu.cursor_timer = 0;
+                            menu.cursor_visible = true;
                         }
-
-                        // Determine transition action (extract data before releasing borrow)
-                        let mut folder_action: u8 = 0; // 0=none, 1=select folder, 2=back
-                        let mut selected_dir = String::new();
-
-                        if input.select {
-                            selected_dir = browser.current_dir.to_string_lossy().to_string();
-                            folder_action = 1;
-                        } else if input.back || input.backspace {
-                            let parent = browser.current_dir.parent().map(|p| p.to_path_buf());
-                            if let Some(parent) = parent {
-                                if !parent.as_os_str().is_empty() {
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Back,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                    browser.navigate_to(&parent);
-                                    menu.cursor_timer = 0;
-                                    menu.cursor_visible = true;
-                                } else if !matches!(return_to, FolderSetupReturn::MainMenu) {
-                                    folder_action = 2;
-                                }
-                            } else if !matches!(return_to, FolderSetupReturn::MainMenu) {
-                                folder_action = 2;
-                            }
-                        }
-
-                        // Apply transitions (borrow released by match arm end via early extraction)
-                        let folder_return = return_to;
-                        if folder_action == 1 {
-                            let msg = match folder_return {
-                                FolderSetupReturn::MainMenu => {
-                                    config.rom_directory = Some(selected_dir);
-                                    save_config(&config);
-                                    String::new()
-                                }
-                                FolderSetupReturn::WatchFolder => {
-                                    let added = add_watch_directory_and_persist(
-                                        &mut config,
-                                        Path::new(&selected_dir),
-                                        None,
-                                        true,
-                                    );
-                                    if added {
-                                        discovery_worker.trigger_scan(&config);
-                                        "WATCH FOLDER ADDED".to_string()
-                                    } else {
-                                        "ALREADY WATCHED".to_string()
+                        if let Some(ev) = sound {
+                            match ev {
+                                PauseSoundEvent::Cursor => {
+                                    if sound_cooldown == 0 {
+                                        play_menu_sound(
+                                            &mut producer,
+                                            MenuSound::Cursor,
+                                            actual_sample_rate,
+                                            audio_volume as f32 / 100.0,
+                                        );
+                                        sound_cooldown = 3;
                                     }
                                 }
-                                FolderSetupReturn::RomLibrary => {
-                                    config.rom_directory = Some(selected_dir);
-                                    save_config(&config);
-                                    "ACTIVE FOLDER UPDATED".to_string()
-                                }
-                            };
-                            play_menu_sound(
-                                &mut producer,
-                                MenuSound::Confirm,
-                                actual_sample_rate,
-                                audio_volume as f32 / 100.0,
-                            );
-                            menu.submenu = match folder_return {
-                                FolderSetupReturn::MainMenu => None,
-                                FolderSetupReturn::WatchFolder => {
-                                    Some(SubMenu::RomLibrary(RomLibraryState::with_status(2, msg)))
-                                }
-                                FolderSetupReturn::RomLibrary => {
-                                    Some(SubMenu::RomLibrary(RomLibraryState::with_status(8, msg)))
-                                }
-                            };
-                            menu.cursor_timer = 0;
-                            menu.cursor_visible = true;
-                            menu.transition_timer = 6;
-                            menu.transition_out = false;
-                        } else if folder_action == 2 {
-                            play_menu_sound(
-                                &mut producer,
-                                MenuSound::Back,
-                                actual_sample_rate,
-                                audio_volume as f32 / 100.0,
-                            );
-                            menu.submenu = match folder_return {
-                                FolderSetupReturn::MainMenu => None,
-                                FolderSetupReturn::WatchFolder => {
-                                    Some(SubMenu::RomLibrary(RomLibraryState::new(2)))
-                                }
-                                FolderSetupReturn::RomLibrary => {
-                                    Some(SubMenu::RomLibrary(RomLibraryState::new(8)))
-                                }
-                            };
-                            menu.cursor_timer = 0;
-                            menu.cursor_visible = true;
-                            menu.transition_timer = 6;
-                            menu.transition_out = false;
+                                PauseSoundEvent::Confirm => play_menu_sound(
+                                    &mut producer,
+                                    MenuSound::Confirm,
+                                    actual_sample_rate,
+                                    audio_volume as f32 / 100.0,
+                                ),
+                                PauseSoundEvent::Back => play_menu_sound(
+                                    &mut producer,
+                                    MenuSound::Back,
+                                    actual_sample_rate,
+                                    audio_volume as f32 / 100.0,
+                                ),
+                                PauseSoundEvent::Error => play_menu_sound(
+                                    &mut producer,
+                                    MenuSound::Error,
+                                    actual_sample_rate,
+                                    audio_volume as f32 / 100.0,
+                                ),
+                            }
+                        }
+                        match step {
+                            SubMenuStepResult::ToHome => {
+                                menu.submenu = None;
+                                menu.cursor_timer = 0;
+                                menu.cursor_visible = true;
+                                menu.transition_timer = 6;
+                                menu.transition_out = false;
+                            }
+                            SubMenuStepResult::ToSubMenu(sub) => {
+                                menu.submenu = Some(sub);
+                                menu.cursor_timer = 0;
+                                menu.cursor_visible = true;
+                                menu.transition_timer = 6;
+                                menu.transition_out = false;
+                            }
+                            SubMenuStepResult::Action(act) => action = Some(act),
+                            SubMenuStepResult::Stay => {}
                         }
                     }
                 }
@@ -8298,9 +11158,11 @@ fn main() {
                                         achievement_engine =
                                             AchievementEngine::load_for_rom(&rom_md5);
                                         let rom_sha = sha256(&rom_data);
+                                        rom_sha256 = rom_sha;
                                         recorder = InputRecording::new(rom_sha);
                                         current_rom_name = game_name;
                                         current_rom_path = path_str.clone();
+                                        game_ui.reset_for_eject();
                                         // Load persisted Game Genie cheats for this ROM
                                         if let Some(ref mut bus) = game_bus {
                                             bus.cheats = load_cheats(&current_rom_name);
@@ -8667,27 +11529,23 @@ fn main() {
                 }
 
                 if let Some(menu_state) = exit_game_for_menu {
-                    netplay.disconnect();
-                    script_engine = None;
-                    if let Some(ref bus) = game_bus {
-                        auto_save_sram(bus, &config);
-                    }
-                    game_bus = None;
-                    game_cpu = None;
-                    paused = false;
-                    quick_overlay = false;
-                    cheats_submenu = false;
-                    cheat_input_mode = false;
-                    cheat_input_buffer.clear();
-                    netplay_submenu = false;
-                    netplay_ip_editing = false;
-                    netplay_editing_port = false;
-                    achievement_submenu = false;
-                    controls_submenu = false;
-                    show_help = false;
-                    quit_hold_frames = 0;
-                    achievement_engine = AchievementEngine::new();
-                    recorder = InputRecording::new([0u8; 32]);
+                    let _ = eject_game_to_metaos(
+                        &mut game_bus,
+                        &mut game_cpu,
+                        &config,
+                        &mut favorites_valid,
+                        &mut recents_valid,
+                        &mut netplay,
+                        &mut script_engine,
+                        &mut game_ui,
+                        &mut repeat_tracker,
+                        &mut achievement_engine,
+                        &mut recorder,
+                        &mut rom_sha256,
+                        &mut current_rom_name,
+                        &mut current_rom_path,
+                        true,
+                    );
                     emulator_state = EmulatorState::Menu(menu_state);
                     window_title = version_banner();
                     window.set_title(&window_title);
@@ -8695,20 +11553,28 @@ fn main() {
                 }
 
                 if let (Some(ref mut bus), Some(ref mut cpu)) = (&mut game_bus, &mut game_cpu) {
+                    let saves_dir = save_state_dir();
+                    let mut toggled_help_via_menu = false;
+
                     for act in &frame_actions {
                         match act {
                             DesktopMenuAction::TogglePause => {
-                                paused = !paused;
-                                pause_selected = 0;
-                                quick_overlay = false;
-                                overlay_message =
-                                    Some(if paused { "PAUSED" } else { "RESUMED" }.to_string());
+                                if game_ui.paused {
+                                    game_ui.paused = false;
+                                    game_ui.submenu = PauseSubMenu::None;
+                                    game_ui.quick_overlay = false;
+                                    overlay_message = Some("RESUMED".to_string());
+                                } else {
+                                    game_ui.open_pause(&config, &saves_dir, &current_rom_path);
+                                    overlay_message = Some("PAUSED".to_string());
+                                }
                                 overlay_timer = 45;
                             }
                             DesktopMenuAction::ResetCartridge => {
                                 cpu.reset(bus);
-                                paused = false;
-                                quick_overlay = false;
+                                game_ui.paused = false;
+                                game_ui.submenu = PauseSubMenu::None;
+                                game_ui.quick_overlay = false;
                                 overlay_message = Some("GAME RESET".to_string());
                                 overlay_timer = 90;
                             }
@@ -8721,446 +11587,143 @@ fn main() {
                                 overlay_timer = 90;
                             }
                             DesktopMenuAction::ToggleHelp => {
-                                show_help = !show_help;
+                                if game_ui.paused {
+                                    if matches!(game_ui.submenu, PauseSubMenu::Controls) {
+                                        game_ui.submenu = PauseSubMenu::None;
+                                    } else {
+                                        game_ui.submenu = PauseSubMenu::Controls;
+                                    }
+                                } else {
+                                    game_ui.show_help = !game_ui.show_help;
+                                    toggled_help_via_menu = game_ui.show_help;
+                                }
                             }
                             _ => {}
                         }
                     }
+
                     // Handle pause menu input
-                    if paused && cheats_submenu {
-                        // Cheats submenu input handling
-                        if cheat_input_mode {
-                            // Text input for new Game Genie code
-                            for key in &window.get_keys_pressed(KeyRepeat::Yes) {
-                                match key {
-                                    Key::A => cheat_input_buffer.push('A'),
-                                    Key::E => cheat_input_buffer.push('E'),
-                                    Key::G => cheat_input_buffer.push('G'),
-                                    Key::I => cheat_input_buffer.push('I'),
-                                    Key::K => cheat_input_buffer.push('K'),
-                                    Key::L => cheat_input_buffer.push('L'),
-                                    Key::N => cheat_input_buffer.push('N'),
-                                    Key::O => cheat_input_buffer.push('O'),
-                                    Key::P => cheat_input_buffer.push('P'),
-                                    Key::S => cheat_input_buffer.push('S'),
-                                    Key::T => cheat_input_buffer.push('T'),
-                                    Key::U => cheat_input_buffer.push('U'),
-                                    Key::V => cheat_input_buffer.push('V'),
-                                    Key::X => cheat_input_buffer.push('X'),
-                                    Key::Y => cheat_input_buffer.push('Y'),
-                                    Key::Z => cheat_input_buffer.push('Z'),
-                                    Key::Backspace => {
-                                        cheat_input_buffer.pop();
-                                    }
-                                    Key::Enter => {
-                                        if cheat_input_buffer.len() == 6
-                                            || cheat_input_buffer.len() == 8
-                                        {
-                                            if let Some(code) = oxidenes::bus::GameGenieCode::decode(
-                                                &cheat_input_buffer,
-                                            ) {
-                                                bus.cheats.push(code);
-                                                bus.update_cheats_cache();
-                                                save_cheats(&current_rom_name, &bus.cheats);
-                                                cheat_message =
-                                                    Some(format!("ADDED: {}", cheat_input_buffer));
-                                                cheat_message_timer = 120;
-                                                cheat_input_mode = false;
-                                            } else {
-                                                cheat_message = Some("INVALID CODE".to_string());
-                                                cheat_message_timer = 90;
-                                            }
-                                        } else {
-                                            cheat_message = Some("NEED 6 OR 8 CHARS".to_string());
-                                            cheat_message_timer = 90;
-                                        }
-                                        cheat_input_buffer.clear();
-                                    }
-                                    Key::Escape => {
-                                        cheat_input_mode = false;
-                                        cheat_input_buffer.clear();
-                                    }
-                                    _ => {}
-                                }
-                            }
+                    if game_ui.paused {
+                        let input_ctx = game_ui.input_context();
+                        let text_keys = if matches!(input_ctx, MenuInputContext::TextEntry) {
+                            window.get_keys_pressed(KeyRepeat::Yes)
                         } else {
-                            let input = poll_menu_input(
-                                &window,
-                                &mut gilrs,
-                                &mut repeat_tracker,
-                                config.input_bindings.controller_p1.deadzone,
-                                &mut stick_state_menu,
-                            );
-                            // Items: each cheat (toggle), then ADD CODE, CLEAR ALL
-                            let item_count = bus.cheats.len() + 2;
-                            if input.up && cheats_selected > 0 {
-                                cheats_selected -= 1;
-                                if sound_cooldown == 0 {
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Cursor,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                    sound_cooldown = 3;
-                                }
-                            }
-                            if input.down && cheats_selected < item_count - 1 {
-                                cheats_selected += 1;
-                                if sound_cooldown == 0 {
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Cursor,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                    sound_cooldown = 3;
-                                }
-                            }
-                            if input.confirm {
-                                if cheats_selected < bus.cheats.len() {
-                                    // Toggle cheat on/off
-                                    bus.cheats[cheats_selected].enabled =
-                                        !bus.cheats[cheats_selected].enabled;
-                                    bus.update_cheats_cache();
-                                    save_cheats(&current_rom_name, &bus.cheats);
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Cursor,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                } else if cheats_selected == bus.cheats.len() {
-                                    // ADD CODE
-                                    cheat_input_mode = true;
-                                    cheat_input_buffer.clear();
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Confirm,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                } else {
-                                    // CLEAR ALL
-                                    bus.cheats.clear();
-                                    bus.update_cheats_cache();
-                                    save_cheats(&current_rom_name, &bus.cheats);
-                                    cheats_selected = 0;
-                                    cheat_message = Some("ALL CHEATS CLEARED".to_string());
-                                    cheat_message_timer = 90;
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Confirm,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                }
-                            }
-                            if input.backspace && cheats_selected < bus.cheats.len() {
-                                // Delete individual cheat with Backspace
-                                bus.cheats.remove(cheats_selected);
-                                bus.update_cheats_cache();
-                                save_cheats(&current_rom_name, &bus.cheats);
-                                if cheats_selected >= bus.cheats.len() + 2 {
-                                    cheats_selected = (bus.cheats.len() + 1).max(0);
-                                }
-                                play_menu_sound(
-                                    &mut producer,
-                                    MenuSound::Confirm,
-                                    actual_sample_rate,
-                                    audio_volume as f32 / 100.0,
-                                );
-                            }
-                            if input.back {
-                                cheats_submenu = false;
-                                cheat_input_mode = false;
-                                play_menu_sound(
-                                    &mut producer,
-                                    MenuSound::Back,
-                                    actual_sample_rate,
-                                    audio_volume as f32 / 100.0,
-                                );
-                            }
-                        }
-                    } else if paused && controls_submenu {
-                        // Controls reference page input handling
-                        let input = poll_menu_input(
+                            Vec::new()
+                        };
+                        let mut input = poll_menu_input(
                             &window,
                             &mut gilrs,
                             &mut repeat_tracker,
-                            config.input_bindings.controller_p1.deadzone,
+                            &config.input_bindings,
+                            input_ctx,
                             &mut stick_state_menu,
                         );
-                        if input.back {
-                            controls_submenu = false;
-                            play_menu_sound(
-                                &mut producer,
-                                MenuSound::Back,
-                                actual_sample_rate,
-                                audio_volume as f32 / 100.0,
-                            );
-                        }
-                    } else if paused && achievement_submenu {
-                        // Achievement submenu input handling
-                        let input = poll_menu_input(
-                            &window,
-                            &mut gilrs,
-                            &mut repeat_tracker,
-                            config.input_bindings.controller_p1.deadzone,
-                            &mut stick_state_menu,
+                        let mouse_input = apply_pause_mouse_interaction(
+                            &mut game_ui,
+                            bus.cheats.len(),
+                            mouse_nes_pos,
+                            hover_moved,
+                            mouse_left_click,
+                            mouse_right_click,
                         );
-                        if input.back {
-                            achievement_submenu = false;
-                            play_menu_sound(
-                                &mut producer,
-                                MenuSound::Back,
-                                actual_sample_rate,
-                                audio_volume as f32 / 100.0,
-                            );
+                        input.merge(&mouse_input);
+                        if let Some(ref panel_mi) = tv_panel_nav {
+                            input.merge(panel_mi);
                         }
-                    } else if paused && netplay_submenu {
-                        // Netplay submenu input handling
-                        if netplay_editing_port {
-                            // Port text input mode
-                            for key in &window.get_keys_pressed(KeyRepeat::Yes) {
-                                match key {
-                                    Key::Key0 | Key::NumPad0 => {
-                                        if netplay_port_input.len() < 5 {
-                                            netplay_port_input.push('0');
-                                        }
-                                    }
-                                    Key::Key1 | Key::NumPad1 => {
-                                        if netplay_port_input.len() < 5 {
-                                            netplay_port_input.push('1');
-                                        }
-                                    }
-                                    Key::Key2 | Key::NumPad2 => {
-                                        if netplay_port_input.len() < 5 {
-                                            netplay_port_input.push('2');
-                                        }
-                                    }
-                                    Key::Key3 | Key::NumPad3 => {
-                                        if netplay_port_input.len() < 5 {
-                                            netplay_port_input.push('3');
-                                        }
-                                    }
-                                    Key::Key4 | Key::NumPad4 => {
-                                        if netplay_port_input.len() < 5 {
-                                            netplay_port_input.push('4');
-                                        }
-                                    }
-                                    Key::Key5 | Key::NumPad5 => {
-                                        if netplay_port_input.len() < 5 {
-                                            netplay_port_input.push('5');
-                                        }
-                                    }
-                                    Key::Key6 | Key::NumPad6 => {
-                                        if netplay_port_input.len() < 5 {
-                                            netplay_port_input.push('6');
-                                        }
-                                    }
-                                    Key::Key7 | Key::NumPad7 => {
-                                        if netplay_port_input.len() < 5 {
-                                            netplay_port_input.push('7');
-                                        }
-                                    }
-                                    Key::Key8 | Key::NumPad8 => {
-                                        if netplay_port_input.len() < 5 {
-                                            netplay_port_input.push('8');
-                                        }
-                                    }
-                                    Key::Key9 | Key::NumPad9 => {
-                                        if netplay_port_input.len() < 5 {
-                                            netplay_port_input.push('9');
-                                        }
-                                    }
-                                    Key::Backspace => {
-                                        netplay_port_input.pop();
-                                    }
-                                    Key::Enter => {
-                                        if let Ok(p) = netplay_port_input.parse::<u16>() {
-                                            netplay.port = p;
-                                            // Sync port in join address
-                                            if let Some(colon_pos) = netplay_ip_input.rfind(':') {
-                                                netplay_ip_input = format!(
-                                                    "{}:{}",
-                                                    &netplay_ip_input[..colon_pos],
-                                                    p
-                                                );
-                                            } else {
-                                                netplay_ip_input =
-                                                    format!("{}:{}", netplay_ip_input, p);
-                                            }
-                                        } else {
-                                            // Invalid port, restore from current
-                                            netplay_port_input = format!("{}", netplay.port);
-                                        }
-                                        netplay_editing_port = false;
-                                    }
-                                    Key::Escape => {
-                                        netplay_port_input = format!("{}", netplay.port);
-                                        netplay_editing_port = false;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        } else if netplay_ip_editing {
-                            // IP address text input mode
-                            for key in &window.get_keys_pressed(KeyRepeat::Yes) {
-                                match key {
-                                    Key::Key0 | Key::NumPad0 => netplay_ip_input.push('0'),
-                                    Key::Key1 | Key::NumPad1 => netplay_ip_input.push('1'),
-                                    Key::Key2 | Key::NumPad2 => netplay_ip_input.push('2'),
-                                    Key::Key3 | Key::NumPad3 => netplay_ip_input.push('3'),
-                                    Key::Key4 | Key::NumPad4 => netplay_ip_input.push('4'),
-                                    Key::Key5 | Key::NumPad5 => netplay_ip_input.push('5'),
-                                    Key::Key6 | Key::NumPad6 => netplay_ip_input.push('6'),
-                                    Key::Key7 | Key::NumPad7 => netplay_ip_input.push('7'),
-                                    Key::Key8 | Key::NumPad8 => netplay_ip_input.push('8'),
-                                    Key::Key9 | Key::NumPad9 => netplay_ip_input.push('9'),
-                                    Key::Period | Key::NumPadDot => netplay_ip_input.push('.'),
-                                    Key::Semicolon => netplay_ip_input.push(':'), // shift+; = : on most layouts
-                                    Key::Backspace => {
-                                        netplay_ip_input.pop();
-                                    }
-                                    Key::Enter => {
-                                        match netplay.join(&netplay_ip_input) {
-                                            Ok(()) => {
-                                                overlay_message = Some("CONNECTING...".to_string());
-                                                overlay_timer = 120;
-                                                netplay_submenu = false;
-                                                paused = false;
-                                            }
-                                            Err(e) => {
-                                                overlay_message = Some(format!("FAILED: {}", e));
-                                                overlay_timer = 120;
-                                            }
-                                        }
-                                        netplay_ip_editing = false;
-                                    }
-                                    Key::Escape => {
-                                        netplay_ip_editing = false;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        } else {
-                            let input = poll_menu_input(
-                                &window,
-                                &mut gilrs,
-                                &mut repeat_tracker,
-                                config.input_bindings.controller_p1.deadzone,
-                                &mut stick_state_menu,
-                            );
-                            if input.up && netplay_selected > 0 {
-                                netplay_selected -= 1;
-                                if sound_cooldown == 0 {
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Cursor,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                    sound_cooldown = 3;
-                                }
-                            }
-                            if input.down && netplay_selected < 4 {
-                                netplay_selected += 1;
-                                if sound_cooldown == 0 {
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Cursor,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                    sound_cooldown = 3;
-                                }
-                            }
-                            if input.confirm {
-                                match netplay_selected {
-                                    0 => {
-                                        // Port
-                                        netplay_editing_port = true;
-                                        play_menu_sound(
-                                            &mut producer,
-                                            MenuSound::Confirm,
-                                            actual_sample_rate,
-                                            audio_volume as f32 / 100.0,
-                                        );
-                                    }
-                                    1 => {
-                                        // Host
-                                        if let Ok(p) = netplay_port_input.parse::<u16>() {
-                                            netplay.port = p;
-                                            match netplay.host() {
-                                                Ok(()) => {
-                                                    overlay_message = Some(format!(
-                                                        "HOSTING ON PORT {}",
-                                                        netplay.port
-                                                    ));
-                                                    overlay_timer = 120;
-                                                    netplay_submenu = false;
-                                                    paused = false;
-                                                }
-                                                Err(e) => {
-                                                    overlay_message =
-                                                        Some(format!("HOST FAILED: {}", e));
-                                                    overlay_timer = 120;
-                                                }
-                                            }
-                                        } else {
-                                            overlay_message = Some("INVALID PORT".to_string());
-                                            overlay_timer = 120;
-                                        }
-                                        play_menu_sound(
-                                            &mut producer,
-                                            MenuSound::Confirm,
-                                            actual_sample_rate,
-                                            audio_volume as f32 / 100.0,
-                                        );
-                                    }
-                                    2 => {
-                                        // Join
-                                        netplay_ip_editing = true;
-                                        play_menu_sound(
-                                            &mut producer,
-                                            MenuSound::Confirm,
-                                            actual_sample_rate,
-                                            audio_volume as f32 / 100.0,
-                                        );
-                                    }
-                                    3 => {
-                                        // Disconnect
-                                        netplay.disconnect();
-                                        overlay_message = Some("NETPLAY DISCONNECTED".to_string());
-                                        overlay_timer = 90;
-                                        netplay_submenu = false;
-                                        play_menu_sound(
-                                            &mut producer,
-                                            MenuSound::Confirm,
-                                            actual_sample_rate,
-                                            audio_volume as f32 / 100.0,
-                                        );
-                                    }
-                                    4 => {
-                                        // Input delay toggle (cycle 1-5)
-                                        netplay.input_delay = if netplay.input_delay >= 5 {
-                                            1
-                                        } else {
-                                            netplay.input_delay + 1
-                                        };
+
+                        let step_res = step_pause_ui_interaction(
+                            &mut game_ui,
+                            &input,
+                            &text_keys,
+                            bus,
+                            cpu,
+                            &mut config,
+                            &mut favorites_valid,
+                            &mut recents_valid,
+                            &mut netplay,
+                            &mut script_engine,
+                            cli_opts.script_path.as_deref(),
+                            &mut recorder,
+                            &mut netplay_port_input,
+                            &mut netplay_ip_input,
+                            &current_rom_name,
+                            &current_rom_path,
+                            &saves_dir,
+                        );
+                        if let Some((msg, frames)) = step_res.overlay_message {
+                            overlay_message = Some(msg);
+                            overlay_timer = frames;
+                        }
+                        if let Some(ev) = step_res.sound {
+                            match ev {
+                                PauseSoundEvent::Cursor => {
+                                    if sound_cooldown == 0 {
                                         play_menu_sound(
                                             &mut producer,
                                             MenuSound::Cursor,
                                             actual_sample_rate,
                                             audio_volume as f32 / 100.0,
                                         );
+                                        sound_cooldown = 3;
                                     }
-                                    _ => {}
                                 }
+                                PauseSoundEvent::Confirm => play_menu_sound(
+                                    &mut producer,
+                                    MenuSound::Confirm,
+                                    actual_sample_rate,
+                                    audio_volume as f32 / 100.0,
+                                ),
+                                PauseSoundEvent::Back => play_menu_sound(
+                                    &mut producer,
+                                    MenuSound::Back,
+                                    actual_sample_rate,
+                                    audio_volume as f32 / 100.0,
+                                ),
+                                PauseSoundEvent::Error => play_menu_sound(
+                                    &mut producer,
+                                    MenuSound::Error,
+                                    actual_sample_rate,
+                                    audio_volume as f32 / 100.0,
+                                ),
                             }
-                            if input.back {
-                                netplay_submenu = false;
+                        }
+                        if step_res.eject_to_metaos {
+                            let menu = eject_game_to_metaos(
+                                &mut game_bus,
+                                &mut game_cpu,
+                                &config,
+                                &mut favorites_valid,
+                                &mut recents_valid,
+                                &mut netplay,
+                                &mut script_engine,
+                                &mut game_ui,
+                                &mut repeat_tracker,
+                                &mut achievement_engine,
+                                &mut recorder,
+                                &mut rom_sha256,
+                                &mut current_rom_name,
+                                &mut current_rom_path,
+                                step_res.save_sram_on_eject,
+                            );
+                            emulator_state = EmulatorState::Menu(menu);
+                            window_title = version_banner();
+                            window.set_title(&window_title);
+                            continue;
+                        }
+                    } else {
+                        let mut help_dismissed_this_frame = false;
+                        if game_ui.show_help && !toggled_help_via_menu {
+                            let keys_pressed = window.get_keys_pressed(KeyRepeat::No);
+                            let p1_b_key =
+                                minifb_key_from_binding_name(&config.input_bindings.keyboard_p1.b);
+                            if should_dismiss_help_overlay(
+                                &keys_pressed,
+                                p1_b_key,
+                                mouse_left_click,
+                                mouse_right_click,
+                            ) {
+                                game_ui.show_help = false;
+                                help_dismissed_this_frame = true;
                                 play_menu_sound(
                                     &mut producer,
                                     MenuSound::Back,
@@ -9169,451 +11732,8 @@ fn main() {
                                 );
                             }
                         }
-                    } else if paused {
-                        let input = poll_menu_input(
-                            &window,
-                            &mut gilrs,
-                            &mut repeat_tracker,
-                            config.input_bindings.controller_p1.deadzone,
-                            &mut stick_state_menu,
-                        );
-                        if input.up && pause_selected > 0 {
-                            pause_selected -= 1;
-                            if sound_cooldown == 0 {
-                                play_menu_sound(
-                                    &mut producer,
-                                    MenuSound::Cursor,
-                                    actual_sample_rate,
-                                    audio_volume as f32 / 100.0,
-                                );
-                                sound_cooldown = 3;
-                            }
-                        }
-                        if input.down && pause_selected < 13 {
-                            pause_selected += 1;
-                            if sound_cooldown == 0 {
-                                play_menu_sound(
-                                    &mut producer,
-                                    MenuSound::Cursor,
-                                    actual_sample_rate,
-                                    audio_volume as f32 / 100.0,
-                                );
-                                sound_cooldown = 3;
-                            }
-                        }
-                        // L/R cycles save slot when on Save or Load items
-                        if pause_selected == 1 || pause_selected == 2 {
-                            if input.left {
-                                current_save_slot = if current_save_slot == 1 {
-                                    5
-                                } else {
-                                    current_save_slot - 1
-                                };
-                                pause_save_label =
-                                    format!("SAVE STATE  (F5)  [SLOT {}]", current_save_slot);
-                                pause_load_label =
-                                    format!("LOAD STATE  (F9)  [SLOT {}]", current_save_slot);
-                                if sound_cooldown == 0 {
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Cursor,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                    sound_cooldown = 3;
-                                }
-                            }
-                            if input.right {
-                                current_save_slot = if current_save_slot == 5 {
-                                    1
-                                } else {
-                                    current_save_slot + 1
-                                };
-                                pause_save_label =
-                                    format!("SAVE STATE  (F5)  [SLOT {}]", current_save_slot);
-                                pause_load_label =
-                                    format!("LOAD STATE  (F9)  [SLOT {}]", current_save_slot);
-                                if sound_cooldown == 0 {
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Cursor,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                    sound_cooldown = 3;
-                                }
-                            }
-                        }
-                        if input.confirm {
-                            match pause_selected {
-                                0 => {
-                                    // Resume
-                                    paused = false;
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Confirm,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                }
-                                1 => {
-                                    // Save state
-                                    if save_state(bus, cpu, &config, current_save_slot) {
-                                        thumbnail_cache[(current_save_slot as usize)
-                                            .saturating_sub(1)
-                                            .min(3)] = load_thumbnail(&config, current_save_slot);
-                                        overlay_message = Some("STATE SAVED".to_string());
-                                        overlay_timer = 90;
-                                        paused = false;
-                                        play_menu_sound(
-                                            &mut producer,
-                                            MenuSound::Confirm,
-                                            actual_sample_rate,
-                                            audio_volume as f32 / 100.0,
-                                        );
-                                    } else {
-                                        overlay_message = Some("NO SRAM FOUND".to_string());
-                                        overlay_timer = 90;
-                                        play_menu_sound(
-                                            &mut producer,
-                                            MenuSound::Error,
-                                            actual_sample_rate,
-                                            audio_volume as f32 / 100.0,
-                                        );
-                                    }
-                                }
-                                2 => {
-                                    // Load state
-                                    if load_state(bus, cpu, &config, current_save_slot) {
-                                        overlay_message = Some("STATE LOADED".to_string());
-                                        overlay_timer = 90;
-                                        paused = false;
-                                        play_menu_sound(
-                                            &mut producer,
-                                            MenuSound::Confirm,
-                                            actual_sample_rate,
-                                            audio_volume as f32 / 100.0,
-                                        );
-                                    } else {
-                                        overlay_message = Some("NO SAVE FOUND".to_string());
-                                        overlay_timer = 90;
-                                        play_menu_sound(
-                                            &mut producer,
-                                            MenuSound::Error,
-                                            actual_sample_rate,
-                                            audio_volume as f32 / 100.0,
-                                        );
-                                    }
-                                }
-                                3 => {
-                                    // Cheats submenu
-                                    cheats_submenu = true;
-                                    cheats_selected = 0;
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Confirm,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                }
-                                4 => {
-                                    // Netplay
-                                    netplay_submenu = true;
-                                    netplay_selected = 0;
-                                    netplay_ip_editing = false;
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Confirm,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                }
-                                5 => {
-                                    // Reload / Load script
-                                    let path = script_engine
-                                        .as_ref()
-                                        .and_then(|s| s.script_path.clone())
-                                        .or_else(|| cli_opts.script_path.clone());
-                                    if let Some(spath) = path {
-                                        let mut engine = ScriptEngine::init();
-                                        match engine.load_script(&spath) {
-                                            Ok(()) => {
-                                                script_engine = Some(engine);
-                                                overlay_message = Some("SCRIPT LOADED".to_string());
-                                                overlay_timer = 90;
-                                                play_menu_sound(
-                                                    &mut producer,
-                                                    MenuSound::Confirm,
-                                                    actual_sample_rate,
-                                                    audio_volume as f32 / 100.0,
-                                                );
-                                            }
-                                            Err(e) => {
-                                                eprintln!("[scripting] {}", e);
-                                                overlay_message = Some("SCRIPT ERROR".to_string());
-                                                overlay_timer = 90;
-                                                play_menu_sound(
-                                                    &mut producer,
-                                                    MenuSound::Error,
-                                                    actual_sample_rate,
-                                                    audio_volume as f32 / 100.0,
-                                                );
-                                            }
-                                        }
-                                    } else {
-                                        overlay_message =
-                                            Some("NO SCRIPT SET (--script)".to_string());
-                                        overlay_timer = 90;
-                                        play_menu_sound(
-                                            &mut producer,
-                                            MenuSound::Error,
-                                            actual_sample_rate,
-                                            audio_volume as f32 / 100.0,
-                                        );
-                                    }
-                                    paused = false;
-                                }
-                                6 => {
-                                    // Unload script
-                                    if let Some(ref mut engine) = script_engine {
-                                        engine.unload();
-                                        overlay_message = Some("SCRIPT UNLOADED".to_string());
-                                        overlay_timer = 90;
-                                        play_menu_sound(
-                                            &mut producer,
-                                            MenuSound::Confirm,
-                                            actual_sample_rate,
-                                            audio_volume as f32 / 100.0,
-                                        );
-                                    }
-                                    script_engine = None;
-                                    paused = false;
-                                }
-                                7 => {
-                                    // Toggle favorite
-                                    if !current_rom_path.is_empty() {
-                                        let added = toggle_favorite(&mut config, &current_rom_path);
-                                        save_config(&config);
-                                        refresh_valid_lists(
-                                            &config,
-                                            &mut favorites_valid,
-                                            &mut recents_valid,
-                                        );
-                                        if added {
-                                            overlay_message =
-                                                Some("ADDED TO FAVORITES".to_string());
-                                            play_menu_sound(
-                                                &mut producer,
-                                                MenuSound::Confirm,
-                                                actual_sample_rate,
-                                                audio_volume as f32 / 100.0,
-                                            );
-                                        } else {
-                                            overlay_message =
-                                                Some("REMOVED FROM FAVORITES".to_string());
-                                            play_menu_sound(
-                                                &mut producer,
-                                                MenuSound::Back,
-                                                actual_sample_rate,
-                                                audio_volume as f32 / 100.0,
-                                            );
-                                        }
-                                        overlay_timer = 90;
-                                    }
-                                }
-                                8 => {
-                                    // Return to menu
-                                    netplay.disconnect();
-                                    script_engine = None;
-                                    if let Some(ref bus) = game_bus {
-                                        auto_save_sram(bus, &config);
-                                    }
-                                    game_bus = None;
-                                    game_cpu = None;
-                                    paused = false;
-                                    quit_hold_frames = 0;
-                                    achievement_engine = AchievementEngine::new();
-                                    recorder = InputRecording::new([0u8; 32]);
-                                    emulator_state = EmulatorState::Menu(MenuState::new());
-                                    window_title =
-                                        format!("OxideNES v{}", env!("OXIDENES_VERSION"));
-                                    window.set_title(&window_title);
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Back,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                    continue;
-                                }
-                                9 => {
-                                    // Achievements
-                                    achievement_submenu = !achievement_submenu;
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Confirm,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                }
-                                10 => {
-                                    // Save recording
-                                    if recorder.frame_count() > 0 {
-                                        if let Some(base) = recordings_dir() {
-                                            let _ = std::fs::create_dir_all(&base);
-                                            let path =
-                                                base.join(format!("{}.nrec", current_rom_name));
-                                            match recorder.save_to_file(
-                                                path.to_str().unwrap_or("recording.nrec"),
-                                            ) {
-                                                Ok(()) => {
-                                                    overlay_message =
-                                                        Some("RECORDING SAVED".to_string());
-                                                    overlay_timer = 90;
-                                                    play_menu_sound(
-                                                        &mut producer,
-                                                        MenuSound::Confirm,
-                                                        actual_sample_rate,
-                                                        audio_volume as f32 / 100.0,
-                                                    );
-                                                }
-                                                Err(e) => {
-                                                    eprintln!("[recording] Save error: {}", e);
-                                                    overlay_message =
-                                                        Some("SAVE FAILED".to_string());
-                                                    overlay_timer = 90;
-                                                    play_menu_sound(
-                                                        &mut producer,
-                                                        MenuSound::Error,
-                                                        actual_sample_rate,
-                                                        audio_volume as f32 / 100.0,
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        overlay_message = Some("NO RECORDING DATA".to_string());
-                                        overlay_timer = 90;
-                                        play_menu_sound(
-                                            &mut producer,
-                                            MenuSound::Error,
-                                            actual_sample_rate,
-                                            audio_volume as f32 / 100.0,
-                                        );
-                                    }
-                                    paused = false;
-                                }
-                                11 => {
-                                    // Load recording
-                                    if let Some(base) = recordings_dir() {
-                                        let path = base.join(format!("{}.nrec", current_rom_name));
-                                        match InputRecording::load_from_file(
-                                            path.to_str().unwrap_or(""),
-                                        ) {
-                                            Ok(loaded) => {
-                                                let count = loaded.frame_count();
-                                                recorder = loaded;
-                                                overlay_message =
-                                                    Some(format!("LOADED {} FRAMES", count));
-                                                overlay_timer = 90;
-                                                play_menu_sound(
-                                                    &mut producer,
-                                                    MenuSound::Confirm,
-                                                    actual_sample_rate,
-                                                    audio_volume as f32 / 100.0,
-                                                );
-                                            }
-                                            Err(e) => {
-                                                eprintln!("[recording] Load error: {}", e);
-                                                overlay_message = Some("LOAD FAILED".to_string());
-                                                overlay_timer = 90;
-                                                play_menu_sound(
-                                                    &mut producer,
-                                                    MenuSound::Error,
-                                                    actual_sample_rate,
-                                                    audio_volume as f32 / 100.0,
-                                                );
-                                            }
-                                        }
-                                    }
-                                    paused = false;
-                                }
-                                12 => {
-                                    // Export FM2
-                                    if recorder.frame_count() > 0 {
-                                        if let Some(base) = recordings_dir() {
-                                            let _ = std::fs::create_dir_all(&base);
-                                            let path =
-                                                base.join(format!("{}.fm2", current_rom_name));
-                                            match recorder.export_fm2(
-                                                path.to_str().unwrap_or("recording.fm2"),
-                                                &current_rom_name,
-                                            ) {
-                                                Ok(()) => {
-                                                    overlay_message =
-                                                        Some("FM2 EXPORTED".to_string());
-                                                    overlay_timer = 90;
-                                                    play_menu_sound(
-                                                        &mut producer,
-                                                        MenuSound::Confirm,
-                                                        actual_sample_rate,
-                                                        audio_volume as f32 / 100.0,
-                                                    );
-                                                }
-                                                Err(e) => {
-                                                    eprintln!(
-                                                        "[recording] FM2 export error: {}",
-                                                        e
-                                                    );
-                                                    overlay_message =
-                                                        Some("EXPORT FAILED".to_string());
-                                                    overlay_timer = 90;
-                                                    play_menu_sound(
-                                                        &mut producer,
-                                                        MenuSound::Error,
-                                                        actual_sample_rate,
-                                                        audio_volume as f32 / 100.0,
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        overlay_message = Some("NO RECORDING DATA".to_string());
-                                        overlay_timer = 90;
-                                        play_menu_sound(
-                                            &mut producer,
-                                            MenuSound::Error,
-                                            actual_sample_rate,
-                                            audio_volume as f32 / 100.0,
-                                        );
-                                    }
-                                    paused = false;
-                                }
-                                13 => {
-                                    // Controls reference page
-                                    controls_submenu = true;
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Confirm,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                }
-                                _ => {}
-                            }
-                        }
-                        if input.back {
-                            paused = false; // ESC again resumes
-                            play_menu_sound(
-                                &mut producer,
-                                MenuSound::Back,
-                                actual_sample_rate,
-                                audio_volume as f32 / 100.0,
-                            );
-                        }
-                    } else {
                         // Normal game emulation when not paused
-                        if !quick_overlay {
+                        if !game_ui.quick_overlay {
                             let rewinding = window.is_key_down(Key::Backspace);
                             is_rewinding = rewinding;
 
@@ -9701,7 +11821,7 @@ fn main() {
 
                         // Handle input when not paused
                         frame_counter = frame_counter.wrapping_add(1);
-                        let (start_held, select_held, l_held, r_held) = if quick_overlay {
+                        let (start_held, select_held, l_held, r_held) = if game_ui.quick_overlay {
                             // When overlay is open, don't consume gilrs events — let poll_menu_input handle them.
                             // But we still need L+R state for dismissal. Read from raw gamepad state (no event drain).
                             let mut l = false;
@@ -9730,7 +11850,7 @@ fn main() {
                         };
 
                         // Recording: capture current joypad state after input handling
-                        if !quick_overlay && recorder.is_recording() {
+                        if !game_ui.quick_overlay && recorder.is_recording() {
                             let p1 = joypad_to_byte(bus, 1);
                             let p2 = joypad_to_byte(bus, 2);
                             recorder.record_frame(p1, p2);
@@ -9841,69 +11961,75 @@ fn main() {
                             }
                         }
 
-                        // Gamepad quit combo: hold Start+Select for ~1 second (60 frames)
+                        // Gamepad eject combo: hold Start+Select for ~1 second (60 frames)
                         if start_held && select_held {
-                            quit_hold_frames += 1;
-                            if quit_hold_frames >= 60 {
-                                if let Some(ref bus) = game_bus {
-                                    auto_save_sram(bus, &config);
-                                }
-                                game_bus = None;
-                                game_cpu = None;
-                                quit_hold_frames = 0;
-                                repeat_tracker = RepeatTracker::new();
-                                emulator_state = EmulatorState::Menu(MenuState::new());
-                                window_title = format!("OxideNES v{}", env!("OXIDENES_VERSION"));
+                            game_ui.quit_hold_frames += 1;
+                            if game_ui.quit_hold_frames >= 60 {
+                                let menu = eject_game_to_metaos(
+                                    &mut game_bus,
+                                    &mut game_cpu,
+                                    &config,
+                                    &mut favorites_valid,
+                                    &mut recents_valid,
+                                    &mut netplay,
+                                    &mut script_engine,
+                                    &mut game_ui,
+                                    &mut repeat_tracker,
+                                    &mut achievement_engine,
+                                    &mut recorder,
+                                    &mut rom_sha256,
+                                    &mut current_rom_name,
+                                    &mut current_rom_path,
+                                    true,
+                                );
+                                emulator_state = EmulatorState::Menu(menu);
+                                window_title = version_banner();
                                 window.set_title(&window_title);
                                 continue;
                             }
                         } else {
-                            quit_hold_frames = 0;
+                            game_ui.quit_hold_frames = 0;
                         }
 
                         // Slot selection: F2=slot 1, F3=slot 2, F4=slot 3, F6=slot 4
                         if window.is_key_pressed(Key::F2, KeyRepeat::No) {
-                            current_save_slot = 1;
-                            pause_save_label =
-                                format!("SAVE STATE  (F5)  [SLOT {}]", current_save_slot);
-                            pause_load_label =
-                                format!("LOAD STATE  (F9)  [SLOT {}]", current_save_slot);
+                            game_ui.current_save_slot = 1;
                             overlay_message = Some("SLOT 1 SELECTED".to_string());
                             overlay_timer = 60;
                         }
                         if window.is_key_pressed(Key::F3, KeyRepeat::No) {
-                            current_save_slot = 2;
-                            pause_save_label =
-                                format!("SAVE STATE  (F5)  [SLOT {}]", current_save_slot);
-                            pause_load_label =
-                                format!("LOAD STATE  (F9)  [SLOT {}]", current_save_slot);
+                            game_ui.current_save_slot = 2;
                             overlay_message = Some("SLOT 2 SELECTED".to_string());
                             overlay_timer = 60;
                         }
                         if window.is_key_pressed(Key::F4, KeyRepeat::No) {
-                            current_save_slot = 3;
-                            pause_save_label =
-                                format!("SAVE STATE  (F5)  [SLOT {}]", current_save_slot);
-                            pause_load_label =
-                                format!("LOAD STATE  (F9)  [SLOT {}]", current_save_slot);
+                            game_ui.current_save_slot = 3;
                             overlay_message = Some("SLOT 3 SELECTED".to_string());
                             overlay_timer = 60;
                         }
                         if window.is_key_pressed(Key::F6, KeyRepeat::No) {
-                            current_save_slot = 4;
-                            pause_save_label =
-                                format!("SAVE STATE  (F5)  [SLOT {}]", current_save_slot);
-                            pause_load_label =
-                                format!("LOAD STATE  (F9)  [SLOT {}]", current_save_slot);
+                            game_ui.current_save_slot = 4;
                             overlay_message = Some("SLOT 4 SELECTED".to_string());
                             overlay_timer = 60;
                         }
 
                         // F5 quick save, F9 quick load (using current slot)
                         if window.is_key_pressed(Key::F5, KeyRepeat::No) {
-                            if save_state(bus, cpu, &config, current_save_slot) {
+                            if save_state(bus, cpu, &config, game_ui.current_save_slot) {
+                                let idx = (game_ui.current_save_slot as usize)
+                                    .saturating_sub(1)
+                                    .min(4);
+                                game_ui.thumbnail_cache[idx] = if !current_rom_path.is_empty() {
+                                    load_rom_slot_thumbnail(
+                                        &saves_dir,
+                                        &current_rom_path,
+                                        game_ui.current_save_slot,
+                                    )
+                                } else {
+                                    load_thumbnail(&config, game_ui.current_save_slot)
+                                };
                                 overlay_message =
-                                    Some(format!("STATE {} SAVED", current_save_slot));
+                                    Some(format!("STATE {} SAVED", game_ui.current_save_slot));
                                 overlay_timer = 90;
                             } else {
                                 overlay_message = Some("SAVE FAILED".to_string());
@@ -9911,9 +12037,9 @@ fn main() {
                             }
                         }
                         if window.is_key_pressed(Key::F9, KeyRepeat::No) {
-                            if load_state(bus, cpu, &config, current_save_slot) {
+                            if load_state(bus, cpu, &config, game_ui.current_save_slot) {
                                 overlay_message =
-                                    Some(format!("STATE {} LOADED", current_save_slot));
+                                    Some(format!("STATE {} LOADED", game_ui.current_save_slot));
                                 overlay_timer = 90;
                             } else {
                                 overlay_message = Some("NO SAVE FOUND".to_string());
@@ -9956,8 +12082,10 @@ fn main() {
                         // Fullscreen toggles (F11 / Alt+Enter / Ctrl+Cmd+F) are handled by frame_actions above.
 
                         // F12 help overlay
-                        if window.is_key_pressed(Key::F12, KeyRepeat::No) {
-                            show_help = !show_help;
+                        if !help_dismissed_this_frame
+                            && window.is_key_pressed(Key::F12, KeyRepeat::No)
+                        {
+                            game_ui.show_help = !game_ui.show_help;
                         }
 
                         // F7 reset game
@@ -10068,13 +12196,14 @@ fn main() {
                             }
                         }
 
+                        let was_quick_overlay = game_ui.quick_overlay;
+
                         // L+R Quick Overlay toggle
                         if l_held && r_held {
-                            quick_overlay_lr_frames += 1;
-                            if quick_overlay_lr_frames == 20 && !quick_overlay {
-                                // Open overlay after 20 frames debounce (~333ms)
-                                quick_overlay = true;
-                                quick_overlay_selected = 0;
+                            game_ui.quick_overlay_lr_frames += 1;
+                            if game_ui.quick_overlay_lr_frames == 20 && !game_ui.quick_overlay {
+                                game_ui.quick_overlay = true;
+                                game_ui.quick_overlay_selected = 0;
                                 play_menu_sound(
                                     &mut producer,
                                     MenuSound::Confirm,
@@ -10083,212 +12212,117 @@ fn main() {
                                 );
                             }
                         } else {
-                            if quick_overlay_lr_frames > 0 && quick_overlay_lr_frames < 20 {
-                                // Short tap — ignore
-                            }
-                            quick_overlay_lr_frames = 0;
+                            game_ui.quick_overlay_lr_frames = 0;
                         }
 
                         // Quick overlay input handling
-                        if quick_overlay {
-                            let input = poll_menu_input(
+                        if game_ui.quick_overlay {
+                            let mut input = poll_menu_input(
                                 &window,
                                 &mut gilrs,
                                 &mut repeat_tracker,
-                                config.input_bindings.controller_p1.deadzone,
+                                &config.input_bindings,
+                                MenuInputContext::Standard,
                                 &mut stick_state_menu,
                             );
-                            let overlay_item_count: usize = 6;
+                            let mouse_input = apply_quick_overlay_mouse_interaction(
+                                &mut game_ui,
+                                mouse_nes_pos,
+                                hover_moved,
+                                mouse_left_click,
+                                mouse_right_click,
+                            );
+                            input.merge(&mouse_input);
+                            if let Some(ref panel_mi) = tv_panel_nav {
+                                input.merge(panel_mi);
+                            }
 
-                            if input.up && quick_overlay_selected > 0 {
-                                quick_overlay_selected -= 1;
-                                if sound_cooldown == 0 {
-                                    play_menu_sound(
+                            let step_res = step_quick_overlay_interaction(
+                                &mut game_ui,
+                                &input,
+                                bus,
+                                cpu,
+                                &mut config,
+                                &mut favorites_valid,
+                                &mut recents_valid,
+                                &current_rom_path,
+                                &saves_dir,
+                            );
+                            if let Some((msg, frames)) = step_res.overlay_message {
+                                overlay_message = Some(msg);
+                                overlay_timer = frames;
+                            }
+                            if let Some(ev) = step_res.sound {
+                                match ev {
+                                    PauseSoundEvent::Cursor => {
+                                        if sound_cooldown == 0 {
+                                            play_menu_sound(
+                                                &mut producer,
+                                                MenuSound::Cursor,
+                                                actual_sample_rate,
+                                                audio_volume as f32 / 100.0,
+                                            );
+                                            sound_cooldown = 3;
+                                        }
+                                    }
+                                    PauseSoundEvent::Confirm => play_menu_sound(
                                         &mut producer,
-                                        MenuSound::Cursor,
+                                        MenuSound::Confirm,
                                         actual_sample_rate,
                                         audio_volume as f32 / 100.0,
-                                    );
-                                    sound_cooldown = 3;
-                                }
-                            }
-                            if input.down && quick_overlay_selected < overlay_item_count - 1 {
-                                quick_overlay_selected += 1;
-                                if sound_cooldown == 0 {
-                                    play_menu_sound(
+                                    ),
+                                    PauseSoundEvent::Back => play_menu_sound(
                                         &mut producer,
-                                        MenuSound::Cursor,
+                                        MenuSound::Back,
                                         actual_sample_rate,
                                         audio_volume as f32 / 100.0,
-                                    );
-                                    sound_cooldown = 3;
+                                    ),
+                                    PauseSoundEvent::Error => play_menu_sound(
+                                        &mut producer,
+                                        MenuSound::Error,
+                                        actual_sample_rate,
+                                        audio_volume as f32 / 100.0,
+                                    ),
                                 }
                             }
-                            // L/R cycles save slot on save/load items
-                            if quick_overlay_selected == 1 || quick_overlay_selected == 2 {
-                                if input.left {
-                                    current_save_slot = if current_save_slot == 1 {
-                                        5
-                                    } else {
-                                        current_save_slot - 1
-                                    };
-                                    pause_save_label =
-                                        format!("SAVE STATE  (F5)  [SLOT {}]", current_save_slot);
-                                    pause_load_label =
-                                        format!("LOAD STATE  (F9)  [SLOT {}]", current_save_slot);
-                                }
-                                if input.right {
-                                    current_save_slot = if current_save_slot == 5 {
-                                        1
-                                    } else {
-                                        current_save_slot + 1
-                                    };
-                                    pause_save_label =
-                                        format!("SAVE STATE  (F5)  [SLOT {}]", current_save_slot);
-                                    pause_load_label =
-                                        format!("LOAD STATE  (F9)  [SLOT {}]", current_save_slot);
-                                }
-                            }
-                            if input.confirm {
-                                match quick_overlay_selected {
-                                    0 => {
-                                        // Resume
-                                        quick_overlay = false;
-                                        play_menu_sound(
-                                            &mut producer,
-                                            MenuSound::Confirm,
-                                            actual_sample_rate,
-                                            audio_volume as f32 / 100.0,
-                                        );
-                                    }
-                                    1 => {
-                                        // Save State
-                                        if save_state(bus, cpu, &config, current_save_slot) {
-                                            thumbnail_cache[(current_save_slot as usize)
-                                                .saturating_sub(1)
-                                                .min(3)] =
-                                                load_thumbnail(&config, current_save_slot);
-                                            overlay_message =
-                                                Some(format!("STATE {} SAVED", current_save_slot));
-                                            overlay_timer = 90;
-                                        } else {
-                                            overlay_message = Some("SAVE FAILED".to_string());
-                                            overlay_timer = 90;
-                                        }
-                                        quick_overlay = false;
-                                        play_menu_sound(
-                                            &mut producer,
-                                            MenuSound::Confirm,
-                                            actual_sample_rate,
-                                            audio_volume as f32 / 100.0,
-                                        );
-                                    }
-                                    2 => {
-                                        // Load State
-                                        if load_state(bus, cpu, &config, current_save_slot) {
-                                            overlay_message =
-                                                Some(format!("STATE {} LOADED", current_save_slot));
-                                            overlay_timer = 90;
-                                        } else {
-                                            overlay_message = Some("NO SAVE FOUND".to_string());
-                                            overlay_timer = 90;
-                                        }
-                                        quick_overlay = false;
-                                        play_menu_sound(
-                                            &mut producer,
-                                            MenuSound::Confirm,
-                                            actual_sample_rate,
-                                            audio_volume as f32 / 100.0,
-                                        );
-                                    }
-                                    3 => {
-                                        // Toggle Favorite
-                                        let added = toggle_favorite(&mut config, &current_rom_path);
-                                        save_config(&config);
-                                        refresh_valid_lists(
-                                            &config,
-                                            &mut favorites_valid,
-                                            &mut recents_valid,
-                                        );
-                                        if added {
-                                            overlay_message =
-                                                Some("ADDED TO FAVORITES".to_string());
-                                        } else {
-                                            overlay_message =
-                                                Some("REMOVED FROM FAVORITES".to_string());
-                                        }
-                                        overlay_timer = 90;
-                                        quick_overlay = false;
-                                        play_menu_sound(
-                                            &mut producer,
-                                            MenuSound::Confirm,
-                                            actual_sample_rate,
-                                            audio_volume as f32 / 100.0,
-                                        );
-                                    }
-                                    4 => {
-                                        // Full Pause Menu
-                                        quick_overlay = false;
-                                        paused = true;
-                                        pause_selected = 0;
-                                        pause_cursor_timer = 0;
-                                        pause_cursor_visible = true;
-                                        for slot in 0..4u8 {
-                                            thumbnail_cache[slot as usize] =
-                                                load_thumbnail(&config, slot + 1);
-                                        }
-                                        play_menu_sound(
-                                            &mut producer,
-                                            MenuSound::Confirm,
-                                            actual_sample_rate,
-                                            audio_volume as f32 / 100.0,
-                                        );
-                                    }
-                                    5 => {
-                                        // Return to Menu
-                                        if let Some(ref bus) = game_bus {
-                                            auto_save_sram(bus, &config);
-                                        }
-                                        game_bus = None;
-                                        game_cpu = None;
-                                        quick_overlay = false;
-                                        repeat_tracker = RepeatTracker::new();
-                                        emulator_state = EmulatorState::Menu(MenuState::new());
-                                        window_title =
-                                            format!("OxideNES v{}", env!("OXIDENES_VERSION"));
-                                        window.set_title(&window_title);
-                                        play_menu_sound(
-                                            &mut producer,
-                                            MenuSound::Back,
-                                            actual_sample_rate,
-                                            audio_volume as f32 / 100.0,
-                                        );
-                                        continue;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            if input.back {
-                                quick_overlay = false;
-                                play_menu_sound(
-                                    &mut producer,
-                                    MenuSound::Back,
-                                    actual_sample_rate,
-                                    audio_volume as f32 / 100.0,
+                            if step_res.eject_to_metaos {
+                                let menu = eject_game_to_metaos(
+                                    &mut game_bus,
+                                    &mut game_cpu,
+                                    &config,
+                                    &mut favorites_valid,
+                                    &mut recents_valid,
+                                    &mut netplay,
+                                    &mut script_engine,
+                                    &mut game_ui,
+                                    &mut repeat_tracker,
+                                    &mut achievement_engine,
+                                    &mut recorder,
+                                    &mut rom_sha256,
+                                    &mut current_rom_name,
+                                    &mut current_rom_path,
+                                    step_res.save_sram_on_eject,
                                 );
+                                emulator_state = EmulatorState::Menu(menu);
+                                window_title = version_banner();
+                                window.set_title(&window_title);
+                                continue;
                             }
                         }
 
-                        // Escape toggles pause menu
-                        if window.is_key_pressed(Key::Escape, KeyRepeat::No) {
-                            paused = true;
-                            pause_selected = 0;
-                            pause_cursor_timer = 0;
-                            pause_cursor_visible = true;
-                            // Load thumbnails for save slot display
-                            for slot in 0..4u8 {
-                                thumbnail_cache[slot as usize] = load_thumbnail(&config, slot + 1);
-                            }
+                        // Escape opens pause menu (avoid reopening on frame help/quick overlay dismissed)
+                        if !was_quick_overlay
+                            && !game_ui.quick_overlay
+                            && !help_dismissed_this_frame
+                            && window.is_key_pressed(Key::Escape, KeyRepeat::No)
+                        {
+                            game_ui.open_pause(&config, &saves_dir, &current_rom_path);
+                            play_menu_sound(
+                                &mut producer,
+                                MenuSound::Confirm,
+                                actual_sample_rate,
+                                audio_volume as f32 / 100.0,
+                            );
                         }
                     }
 
@@ -10299,7 +12333,7 @@ fn main() {
                         detail_tick.is_multiple_of(60)
                     };
                     // Render game frame (skip when paused or overlay active — they have own rendering)
-                    if !paused && !quick_overlay {
+                    if !game_ui.paused && !game_ui.quick_overlay {
                         let dt = if barrel_distortion {
                             &distortion_table
                         } else {
@@ -10585,7 +12619,7 @@ fn main() {
                     }
 
                     let has_rewind_bar =
-                        !paused && is_rewinding && !rewind_buffer.snapshots.is_empty();
+                        !game_ui.paused && is_rewinding && !rewind_buffer.snapshots.is_empty();
 
                     // Rewind buffer HUD bar (VCR style, top-right)
                     if has_rewind_bar {
@@ -11007,7 +13041,7 @@ fn main() {
                     }
 
                     // Recording/playback HUD indicators (top-left)
-                    if !paused {
+                    if !game_ui.paused {
                         if recorder.is_recording() {
                             let rec_text = "* REC";
                             let rx = SCREEN_X + 8;
@@ -11070,7 +13104,7 @@ fn main() {
                     // Performance overlay (F10 cycles Off -> Basic -> Detailed -> Off)
                     if overlay_level != PerfOverlayLevel::Off {
                         let has_transport_hud =
-                            !paused && (recorder.is_recording() || recorder.is_playing());
+                            !game_ui.paused && (recorder.is_recording() || recorder.is_playing());
                         fps_frames += 1;
                         let elapsed = fps_timer.elapsed().as_secs_f64();
                         if elapsed >= 1.0 {
@@ -11108,7 +13142,7 @@ fn main() {
                     }
 
                     // Netplay indicator (top-left during gameplay)
-                    if netplay.is_connected() && !paused {
+                    if netplay.is_connected() && !game_ui.paused {
                         if netplay.ping_ms != cached_net_ping {
                             cached_net_ping = netplay.ping_ms;
                             cached_net_text = format!("NET {}MS", netplay.ping_ms);
@@ -11142,219 +13176,23 @@ fn main() {
                     }
 
                     // Help overlay
-                    if show_help {
-                        // Semi-transparent dark background over the screen area
-                        for y in SCREEN_Y..(SCREEN_Y + SCREEN_H) {
-                            for x in SCREEN_X..(SCREEN_X + SCREEN_W) {
-                                let idx = y * WINDOW_WIDTH + x;
-                                if idx < composite_buffer.len() {
-                                    let p = composite_buffer[idx];
-                                    let r = ((p >> 16) & 0xFF) / 3;
-                                    let g = ((p >> 8) & 0xFF) / 3;
-                                    let b = (p & 0xFF) / 3;
-                                    composite_buffer[idx] = (r << 16) | (g << 8) | b;
-                                }
-                            }
-                        }
-
-                        let help_x = SCREEN_X + 40;
-                        let mut help_y = SCREEN_Y + 30;
-                        let color = 0x44FF44;
-                        let dim = 0x888888;
-
-                        draw_text(
-                            &mut composite_buffer,
-                            "=== CONTROLS ===",
-                            help_x,
-                            help_y,
-                            0xFFFF00,
-                            WINDOW_WIDTH,
-                        );
-                        help_y += 20;
-                        draw_text(
-                            &mut composite_buffer,
-                            "WASD/ARROWS  D-PAD",
-                            help_x,
-                            help_y,
-                            color,
-                            WINDOW_WIDTH,
-                        );
-                        help_y += 12;
-                        draw_text(
-                            &mut composite_buffer,
-                            "K  A BUTTON",
-                            help_x,
-                            help_y,
-                            color,
-                            WINDOW_WIDTH,
-                        );
-                        help_y += 12;
-                        draw_text(
-                            &mut composite_buffer,
-                            "J  B BUTTON",
-                            help_x,
-                            help_y,
-                            color,
-                            WINDOW_WIDTH,
-                        );
-                        help_y += 12;
-                        draw_text(
-                            &mut composite_buffer,
-                            "ENTER  START",
-                            help_x,
-                            help_y,
-                            color,
-                            WINDOW_WIDTH,
-                        );
-                        help_y += 12;
-                        draw_text(
-                            &mut composite_buffer,
-                            "RSHIFT  SELECT",
-                            help_x,
-                            help_y,
-                            color,
-                            WINDOW_WIDTH,
-                        );
-                        help_y += 12;
-                        draw_text(
-                            &mut composite_buffer,
-                            "Z/X  TURBO A/B",
-                            help_x,
-                            help_y,
-                            color,
-                            WINDOW_WIDTH,
-                        );
-                        help_y += 24;
-                        draw_text(
-                            &mut composite_buffer,
-                            "=== EMULATOR ===",
-                            help_x,
-                            help_y,
-                            0xFFFF00,
-                            WINDOW_WIDTH,
-                        );
-                        help_y += 20;
-                        draw_text(
-                            &mut composite_buffer,
-                            "ESC  PAUSE MENU",
-                            help_x,
-                            help_y,
-                            color,
-                            WINDOW_WIDTH,
-                        );
-                        help_y += 12;
-                        draw_text(
-                            &mut composite_buffer,
-                            "TAB  FAST FORWARD",
-                            help_x,
-                            help_y,
-                            color,
-                            WINDOW_WIDTH,
-                        );
-                        help_y += 12;
-                        draw_text(
-                            &mut composite_buffer,
-                            "BACKSPACE  REWIND",
-                            help_x,
-                            help_y,
-                            color,
-                            WINDOW_WIDTH,
-                        );
-                        help_y += 12;
-                        draw_text(
-                            &mut composite_buffer,
-                            "M  MUTE/UNMUTE",
-                            help_x,
-                            help_y,
-                            color,
-                            WINDOW_WIDTH,
-                        );
-                        help_y += 12;
-                        draw_text(
-                            &mut composite_buffer,
-                            "F1  CRT FILTER",
-                            help_x,
-                            help_y,
-                            color,
-                            WINDOW_WIDTH,
-                        );
-                        help_y += 12;
-                        draw_text(
-                            &mut composite_buffer,
-                            "F2-F4,F6  SAVE SLOT",
-                            help_x,
-                            help_y,
-                            color,
-                            WINDOW_WIDTH,
-                        );
-                        help_y += 12;
-                        draw_text(
-                            &mut composite_buffer,
-                            "F5/F9  SAVE/LOAD",
-                            help_x,
-                            help_y,
-                            color,
-                            WINDOW_WIDTH,
-                        );
-                        help_y += 12;
-                        draw_text(
-                            &mut composite_buffer,
-                            "F7  RESET GAME",
-                            help_x,
-                            help_y,
-                            color,
-                            WINDOW_WIDTH,
-                        );
-                        help_y += 12;
-                        draw_text(
-                            &mut composite_buffer,
-                            "F8  SCREENSHOT",
-                            help_x,
-                            help_y,
-                            color,
-                            WINDOW_WIDTH,
-                        );
-                        help_y += 12;
-                        draw_text(
-                            &mut composite_buffer,
-                            "F10 PERF OVERLAY",
-                            help_x,
-                            help_y,
-                            color,
-                            WINDOW_WIDTH,
-                        );
-                        help_y += 12;
-                        draw_text(
-                            &mut composite_buffer,
-                            "F12  THIS HELP",
-                            help_x,
-                            help_y,
-                            dim,
-                            WINDOW_WIDTH,
-                        );
-                        help_y += 24;
-                        draw_text(
-                            &mut composite_buffer,
-                            "PRESS F12 TO CLOSE",
-                            help_x,
-                            help_y,
-                            dim,
-                            WINDOW_WIDTH,
-                        );
+                    if game_ui.show_help {
+                        render_help_overlay_on_composite(&mut composite_buffer);
                     }
 
-                    // Draw quit combo progress overlay (uses previous frame's counter)
-                    if quit_hold_frames > 0 {
-                        let progress = quit_hold_frames as f32 / 60.0;
+                    // Draw eject combo progress overlay (uses previous frame's counter)
+                    if game_ui.quit_hold_frames > 0 {
+                        let progress = game_ui.quit_hold_frames as f32 / 60.0;
                         let bar_w: usize = 200;
                         let bar_h: usize = 8;
                         let bar_x = SCREEN_X + (SCREEN_W - bar_w) / 2;
                         let bar_y = SCREEN_Y + SCREEN_H - 40;
-                        let text_x = bar_x + (bar_w - 17 * 4) / 2;
+                        let label = "EJECTING CARTRIDGE";
+                        let text_x = bar_x + (bar_w - label.len() * 4) / 2;
                         let text_y = bar_y - 10;
                         draw_text(
                             &mut composite_buffer,
-                            "RETURNING TO MENU",
+                            label,
                             text_x,
                             text_y,
                             0xFFFFFF,
@@ -11377,827 +13215,28 @@ fn main() {
                         }
                     }
 
-                    // NES-style pause menu rendering
-                    if paused {
-                        // Update pause cursor blink (~500ms at 60fps)
-                        pause_cursor_timer += 1;
-                        if pause_cursor_timer >= 30 {
-                            pause_cursor_timer = 0;
-                            pause_cursor_visible = !pause_cursor_visible;
+                    // NES-style pause menu & quick overlay rendering
+                    if game_ui.paused {
+                        game_ui.pause_cursor_timer += 1;
+                        if game_ui.pause_cursor_timer >= 30 {
+                            game_ui.pause_cursor_timer = 0;
+                            game_ui.pause_cursor_visible = !game_ui.pause_cursor_visible;
                         }
-
-                        // Copy and darken the last game frame into menu_framebuffer
-                        for i in 0..menu_framebuffer.len().min(bus.ppu.frame_data.len()) {
-                            let p = bus.ppu.frame_data[i];
-                            let r = ((p >> 16) & 0xFF) / 3;
-                            let g = ((p >> 8) & 0xFF) / 3;
-                            let b = (p & 0xFF) / 3;
-                            menu_framebuffer[i] = (r << 16) | (g << 8) | b;
-                        }
-
-                        // Box background (tile coordinates: 32 cols × 30 rows)
-                        // Center a box roughly 20 tiles wide × 22 tiles tall
-                        let box_left = 6;
-                        let box_right = 26;
-                        let box_top = 3;
-                        let box_bottom = 28;
-
-                        // Fill box background
-                        for ty in box_top..box_bottom {
-                            for tx in box_left..box_right {
-                                let px = tx * 8;
-                                let py = ty * 8;
-                                for dy in 0..8 {
-                                    for dx in 0..8 {
-                                        let x = px + dx;
-                                        let y = py + dy;
-                                        if y < 240 && x < 256 {
-                                            menu_framebuffer[y * 256 + x] = MENU_BG;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Draw border using MENU_LIGHT_BLUE
-                        for tx in box_left..box_right {
-                            let px = tx * 8;
-                            for dx in 0..8 {
-                                let x = px + dx;
-                                // Top border
-                                let y_top = box_top * 8;
-                                if y_top < 240 && x < 256 {
-                                    menu_framebuffer[y_top * 256 + x] = MENU_LIGHT_BLUE;
-                                    menu_framebuffer[(y_top + 1) * 256 + x] = MENU_LIGHT_BLUE;
-                                }
-                                // Bottom border
-                                let y_bot = box_bottom * 8 - 1;
-                                if y_bot < 240 && x < 256 {
-                                    menu_framebuffer[y_bot * 256 + x] = MENU_LIGHT_BLUE;
-                                    menu_framebuffer[(y_bot - 1) * 256 + x] = MENU_LIGHT_BLUE;
-                                }
-                            }
-                        }
-                        for ty in box_top..box_bottom {
-                            let py = ty * 8;
-                            for dy in 0..8 {
-                                let y = py + dy;
-                                if y < 240 {
-                                    // Left border
-                                    let xl = box_left * 8;
-                                    menu_framebuffer[y * 256 + xl] = MENU_LIGHT_BLUE;
-                                    menu_framebuffer[y * 256 + xl + 1] = MENU_LIGHT_BLUE;
-                                    // Right border
-                                    let xr = box_right * 8 - 1;
-                                    if xr < 256 {
-                                        menu_framebuffer[y * 256 + xr] = MENU_LIGHT_BLUE;
-                                        menu_framebuffer[y * 256 + xr - 1] = MENU_LIGHT_BLUE;
-                                    }
-                                }
-                            }
-                        }
-
-                        // Title: game name or "PAUSED" centered
-                        if !current_rom_name.is_empty() {
-                            let title: String =
-                                current_rom_name.to_uppercase().chars().take(24).collect();
-                            draw_text_centered_8x8(
-                                &mut menu_framebuffer,
-                                &format!("\x11 {} \x11", title),
-                                box_top + 1,
-                                MENU_GOLD,
-                            );
-                        } else {
-                            draw_text_centered_8x8(
-                                &mut menu_framebuffer,
-                                "\x11 PAUSED \x11",
-                                box_top + 1,
-                                MENU_GOLD,
-                            );
-                        }
-
-                        // Separator
-                        let sep_y = (box_top + 2) * 8 + 4;
-                        for x in (box_left * 8 + 8)..(box_right * 8 - 8) {
-                            if x % 4 < 2 && sep_y < 240 {
-                                menu_framebuffer[sep_y * 256 + x] = MENU_DARK_GRAY;
-                            }
-                        }
-
-                        // Menu items (use cached slot labels)
-                        let net_status = match &netplay.state {
-                            NetplayState::Connected => format!("NETPLAY  ({}MS)", netplay.ping_ms),
-                            NetplayState::Hosting { .. } => "NETPLAY  (HOSTING)".to_string(),
-                            NetplayState::Connecting => "NETPLAY  (...)".to_string(),
-                            _ => "NETPLAY".to_string(),
-                        };
-                        let script_status = if script_engine.as_ref().is_some_and(|s| s.active) {
-                            "RELOAD SCRIPT"
-                        } else {
-                            "LOAD SCRIPT"
-                        };
-                        let ach_label = if achievement_engine.achievements.is_empty() {
-                            "ACHIEVEMENTS".to_string()
-                        } else {
-                            format!(
-                                "ACHIEVEMENTS ({}/{})",
-                                achievement_engine.unlocked_count,
-                                achievement_engine.achievements.len()
-                            )
-                        };
-                        let rec_label = if recorder.is_recording() {
-                            format!("SAVE REC ({} FR)", recorder.frame_count())
-                        } else {
-                            "SAVE RECORDING".to_string()
-                        };
-                        let cheat_label = format!("CHEATS ({})", bus.cheats.len());
-                        let fav_label = if is_favorite(&config, &current_rom_path) {
-                            "REMOVE FROM FAVORITES".to_string()
-                        } else {
-                            "ADD TO FAVORITES".to_string()
-                        };
-                        let items: Vec<&str> = vec![
-                            "RESUME GAME",
-                            &pause_save_label,
-                            &pause_load_label,
-                            &cheat_label,
-                            &net_status,
-                            script_status,
-                            "UNLOAD SCRIPT",
-                            &fav_label,
-                            "RETURN TO MENU",
-                            &ach_label,
-                            &rec_label,
-                            "LOAD RECORDING",
-                            "EXPORT FM2",
-                            "CONTROLS",
-                        ];
-                        for (i, item) in items.iter().enumerate() {
-                            let row = box_top + 3 + i;
-                            let is_selected = i == pause_selected;
-
-                            if is_selected {
-                                // Highlight bar (always visible)
-                                draw_highlight_bar(
-                                    &mut menu_framebuffer,
-                                    row * 8,
-                                    8,
-                                    box_left * 8 + 4,
-                                    box_right * 8 - 4,
-                                    MENU_SELECTION_BG,
-                                );
-                                // Arrow blinks
-                                if pause_cursor_visible {
-                                    draw_char_8x8(
-                                        &mut menu_framebuffer,
-                                        '\x10',
-                                        box_left + 1,
-                                        row,
-                                        MENU_WHITE,
-                                    );
-                                }
-                            }
-
-                            let color = if is_selected { MENU_WHITE } else { MENU_GRAY };
-                            draw_text_8x8(&mut menu_framebuffer, item, box_left + 2, row, color);
-                        }
-
-                        // Hint at bottom of box
-                        if pause_selected == 1 || pause_selected == 2 {
-                            draw_text_centered_8x8(
-                                &mut menu_framebuffer,
-                                "A:SELECT  L/R:SLOT",
-                                box_bottom - 1,
-                                MENU_DARK_GRAY,
-                            );
-                        } else {
-                            draw_text_centered_8x8(
-                                &mut menu_framebuffer,
-                                "ESC:RESUME  A:SELECT",
-                                box_bottom - 1,
-                                MENU_DARK_GRAY,
-                            );
-                        }
-
-                        if cheats_submenu {
-                            // Cheats submenu overlay
-                            let cb_left = 4;
-                            let cb_right = 28;
-                            let cb_top = 6;
-                            let cb_bottom = 24;
-                            // Background fill
-                            for ty in cb_top..cb_bottom {
-                                for tx in cb_left..cb_right {
-                                    let px = tx * 8;
-                                    let py = ty * 8;
-                                    for dy in 0..8 {
-                                        for dx in 0..8 {
-                                            let x = px + dx;
-                                            let y = py + dy;
-                                            if y < 240 && x < 256 {
-                                                menu_framebuffer[y * 256 + x] = MENU_PANEL;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            // Border
-                            for tx in cb_left..cb_right {
-                                let px = tx * 8;
-                                for dx in 0..8 {
-                                    let x = px + dx;
-                                    let yt = cb_top * 8;
-                                    let yb = cb_bottom * 8 - 1;
-                                    if yt < 240 && x < 256 {
-                                        menu_framebuffer[yt * 256 + x] = MENU_LIGHT_BLUE;
-                                    }
-                                    if yb < 240 && x < 256 {
-                                        menu_framebuffer[yb * 256 + x] = MENU_LIGHT_BLUE;
-                                    }
-                                }
-                            }
-                            for ty in cb_top..cb_bottom {
-                                let py = ty * 8;
-                                for dy in 0..8 {
-                                    let y = py + dy;
-                                    if y < 240 {
-                                        let xl = cb_left * 8;
-                                        let xr = cb_right * 8 - 1;
-                                        menu_framebuffer[y * 256 + xl] = MENU_LIGHT_BLUE;
-                                        if xr < 256 {
-                                            menu_framebuffer[y * 256 + xr] = MENU_LIGHT_BLUE;
-                                        }
-                                    }
-                                }
-                            }
-
-                            draw_text_centered_8x8(
-                                &mut menu_framebuffer,
-                                "\x11 CHEATS \x11",
-                                cb_top + 1,
-                                MENU_GOLD,
-                            );
-
-                            // List cheats + ADD CODE + CLEAR ALL
-                            let max_visible = 12usize; // max rows for cheat list
-                            let total_items = bus.cheats.len() + 2;
-                            let scroll_offset = if cheats_selected >= max_visible {
-                                cheats_selected - max_visible + 1
-                            } else {
-                                0
-                            };
-
-                            for i in 0..max_visible.min(total_items) {
-                                let item_idx = scroll_offset + i;
-                                if item_idx >= total_items {
-                                    break;
-                                }
-                                let row = cb_top + 3 + i;
-                                if row >= cb_bottom - 1 {
-                                    break;
-                                }
-                                let is_sel = item_idx == cheats_selected;
-
-                                if is_sel {
-                                    draw_highlight_bar(
-                                        &mut menu_framebuffer,
-                                        row * 8,
-                                        8,
-                                        cb_left * 8 + 4,
-                                        cb_right * 8 - 4,
-                                        MENU_SELECTION_BG,
-                                    );
-                                    draw_char_8x8(
-                                        &mut menu_framebuffer,
-                                        '\x10',
-                                        cb_left + 1,
-                                        row,
-                                        MENU_WHITE,
-                                    );
-                                }
-
-                                let color = if is_sel { MENU_WHITE } else { MENU_GRAY };
-                                if item_idx < bus.cheats.len() {
-                                    let status = if bus.cheats[item_idx].enabled {
-                                        "ON "
-                                    } else {
-                                        "OFF"
-                                    };
-                                    let label =
-                                        format!("[{}] {}", status, bus.cheats[item_idx].code_str);
-                                    draw_text_8x8(
-                                        &mut menu_framebuffer,
-                                        &label,
-                                        cb_left + 2,
-                                        row,
-                                        color,
-                                    );
-                                } else if item_idx == bus.cheats.len() {
-                                    draw_text_8x8(
-                                        &mut menu_framebuffer,
-                                        "ADD CODE...",
-                                        cb_left + 2,
-                                        row,
-                                        color,
-                                    );
-                                } else {
-                                    draw_text_8x8(
-                                        &mut menu_framebuffer,
-                                        "CLEAR ALL",
-                                        cb_left + 2,
-                                        row,
-                                        color,
-                                    );
-                                }
-                            }
-
-                            // Cheat code text input overlay
-                            if cheat_input_mode {
-                                let input_y = cb_bottom - 4;
-                                for dy in 0..24 {
-                                    for dx in 0..160 {
-                                        let x = 48 + dx;
-                                        let y = input_y * 8 + dy;
-                                        if y < 240 && x < 256 {
-                                            menu_framebuffer[y * 256 + x] = MENU_BG;
-                                        }
-                                    }
-                                }
-                                draw_text_8x8(
-                                    &mut menu_framebuffer,
-                                    "GAME GENIE CODE:",
-                                    7,
-                                    input_y,
-                                    0xF8D878,
-                                );
-                                let display = if cheat_input_buffer.is_empty() {
-                                    "________"
-                                } else {
-                                    &cheat_input_buffer
-                                };
-                                draw_text_8x8(
-                                    &mut menu_framebuffer,
-                                    display,
-                                    9,
-                                    input_y + 1,
-                                    0xFCFCFC,
-                                );
-                            }
-
-                            // Status message
-                            if cheat_message_timer > 0 {
-                                cheat_message_timer -= 1;
-                                if let Some(ref msg) = cheat_message {
-                                    draw_text_centered_8x8(
-                                        &mut menu_framebuffer,
-                                        msg,
-                                        cb_bottom - 2,
-                                        0x44FF44,
-                                    );
-                                }
-                                if cheat_message_timer == 0 {
-                                    cheat_message = None;
-                                }
-                            }
-
-                            draw_text_centered_8x8(
-                                &mut menu_framebuffer,
-                                "ESC:BACK  A:TOGGLE  BS:DEL",
-                                cb_bottom - 1,
-                                MENU_DARK_GRAY,
-                            );
-                        }
-
-                        // Netplay submenu overlay
-                        if netplay_submenu {
-                            // Draw overlay box over the pause menu
-                            let nb_left = 7;
-                            let nb_right = 25;
-                            let nb_top = 10;
-                            let nb_bottom = 22;
-                            for ty in nb_top..nb_bottom {
-                                for tx in nb_left..nb_right {
-                                    let px = tx * 8;
-                                    let py = ty * 8;
-                                    for dy in 0..8 {
-                                        for dx in 0..8 {
-                                            let x = px + dx;
-                                            let y = py + dy;
-                                            if y < 240 && x < 256 {
-                                                menu_framebuffer[y * 256 + x] = MENU_PANEL;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            // Border
-                            for tx in nb_left..nb_right {
-                                let px = tx * 8;
-                                for dx in 0..8 {
-                                    let x = px + dx;
-                                    let yt = nb_top * 8;
-                                    let yb = nb_bottom * 8 - 1;
-                                    if yt < 240 && x < 256 {
-                                        menu_framebuffer[yt * 256 + x] = MENU_LIGHT_BLUE;
-                                    }
-                                    if yb < 240 && x < 256 {
-                                        menu_framebuffer[yb * 256 + x] = MENU_LIGHT_BLUE;
-                                    }
-                                }
-                            }
-                            for ty in nb_top..nb_bottom {
-                                let py = ty * 8;
-                                for dy in 0..8 {
-                                    let y = py + dy;
-                                    if y < 240 {
-                                        let xl = nb_left * 8;
-                                        let xr = nb_right * 8 - 1;
-                                        menu_framebuffer[y * 256 + xl] = MENU_LIGHT_BLUE;
-                                        if xr < 256 {
-                                            menu_framebuffer[y * 256 + xr] = MENU_LIGHT_BLUE;
-                                        }
-                                    }
-                                }
-                            }
-
-                            draw_text_centered_8x8(
-                                &mut menu_framebuffer,
-                                "\x11 NETPLAY \x11",
-                                nb_top + 1,
-                                MENU_GOLD,
-                            );
-
-                            // Status line
-                            let status_color = if netplay.is_connected() {
-                                0x44FF44u32
-                            } else {
-                                MENU_GRAY
-                            };
-                            draw_text_centered_8x8(
-                                &mut menu_framebuffer,
-                                netplay.status_text(),
-                                nb_top + 2,
-                                status_color,
-                            );
-
-                            let host_label = format!("HOST (PORT {})", netplay.port);
-                            let delay_str = format!("INPUT DELAY: {}", netplay.input_delay);
-                            let port_str = if netplay_editing_port {
-                                format!("PORT: {}_", netplay_port_input)
-                            } else {
-                                format!("PORT: {}", netplay_port_input)
-                            };
-                            let np_items: [&str; 5] =
-                                [&port_str, &host_label, "JOIN...", "DISCONNECT", &delay_str];
-                            for (i, item) in np_items.iter().enumerate() {
-                                let row = nb_top + 4 + i * 2;
-                                let is_sel = i == netplay_selected;
-                                if is_sel {
-                                    draw_highlight_bar(
-                                        &mut menu_framebuffer,
-                                        row * 8,
-                                        8,
-                                        nb_left * 8 + 4,
-                                        nb_right * 8 - 4,
-                                        MENU_SELECTION_BG,
-                                    );
-                                    draw_char_8x8(
-                                        &mut menu_framebuffer,
-                                        '\x10',
-                                        nb_left + 1,
-                                        row,
-                                        MENU_WHITE,
-                                    );
-                                }
-                                let color = if is_sel { MENU_WHITE } else { MENU_GRAY };
-                                draw_text_8x8(&mut menu_framebuffer, item, nb_left + 2, row, color);
-                            }
-
-                            // IP input overlay when editing
-                            if netplay_ip_editing {
-                                let ip_y = (nb_top + 9) * 8;
-                                for dy in 0..16 {
-                                    for dx in 0..128 {
-                                        let x = 64 + dx;
-                                        let y = ip_y + dy;
-                                        if y < 240 && x < 256 {
-                                            menu_framebuffer[y * 256 + x] = MENU_BG;
-                                        }
-                                    }
-                                }
-                                draw_text_8x8(
-                                    &mut menu_framebuffer,
-                                    "IP:PORT:",
-                                    9,
-                                    nb_top + 9,
-                                    0xF8D878,
-                                );
-                                let ip_display = if netplay_ip_input.is_empty() {
-                                    "_"
-                                } else {
-                                    &netplay_ip_input
-                                };
-                                draw_text_8x8(
-                                    &mut menu_framebuffer,
-                                    ip_display,
-                                    9,
-                                    nb_top + 11,
-                                    0xFCFCFC,
-                                );
-                            }
-
-                            // Port input overlay when editing
-                            if netplay_editing_port {
-                                let port_y = (nb_top + 5) * 8;
-                                for dy in 0..16 {
-                                    for dx in 0..80 {
-                                        let x = 88 + dx;
-                                        let y = port_y + dy;
-                                        if y < 240 && x < 256 {
-                                            menu_framebuffer[y * 256 + x] = MENU_BG;
-                                        }
-                                    }
-                                }
-                                draw_text_8x8(
-                                    &mut menu_framebuffer,
-                                    "PORT:",
-                                    12,
-                                    nb_top + 5,
-                                    0xF8D878,
-                                );
-                                let port_display = if netplay_port_input.is_empty() {
-                                    "_"
-                                } else {
-                                    &netplay_port_input
-                                };
-                                draw_text_8x8(
-                                    &mut menu_framebuffer,
-                                    port_display,
-                                    18,
-                                    nb_top + 5,
-                                    0xFCFCFC,
-                                );
-                            }
-
-                            draw_text_centered_8x8(
-                                &mut menu_framebuffer,
-                                "ESC:BACK  A:SELECT",
-                                nb_bottom - 1,
-                                MENU_DARK_GRAY,
-                            );
-                        }
-
-                        // Achievement submenu overlay
-                        if achievement_submenu {
-                            let ab_left = 4;
-                            let ab_right = 28;
-                            let ab_top = 5;
-                            let ab_bottom = 27;
-                            // Fill background
-                            for ty in ab_top..ab_bottom {
-                                for tx in ab_left..ab_right {
-                                    let px = tx * 8;
-                                    let py = ty * 8;
-                                    for dy in 0..8 {
-                                        for dx in 0..8 {
-                                            let x = px + dx;
-                                            let y = py + dy;
-                                            if y < 240 && x < 256 {
-                                                menu_framebuffer[y * 256 + x] = 0x0C0C3C;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            // Border
-                            for tx in ab_left..ab_right {
-                                let px = tx * 8;
-                                for dx in 0..8 {
-                                    let x = px + dx;
-                                    let yt = ab_top * 8;
-                                    let yb = ab_bottom * 8 - 1;
-                                    if yt < 240 && x < 256 {
-                                        menu_framebuffer[yt * 256 + x] = MENU_GOLD;
-                                    }
-                                    if yb < 240 && x < 256 {
-                                        menu_framebuffer[yb * 256 + x] = MENU_GOLD;
-                                    }
-                                }
-                            }
-                            for ty in ab_top..ab_bottom {
-                                let py = ty * 8;
-                                for dy in 0..8 {
-                                    let y = py + dy;
-                                    if y < 240 {
-                                        let xl = ab_left * 8;
-                                        let xr = ab_right * 8 - 1;
-                                        menu_framebuffer[y * 256 + xl] = MENU_GOLD;
-                                        if xr < 256 {
-                                            menu_framebuffer[y * 256 + xr] = MENU_GOLD;
-                                        }
-                                    }
-                                }
-                            }
-
-                            let title = if achievement_engine.game_title.is_empty() {
-                                "ACHIEVEMENTS".to_string()
-                            } else {
-                                achievement_engine.game_title.to_string()
-                            };
-                            draw_text_centered_8x8(
-                                &mut menu_framebuffer,
-                                &title,
-                                ab_top + 1,
-                                MENU_GOLD,
-                            );
-
-                            let stats = format!(
-                                "{}/{} UNLOCKED  {}PTS",
-                                achievement_engine.unlocked_count,
-                                achievement_engine.achievements.len(),
-                                achievement_engine.total_points
-                            );
-                            draw_text_centered_8x8(
-                                &mut menu_framebuffer,
-                                &stats,
-                                ab_top + 2,
-                                MENU_WHITE,
-                            );
-
-                            // List achievements (up to 16 visible)
-                            let max_visible =
-                                (ab_bottom - ab_top - 4).min(achievement_engine.achievements.len());
-                            for (i, ach) in achievement_engine
-                                .achievements
-                                .iter()
-                                .take(max_visible)
-                                .enumerate()
-                            {
-                                let row = ab_top + 4 + i;
-                                if row >= ab_bottom - 1 {
-                                    break;
-                                }
-                                let icon = if ach.unlocked { "\x0F" } else { "." };
-                                let label = format!("{} {} ({})", icon, ach.title, ach.points);
-                                let color = if ach.unlocked { 0x44FF44u32 } else { MENU_GRAY };
-                                draw_text_8x8(
-                                    &mut menu_framebuffer,
-                                    &label,
-                                    ab_left + 1,
-                                    row,
-                                    color,
-                                );
-                            }
-
-                            if achievement_engine.achievements.is_empty() {
-                                draw_text_centered_8x8(
-                                    &mut menu_framebuffer,
-                                    "NO ACHIEVEMENTS LOADED",
-                                    ab_top + 6,
-                                    MENU_DARK_GRAY,
-                                );
-                                draw_text_centered_8x8(
-                                    &mut menu_framebuffer,
-                                    "PLACE JSON FILES IN",
-                                    ab_top + 8,
-                                    MENU_DARK_GRAY,
-                                );
-                                draw_text_centered_8x8(
-                                    &mut menu_framebuffer,
-                                    "~/.nes-emulator/",
-                                    ab_top + 10,
-                                    MENU_DARK_GRAY,
-                                );
-                                draw_text_centered_8x8(
-                                    &mut menu_framebuffer,
-                                    "achievements/",
-                                    ab_top + 11,
-                                    MENU_DARK_GRAY,
-                                );
-                            }
-
-                            draw_text_centered_8x8(
-                                &mut menu_framebuffer,
-                                "ESC:BACK",
-                                ab_bottom - 1,
-                                MENU_DARK_GRAY,
-                            );
-                        }
-
-                        // Controls reference page overlay
-                        if controls_submenu {
-                            // Fill entire framebuffer for full-screen reference page
-                            for pixel in menu_framebuffer.iter_mut().take(256 * 240) {
-                                *pixel = MENU_BG;
-                            }
-
-                            // Title
-                            draw_text_centered_8x8(
-                                &mut menu_framebuffer,
-                                "\x11 CONTROLS \x11",
-                                1,
-                                MENU_GOLD,
-                            );
-
-                            // Separator
-                            let sep_y = 2 * 8 + 4;
-                            for x in 8..248 {
-                                if x % 4 < 2 {
-                                    menu_framebuffer[sep_y * 256 + x] = MENU_DARK_GRAY;
-                                }
-                            }
-
-                            // --- Player 1 & 2 Keyboard ---
-                            draw_text_8x8(&mut menu_framebuffer, "P1 KEYBOARD", 2, 3, MENU_GOLD);
-                            draw_text_8x8(&mut menu_framebuffer, "P2 KEYBOARD", 18, 3, MENU_GOLD);
-
-                            let kb1 = &config.input_bindings.keyboard_p1;
-                            let kb2 = &config.input_bindings.keyboard_p2;
-                            let kb_rows: [(&str, &str, &str); 10] = [
-                                ("Up", &kb1.up, &kb2.up),
-                                ("Down", &kb1.down, &kb2.down),
-                                ("Left", &kb1.left, &kb2.left),
-                                ("Right", &kb1.right, &kb2.right),
-                                ("A", &kb1.a, &kb2.a),
-                                ("B", &kb1.b, &kb2.b),
-                                ("Start", &kb1.start, &kb2.start),
-                                ("Select", &kb1.select, &kb2.select),
-                                ("TrboA", &kb1.turbo_a, &kb2.turbo_a),
-                                ("TrboB", &kb1.turbo_b, &kb2.turbo_b),
-                            ];
-                            for (i, (label, v1, v2)) in kb_rows.iter().enumerate() {
-                                let y = 4 + i;
-                                draw_text_8x8(&mut menu_framebuffer, label, 2, y, MENU_GRAY);
-                                draw_text_8x8(&mut menu_framebuffer, v1, 9, y, MENU_WHITE);
-                                draw_text_8x8(&mut menu_framebuffer, label, 18, y, MENU_GRAY);
-                                draw_text_8x8(&mut menu_framebuffer, v2, 25, y, MENU_WHITE);
-                            }
-
-                            // --- Controller P1 & P2 ---
-                            draw_text_8x8(&mut menu_framebuffer, "CONTROLLER P1", 2, 15, MENU_GOLD);
-                            draw_text_8x8(
-                                &mut menu_framebuffer,
-                                "CONTROLLER P2",
-                                18,
-                                15,
-                                MENU_GOLD,
-                            );
-
-                            let ct1 = &config.input_bindings.controller_p1;
-                            let ct2 = &config.input_bindings.controller_p2;
-                            let ct_rows: [(&str, &str, &str); 6] = [
-                                ("A", &ct1.a, &ct2.a),
-                                ("B", &ct1.b, &ct2.b),
-                                ("TrboA", &ct1.turbo_a, &ct2.turbo_a),
-                                ("TrboB", &ct1.turbo_b, &ct2.turbo_b),
-                                ("Start", &ct1.start, &ct2.start),
-                                ("Select", &ct1.select, &ct2.select),
-                            ];
-                            for (i, (label, v1, v2)) in ct_rows.iter().enumerate() {
-                                let y = 16 + i;
-                                draw_text_8x8(&mut menu_framebuffer, label, 2, y, MENU_GRAY);
-                                draw_text_8x8(&mut menu_framebuffer, v1, 9, y, MENU_WHITE);
-                                draw_text_8x8(&mut menu_framebuffer, label, 18, y, MENU_GRAY);
-                                draw_text_8x8(&mut menu_framebuffer, v2, 25, y, MENU_WHITE);
-                            }
-
-                            // --- System Shortcuts ---
-                            draw_text_centered_8x8(
-                                &mut menu_framebuffer,
-                                "SYSTEM SHORTCUTS",
-                                23,
-                                MENU_GOLD,
-                            );
-
-                            draw_text_8x8(&mut menu_framebuffer, "Pause", 2, 24, MENU_GRAY);
-                            draw_text_8x8(&mut menu_framebuffer, "Escape", 9, 24, MENU_WHITE);
-                            draw_text_8x8(&mut menu_framebuffer, "Save", 18, 24, MENU_GRAY);
-                            draw_text_8x8(&mut menu_framebuffer, "F5", 25, 24, MENU_WHITE);
-
-                            draw_text_8x8(&mut menu_framebuffer, "Load", 2, 25, MENU_GRAY);
-                            draw_text_8x8(&mut menu_framebuffer, "F9", 9, 25, MENU_WHITE);
-                            draw_text_8x8(&mut menu_framebuffer, "Rewind", 18, 25, MENU_GRAY);
-                            draw_text_8x8(&mut menu_framebuffer, "Bksp", 25, 25, MENU_WHITE);
-
-                            draw_text_8x8(&mut menu_framebuffer, "FF", 2, 26, MENU_GRAY);
-                            draw_text_8x8(&mut menu_framebuffer, "Tab", 9, 26, MENU_WHITE);
-                            draw_text_8x8(&mut menu_framebuffer, "Reset", 18, 26, MENU_GRAY);
-                            draw_text_8x8(&mut menu_framebuffer, "Ctrl+R", 25, 26, MENU_WHITE);
-
-                            draw_text_8x8(&mut menu_framebuffer, "Record", 2, 27, MENU_GRAY);
-                            draw_text_8x8(&mut menu_framebuffer, "Shft+R", 9, 27, MENU_WHITE);
-                            draw_text_8x8(&mut menu_framebuffer, "Play", 18, 27, MENU_GRAY);
-                            draw_text_8x8(&mut menu_framebuffer, "Shft+P", 25, 27, MENU_WHITE);
-
-                            draw_text_centered_8x8(
-                                &mut menu_framebuffer,
-                                "ESC TO GO BACK",
-                                29,
-                                MENU_DARK_GRAY,
-                            );
-                        }
-
-                        // Now pass through CRT filter (same as menu rendering)
+                        render_pause_ui_to_fb(
+                            &mut menu_framebuffer,
+                            &bus.ppu.frame_data,
+                            &mut game_ui,
+                            &config,
+                            &bus.cheats,
+                            &netplay,
+                            script_engine.as_ref(),
+                            &achievement_engine,
+                            &recorder,
+                            &netplay_port_input,
+                            &netplay_ip_input,
+                            &current_rom_name,
+                            &current_rom_path,
+                        );
                         let dt = if barrel_distortion {
                             &distortion_table
                         } else {
@@ -12214,7 +13253,6 @@ fn main() {
                                 config.crt_config.brightness as i32,
                                 config.crt_config.contrast as i32,
                             );
-                            // Phosphor bloom — bright pixels glow into neighbors
                             apply_phosphor_bloom(
                                 &mut crt_buffer,
                                 SCREEN_W,
@@ -12227,17 +13265,6 @@ fn main() {
                                 SCREEN_H,
                                 config.crt_config.phosphor_warmth as u32,
                             );
-                            // Apply chromatic aberration to crt_buffer (screen area only)
-                            if glass_intensity > 30 {
-                                apply_chromatic_aberration(
-                                    &mut ca_temp,
-                                    &crt_buffer,
-                                    &ca_table,
-                                    SCREEN_W,
-                                    SCREEN_H,
-                                );
-                                std::mem::swap(&mut crt_buffer, &mut ca_temp);
-                            }
                         } else {
                             scale_simple(&menu_framebuffer, &mut crt_buffer);
                         }
@@ -12248,7 +13275,8 @@ fn main() {
                             &screen_curve_table,
                             WINDOW_WIDTH,
                         );
-                        if crt_enabled && glass_intensity > 0 {
+                        let effective_glass = glass_intensity.min(MENU_GLASS_INTENSITY_CAP);
+                        if crt_enabled && effective_glass > 0 {
                             apply_glass_effects(
                                 &mut composite_buffer,
                                 &crt_buffer,
@@ -12256,296 +13284,24 @@ fn main() {
                                 &glass_thickness_table,
                                 &ghost_alpha_table,
                                 WINDOW_WIDTH,
-                                glass_intensity,
+                                effective_glass,
                                 false,
                                 SCREEN_W,
                             );
                         }
-
-                        // Render save state thumbnail in pause menu(composite buffer)
-                        // Position thumbnail to the right of the pause menu box
-                        let thumb_scale = 2usize;
-                        let thumb_w = 64 * thumb_scale;
-                        let thumb_h = 60 * thumb_scale;
-                        // Place thumbnail right of center, aligned with save/load items
-                        // The NES screen maps to SCREEN_X..SCREEN_X+SCREEN_W in composite
-                        // Menu box right edge is at tile 26 = pixel 208 in NES coords
-                        // Scale factor from NES to screen: SCREEN_W / 256
-                        let scale_x = SCREEN_W as f32 / 256.0;
-                        let scale_y = SCREEN_H as f32 / 240.0;
-                        let thumb_cx = SCREEN_X + ((26 * 8 + 8) as f32 * scale_x) as usize;
-                        let thumb_cy = SCREEN_Y + ((12 * 8) as f32 * scale_y) as usize;
-                        let slot_idx = (current_save_slot as usize).saturating_sub(1).min(3);
-                        if let Some(ref thumb_data) = thumbnail_cache[slot_idx] {
-                            // Render thumbnail upscaled 2×
-                            for ty in 0..60usize {
-                                for tx in 0..64usize {
-                                    let src = (ty * 64 + tx) * 3;
-                                    if src + 2 >= thumb_data.len() {
-                                        continue;
-                                    }
-                                    let r = thumb_data[src] as u32;
-                                    let g = thumb_data[src + 1] as u32;
-                                    let b = thumb_data[src + 2] as u32;
-                                    let color = (r << 16) | (g << 8) | b;
-                                    for sy in 0..thumb_scale {
-                                        for sx in 0..thumb_scale {
-                                            let px = thumb_cx + tx * thumb_scale + sx;
-                                            let py = thumb_cy + ty * thumb_scale + sy;
-                                            if px < WINDOW_WIDTH && py < WINDOW_HEIGHT {
-                                                let idx = py * WINDOW_WIDTH + px;
-                                                if idx < composite_buffer.len() {
-                                                    composite_buffer[idx] = color;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            // Border around thumbnail
-                            for dx in 0..thumb_w + 2 {
-                                let bx = thumb_cx + dx - 1;
-                                let by_top = thumb_cy.saturating_sub(1);
-                                let by_bot = thumb_cy + thumb_h;
-                                if bx < WINDOW_WIDTH {
-                                    if by_top < WINDOW_HEIGHT {
-                                        composite_buffer[by_top * WINDOW_WIDTH + bx] = 0x4444AA;
-                                    }
-                                    if by_bot < WINDOW_HEIGHT {
-                                        composite_buffer[by_bot * WINDOW_WIDTH + bx] = 0x4444AA;
-                                    }
-                                }
-                            }
-                            for dy in 0..thumb_h {
-                                let by = thumb_cy + dy;
-                                let bx_l = thumb_cx.saturating_sub(1);
-                                let bx_r = thumb_cx + thumb_w;
-                                if by < WINDOW_HEIGHT {
-                                    if bx_l < WINDOW_WIDTH {
-                                        composite_buffer[by * WINDOW_WIDTH + bx_l] = 0x4444AA;
-                                    }
-                                    if bx_r < WINDOW_WIDTH {
-                                        composite_buffer[by * WINDOW_WIDTH + bx_r] = 0x4444AA;
-                                    }
-                                }
-                            }
-                            // Slot label above thumbnail
-                            let label = format!("SLOT {}", current_save_slot);
-                            draw_text(
-                                &mut composite_buffer,
-                                &label,
-                                thumb_cx,
-                                thumb_cy.saturating_sub(10),
-                                0xF8D878,
-                                WINDOW_WIDTH,
-                            );
-                        } else {
-                            // Empty slot: dark background with "EMPTY" text
-                            for dy in 0..thumb_h {
-                                for dx in 0..thumb_w {
-                                    let px = thumb_cx + dx;
-                                    let py = thumb_cy + dy;
-                                    if px < WINDOW_WIDTH && py < WINDOW_HEIGHT {
-                                        let idx = py * WINDOW_WIDTH + px;
-                                        if idx < composite_buffer.len() {
-                                            composite_buffer[idx] = 0x181830;
-                                        }
-                                    }
-                                }
-                            }
-                            // Border
-                            for dx in 0..thumb_w + 2 {
-                                let bx = thumb_cx + dx - 1;
-                                let by_top = thumb_cy.saturating_sub(1);
-                                let by_bot = thumb_cy + thumb_h;
-                                if bx < WINDOW_WIDTH {
-                                    if by_top < WINDOW_HEIGHT {
-                                        composite_buffer[by_top * WINDOW_WIDTH + bx] = 0x333366;
-                                    }
-                                    if by_bot < WINDOW_HEIGHT {
-                                        composite_buffer[by_bot * WINDOW_WIDTH + bx] = 0x333366;
-                                    }
-                                }
-                            }
-                            for dy in 0..thumb_h {
-                                let by = thumb_cy + dy;
-                                let bx_l = thumb_cx.saturating_sub(1);
-                                let bx_r = thumb_cx + thumb_w;
-                                if by < WINDOW_HEIGHT {
-                                    if bx_l < WINDOW_WIDTH {
-                                        composite_buffer[by * WINDOW_WIDTH + bx_l] = 0x333366;
-                                    }
-                                    if bx_r < WINDOW_WIDTH {
-                                        composite_buffer[by * WINDOW_WIDTH + bx_r] = 0x333366;
-                                    }
-                                }
-                            }
-                            let label = format!("SLOT {}", current_save_slot);
-                            draw_text(
-                                &mut composite_buffer,
-                                &label,
-                                thumb_cx,
-                                thumb_cy.saturating_sub(10),
-                                0xF8D878,
-                                WINDOW_WIDTH,
-                            );
-                            let empty_x = thumb_cx + (thumb_w - 5 * 4) / 2;
-                            let empty_y = thumb_cy + (thumb_h - 5) / 2;
-                            draw_text(
-                                &mut composite_buffer,
-                                "EMPTY",
-                                empty_x,
-                                empty_y,
-                                0x666688,
-                                WINDOW_WIDTH,
-                            );
+                    } else if game_ui.quick_overlay {
+                        game_ui.pause_cursor_timer += 1;
+                        if game_ui.pause_cursor_timer >= 30 {
+                            game_ui.pause_cursor_timer = 0;
+                            game_ui.pause_cursor_visible = !game_ui.pause_cursor_visible;
                         }
-                    } else if quick_overlay {
-                        // Quick overlay rendering
-                        // Darken the CRT output by 50%
-                        for i in 0..menu_framebuffer.len().min(bus.ppu.frame_data.len()) {
-                            let p = bus.ppu.frame_data[i];
-                            let r = ((p >> 16) & 0xFF) >> 1;
-                            let g = ((p >> 8) & 0xFF) >> 1;
-                            let b = (p & 0xFF) >> 1;
-                            menu_framebuffer[i] = (r << 16) | (g << 8) | b;
-                        }
-
-                        // Draw centered overlay box (compact: 24 tiles wide × 14 tiles tall)
-                        let box_left: usize = 4;
-                        let box_right: usize = 28;
-                        let box_top: usize = 8;
-                        let box_bottom: usize = 22;
-
-                        // Fill box background
-                        for ty in box_top..box_bottom {
-                            for tx in box_left..box_right {
-                                let px = tx * 8;
-                                let py = ty * 8;
-                                for dy in 0..8 {
-                                    for dx in 0..8 {
-                                        let x = px + dx;
-                                        let y = py + dy;
-                                        if y < 240 && x < 256 {
-                                            menu_framebuffer[y * 256 + x] = 0x0A0A1A;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Border
-                        for tx in box_left..box_right {
-                            let px = tx * 8;
-                            for dx in 0..8 {
-                                let x = px + dx;
-                                let yt = box_top * 8;
-                                let yb = box_bottom * 8 - 1;
-                                if yt < 240 && x < 256 {
-                                    menu_framebuffer[yt * 256 + x] = 0x4080C0;
-                                    if yt + 1 < 240 {
-                                        menu_framebuffer[(yt + 1) * 256 + x] = 0x4080C0;
-                                    }
-                                }
-                                if yb < 240 && x < 256 {
-                                    menu_framebuffer[yb * 256 + x] = 0x4080C0;
-                                    if yb > 0 {
-                                        menu_framebuffer[(yb - 1) * 256 + x] = 0x4080C0;
-                                    }
-                                }
-                            }
-                        }
-                        for ty in box_top..box_bottom {
-                            let py = ty * 8;
-                            for dy in 0..8 {
-                                let y = py + dy;
-                                if y < 240 {
-                                    let xl = box_left * 8;
-                                    let xr = box_right * 8 - 1;
-                                    if xl < 256 {
-                                        menu_framebuffer[y * 256 + xl] = 0x4080C0;
-                                        menu_framebuffer[y * 256 + xl + 1] = 0x4080C0;
-                                    }
-                                    if xr < 256 {
-                                        menu_framebuffer[y * 256 + xr] = 0x4080C0;
-                                        if xr > 0 {
-                                            menu_framebuffer[y * 256 + xr - 1] = 0x4080C0;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Title
-                        draw_text_centered_8x8(
+                        render_quick_overlay_to_fb(
                             &mut menu_framebuffer,
-                            "\x11 QUICK MENU \x11",
-                            box_top + 1,
-                            MENU_GOLD,
+                            &bus.ppu.frame_data,
+                            &game_ui,
+                            &config,
+                            &current_rom_path,
                         );
-
-                        // Separator
-                        let sep_y = (box_top + 2) * 8 + 4;
-                        for x in (box_left * 8 + 8)..(box_right * 8 - 8) {
-                            if x % 4 < 2 && sep_y < 240 {
-                                menu_framebuffer[sep_y * 256 + x] = 0x404040;
-                            }
-                        }
-
-                        // Menu items
-                        let fav_label = if is_favorite(&config, &current_rom_path) {
-                            "\x11 REMOVE FAVORITE"
-                        } else {
-                            "\x11 ADD FAVORITE"
-                        };
-                        let save_label = format!("SAVE STATE  [SLOT {}]", current_save_slot);
-                        let load_label = format!("LOAD STATE  [SLOT {}]", current_save_slot);
-                        let items: [&str; 6] = [
-                            "\x10 RESUME",
-                            &save_label,
-                            &load_label,
-                            fav_label,
-                            "MORE OPTIONS...",
-                            "RETURN TO MENU",
-                        ];
-
-                        for (i, item) in items.iter().enumerate() {
-                            let row = box_top + 3 + i;
-                            let is_selected = i == quick_overlay_selected;
-
-                            if is_selected {
-                                draw_highlight_bar(
-                                    &mut menu_framebuffer,
-                                    row * 8,
-                                    8,
-                                    box_left * 8 + 4,
-                                    box_right * 8 - 4,
-                                    0x2A2A6A,
-                                );
-                            }
-
-                            let color = if is_selected { 0xFFFFFF } else { 0xA0A0A0 };
-                            if is_selected {
-                                draw_char_8x8(
-                                    &mut menu_framebuffer,
-                                    '\x10',
-                                    box_left + 1,
-                                    row,
-                                    0xFFFFFF,
-                                );
-                            }
-                            draw_text_8x8(&mut menu_framebuffer, item, box_left + 2, row, color);
-                        }
-
-                        // Hint at bottom
-                        draw_text_centered_8x8(
-                            &mut menu_framebuffer,
-                            "B:CLOSE  L/R:SLOT",
-                            box_bottom - 1,
-                            0x606060,
-                        );
-
-                        // Pass through CRT filter (same as pause menu rendering)
                         let dt = if barrel_distortion {
                             &distortion_table
                         } else {
@@ -12574,16 +13330,6 @@ fn main() {
                                 SCREEN_H,
                                 config.crt_config.phosphor_warmth as u32,
                             );
-                            if glass_intensity > 30 {
-                                apply_chromatic_aberration(
-                                    &mut ca_temp,
-                                    &crt_buffer,
-                                    &ca_table,
-                                    SCREEN_W,
-                                    SCREEN_H,
-                                );
-                                std::mem::swap(&mut crt_buffer, &mut ca_temp);
-                            }
                         } else {
                             scale_simple(&menu_framebuffer, &mut crt_buffer);
                         }
@@ -12594,7 +13340,8 @@ fn main() {
                             &screen_curve_table,
                             WINDOW_WIDTH,
                         );
-                        if crt_enabled && glass_intensity > 0 {
+                        let effective_glass = glass_intensity.min(MENU_GLASS_INTENSITY_CAP);
+                        if crt_enabled && effective_glass > 0 {
                             apply_glass_effects(
                                 &mut composite_buffer,
                                 &crt_buffer,
@@ -12602,7 +13349,7 @@ fn main() {
                                 &glass_thickness_table,
                                 &ghost_alpha_table,
                                 WINDOW_WIDTH,
-                                glass_intensity,
+                                effective_glass,
                                 false,
                                 SCREEN_W,
                             );
@@ -12612,14 +13359,9 @@ fn main() {
                     window
                         .update_with_buffer(&composite_buffer, WINDOW_WIDTH, WINDOW_HEIGHT)
                         .expect("Failed to update window");
-
-                    // Mouse click handling for console interactions (only when not paused)
-                    if !paused {
-                        let _mouse_down = window.get_mouse_down(minifb::MouseButton::Left);
-                    }
                 } else {
                     next_state = Some(EmulatorState::Menu(MenuState::new()));
-                    window_title = format!("OxideNES v{}", env!("OXIDENES_VERSION"));
+                    window_title = version_banner();
                     window.set_title(&window_title);
                 }
             }
@@ -13877,9 +14619,8 @@ fn get_small_glyph(ch: char) -> [u8; 5] {
     }
 }
 
-#[allow(clippy::ptr_arg)]
 fn draw_text(
-    frame: &mut Vec<u32>,
+    frame: &mut [u32],
     text: &str,
     start_x: usize,
     start_y: usize,
@@ -14521,5 +15262,1312 @@ mod tests {
             bottom_shadow < 20,
             "expected dark bottom shadow with no stand at y=866, got luma={bottom_shadow}"
         );
+    }
+
+    mod ui_ux_tests {
+        use super::*;
+        use oxidenes::achievements::{Achievement, AchievementEngine};
+        use oxidenes::bus::GameGenieCode;
+        use oxidenes::file_browser::{FileBrowser, FileBrowserEntry};
+        use oxidenes::metaos::{CartridgeInspectorInfo, RomProvenance, ShelfEntry};
+        use oxidenes::rendering::CrtMaskMode;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        fn ui_temp_dir(label: &str) -> PathBuf {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock")
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "oxidenes-uiux-{label}-{}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).expect("create ui temp dir");
+            dir
+        }
+
+        fn assert_fullscreen_frame_intact(fb: &[u32], ctx: &str) {
+            assert_eq!(fb.len(), 256 * 240, "{ctx}: expected 256x240 framebuffer");
+
+            for y in 0..240usize {
+                for x in (0..16usize).chain(240..256usize) {
+                    assert_eq!(
+                        fb[y * 256 + x],
+                        MENU_BG,
+                        "{ctx}: pixel leaked into horizontal outer margin at ({x}, {y})"
+                    );
+                }
+            }
+            for y in (0..8usize).chain(230..240usize) {
+                for x in 0..256usize {
+                    assert_eq!(
+                        fb[y * 256 + x],
+                        MENU_BG,
+                        "{ctx}: pixel leaked into vertical outer margin at ({x}, {y})"
+                    );
+                }
+            }
+
+            for x in 16..240usize {
+                let expected_top_outer = if x == 18 || x == 237 {
+                    MENU_BORDER_DIM
+                } else {
+                    MENU_LIGHT_BLUE
+                };
+                assert_eq!(
+                    fb[10 * 256 + x],
+                    expected_top_outer,
+                    "{ctx}: top outer border damaged at x={x}"
+                );
+                let expected_top_inner = if x == 16 || x == 239 {
+                    MENU_LIGHT_BLUE
+                } else {
+                    MENU_BORDER_DIM
+                };
+                assert_eq!(
+                    fb[12 * 256 + x],
+                    expected_top_inner,
+                    "{ctx}: top inner border damaged at x={x}"
+                );
+                assert_eq!(
+                    fb[227 * 256 + x],
+                    MENU_BORDER_DIM,
+                    "{ctx}: bottom inner border damaged at x={x}"
+                );
+                assert_eq!(
+                    fb[229 * 256 + x],
+                    MENU_LIGHT_BLUE,
+                    "{ctx}: bottom outer border damaged at x={x}"
+                );
+            }
+
+            for y in 16..224usize {
+                assert_eq!(
+                    fb[y * 256 + 16],
+                    MENU_LIGHT_BLUE,
+                    "{ctx}: left outer border damaged at y={y}"
+                );
+                assert_eq!(
+                    fb[y * 256 + 17],
+                    MENU_BG,
+                    "{ctx}: left gutter damaged at y={y}"
+                );
+                assert_eq!(
+                    fb[y * 256 + 18],
+                    MENU_BORDER_DIM,
+                    "{ctx}: left inner border damaged at y={y}"
+                );
+                assert_eq!(
+                    fb[y * 256 + 237],
+                    MENU_BORDER_DIM,
+                    "{ctx}: right inner border damaged at y={y}"
+                );
+                assert_eq!(
+                    fb[y * 256 + 238],
+                    MENU_BG,
+                    "{ctx}: right gutter damaged at y={y}"
+                );
+                assert_eq!(
+                    fb[y * 256 + 239],
+                    MENU_LIGHT_BLUE,
+                    "{ctx}: right outer border damaged at y={y}"
+                );
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn assert_modal_box_intact(
+            fb: &[u32],
+            box_left: usize,
+            box_right: usize,
+            box_top: usize,
+            box_bottom: usize,
+            outside_px: u32,
+            border_color: u32,
+            ctx: &str,
+        ) {
+            assert_eq!(fb.len(), 256 * 240, "{ctx}: expected 256x240 framebuffer");
+            let x_start = box_left * 8;
+            let x_end = box_right * 8;
+            let y_start = box_top * 8;
+            let y_end = box_bottom * 8;
+
+            for y in 0..240usize {
+                for x in 0..256usize {
+                    let in_box = x >= x_start && x < x_end && y >= y_start && y < y_end;
+                    if !in_box {
+                        assert_eq!(
+                            fb[y * 256 + x],
+                            outside_px,
+                            "{ctx}: pixel leaked outside modal at ({x}, {y})"
+                        );
+                    }
+                }
+            }
+
+            for x in x_start..x_end {
+                for &by in &[y_start, y_start + 1, y_end - 2, y_end - 1] {
+                    assert_eq!(
+                        fb[by * 256 + x],
+                        border_color,
+                        "{ctx}: horizontal modal border damaged at ({x}, {by})"
+                    );
+                }
+            }
+            for y in y_start..y_end {
+                for &bx in &[x_start, x_start + 1, x_end - 2, x_end - 1] {
+                    assert_eq!(
+                        fb[y * 256 + bx],
+                        border_color,
+                        "{ctx}: vertical modal border damaged at ({bx}, {y})"
+                    );
+                }
+            }
+        }
+
+        fn make_synthetic_shelf_entry(title: &str, path: &str, broken: bool) -> ShelfEntry {
+            ShelfEntry {
+                path: path.to_string(),
+                display_title: title.to_string(),
+                file_name: format!("{title}.nes"),
+                is_builtin: false,
+                is_favorite: false,
+                is_recent: false,
+                provenance: RomProvenance::Symlink {
+                    target: PathBuf::from("/tmp/synthetic_source_cart.nes"),
+                    broken,
+                },
+                is_broken_link: broken,
+                existing_slots: vec![1, 2],
+                mapper: Some(4),
+                mirroring: Some("HORIZONTAL".to_string()),
+                prg_kb: 256,
+                chr_kb: 128,
+                has_battery: true,
+            }
+        }
+
+        #[test]
+        fn pause_and_quick_overlay_renders_stay_within_bounds_and_change_per_selection() {
+            let mut fb = vec![0u32; 256 * 240];
+            let game_frame = vec![0x006090C0u32; 256 * 240];
+            let cfg = EmulatorConfig::default();
+            let netplay = NetplaySession::new();
+            let recorder = InputRecording::new([0u8; 32]);
+            let long_rom_name =
+                "SYNTHETIC_LONG_HOMEBREW_CARTRIDGE_TITLE_FOR_BOUNDARY_VALIDATION_0123456789";
+
+            // 1. Pause main menu across all 8 items + slots 1..5 + thumbnail present/empty
+            let mut main_fbs = Vec::new();
+            let mut ui = GameUiState::new();
+            ui.paused = true;
+            for idx in 0..PauseMainItem::COUNT {
+                ui.pause_selected = idx;
+                ui.current_save_slot = ((idx % 5) + 1) as u8;
+                ui.thumbnail_cache[(ui.current_save_slot - 1) as usize] = if idx % 2 == 0 {
+                    Some(vec![0x55u8; 64 * 60 * 3])
+                } else {
+                    None
+                };
+                let ach = AchievementEngine::new();
+                render_pause_ui_to_fb(
+                    &mut fb,
+                    &game_frame,
+                    &mut ui,
+                    &cfg,
+                    &[],
+                    &netplay,
+                    None,
+                    &ach,
+                    &recorder,
+                    "7777",
+                    "127.0.0.1:7777",
+                    long_rom_name,
+                    "/tmp/synthetic_cart.nes",
+                );
+                assert_modal_box_intact(
+                    &fb,
+                    PAUSE_MODAL_LEFT,
+                    PAUSE_MODAL_RIGHT,
+                    PAUSE_MODAL_TOP,
+                    PAUSE_MODAL_BOTTOM,
+                    0x00203040,
+                    MENU_LIGHT_BLUE,
+                    &format!("PauseMain[{idx}]"),
+                );
+                main_fbs.push(fb.clone());
+            }
+            for i in 0..main_fbs.len() {
+                for j in (i + 1)..main_fbs.len() {
+                    assert_ne!(main_fbs[i], main_fbs[j], "PauseMain {i} vs {j} identical");
+                }
+            }
+
+            // 2. Tools & Extras across all 9 items
+            let mut tools_fbs = Vec::new();
+            let ach = AchievementEngine::new();
+            for idx in 0..PauseToolsItem::COUNT {
+                ui.submenu = PauseSubMenu::Tools { selected: idx };
+                render_pause_ui_to_fb(
+                    &mut fb,
+                    &game_frame,
+                    &mut ui,
+                    &cfg,
+                    &[],
+                    &netplay,
+                    None,
+                    &ach,
+                    &recorder,
+                    "7777",
+                    "127.0.0.1:7777",
+                    long_rom_name,
+                    "/tmp/synthetic_cart.nes",
+                );
+                assert_modal_box_intact(
+                    &fb,
+                    PAUSE_MODAL_LEFT,
+                    PAUSE_MODAL_RIGHT,
+                    PAUSE_MODAL_TOP,
+                    PAUSE_MODAL_BOTTOM,
+                    0x00203040,
+                    MENU_LIGHT_BLUE,
+                    &format!("PauseTools[{idx}]"),
+                );
+                tools_fbs.push(fb.clone());
+            }
+            for i in 0..tools_fbs.len() {
+                for j in (i + 1)..tools_fbs.len() {
+                    assert_ne!(
+                        tools_fbs[i], tools_fbs[j],
+                        "PauseTools {i} vs {j} identical"
+                    );
+                }
+            }
+
+            // 3. Cheats submenu (12 items + input_mode dialog)
+            let cheats: Vec<GameGenieCode> = (0..12)
+                .map(|i| {
+                    let mut c = GameGenieCode::decode("SXIOPO").expect("valid synthetic code");
+                    c.enabled = i % 2 == 0;
+                    c
+                })
+                .collect();
+            for idx in 0..(cheats.len() + 3) {
+                ui.submenu = PauseSubMenu::Cheats {
+                    selected: idx,
+                    input_mode: idx == 0,
+                    input_buffer: "AATOZE".to_string(),
+                    message: Some("ADDED: SXIOPO".to_string()),
+                    message_timer: 10,
+                };
+                render_pause_ui_to_fb(
+                    &mut fb,
+                    &game_frame,
+                    &mut ui,
+                    &cfg,
+                    &cheats,
+                    &netplay,
+                    None,
+                    &ach,
+                    &recorder,
+                    "7777",
+                    "127.0.0.1:7777",
+                    long_rom_name,
+                    "/tmp/synthetic_cart.nes",
+                );
+                assert_modal_box_intact(
+                    &fb,
+                    PAUSE_MODAL_LEFT,
+                    PAUSE_MODAL_RIGHT,
+                    4,
+                    26,
+                    0x00203040,
+                    MENU_LIGHT_BLUE,
+                    &format!("PauseCheats[{idx}]"),
+                );
+            }
+
+            // 4. Netplay submenu across all 5 rows plus editing dialogs
+            let mut net_fbs = Vec::new();
+            for idx in 0..PAUSE_NETPLAY_ROWS.len() {
+                ui.submenu = PauseSubMenu::Netplay {
+                    selected: idx,
+                    editing_port: false,
+                    editing_ip: false,
+                };
+                render_pause_ui_to_fb(
+                    &mut fb,
+                    &game_frame,
+                    &mut ui,
+                    &cfg,
+                    &[],
+                    &netplay,
+                    None,
+                    &ach,
+                    &recorder,
+                    "7777",
+                    "127.0.0.1:7777",
+                    long_rom_name,
+                    "/tmp/synthetic_cart.nes",
+                );
+                assert_modal_box_intact(
+                    &fb,
+                    PAUSE_MODAL_LEFT,
+                    PAUSE_MODAL_RIGHT,
+                    7,
+                    25,
+                    0x00203040,
+                    MENU_LIGHT_BLUE,
+                    &format!("PauseNetplay[{idx}]"),
+                );
+                net_fbs.push(fb.clone());
+            }
+            for i in 0..net_fbs.len() {
+                for j in (i + 1)..net_fbs.len() {
+                    assert_ne!(net_fbs[i], net_fbs[j], "PauseNetplay {i} vs {j} identical");
+                }
+            }
+            for (ep, ei) in [(true, false), (false, true)] {
+                ui.submenu = PauseSubMenu::Netplay {
+                    selected: 0,
+                    editing_port: ep,
+                    editing_ip: ei,
+                };
+                render_pause_ui_to_fb(
+                    &mut fb,
+                    &game_frame,
+                    &mut ui,
+                    &cfg,
+                    &[],
+                    &netplay,
+                    None,
+                    &ach,
+                    &recorder,
+                    "12345",
+                    "255.255.255.255:65535_EXTRA",
+                    long_rom_name,
+                    "/tmp/synthetic_cart.nes",
+                );
+                assert_modal_box_intact(
+                    &fb,
+                    PAUSE_MODAL_LEFT,
+                    PAUSE_MODAL_RIGHT,
+                    7,
+                    25,
+                    0x00203040,
+                    MENU_LIGHT_BLUE,
+                    "PauseNetplayEditing",
+                );
+            }
+
+            // 5. Achievements submenu (empty + populated with 20 long achievements)
+            ui.submenu = PauseSubMenu::Achievements;
+            render_pause_ui_to_fb(
+                &mut fb,
+                &game_frame,
+                &mut ui,
+                &cfg,
+                &[],
+                &netplay,
+                None,
+                &ach,
+                &recorder,
+                "7777",
+                "127.0.0.1:7777",
+                long_rom_name,
+                "/tmp/synthetic_cart.nes",
+            );
+            assert_modal_box_intact(
+                &fb,
+                PAUSE_MODAL_LEFT,
+                PAUSE_MODAL_RIGHT,
+                3,
+                27,
+                0x00203040,
+                MENU_GOLD,
+                "PauseAchievementsEmpty",
+            );
+
+            let mut ach_full = AchievementEngine::new();
+            ach_full.game_title = long_rom_name.to_string();
+            ach_full.unlocked_count = 5;
+            ach_full.total_points = 250;
+            ach_full.achievements = (0..20)
+                .map(|i| Achievement {
+                    id: i,
+                    title: format!(
+                        "SYNTHETIC_MILESTONE_BADGE_NAME_LONG_{i:02}_01234567890123456789"
+                    ),
+                    description: "SYNTHETIC_DESCRIPTION_TEXT_FOR_UI_BOUNDARY_TESTING".to_string(),
+                    points: 25,
+                    conditions: "0xH0010>0".to_string(),
+                    unlocked: i < 5,
+                })
+                .collect();
+            render_pause_ui_to_fb(
+                &mut fb,
+                &game_frame,
+                &mut ui,
+                &cfg,
+                &[],
+                &netplay,
+                None,
+                &ach_full,
+                &recorder,
+                "7777",
+                "127.0.0.1:7777",
+                long_rom_name,
+                "/tmp/synthetic_cart.nes",
+            );
+            assert_modal_box_intact(
+                &fb,
+                PAUSE_MODAL_LEFT,
+                PAUSE_MODAL_RIGHT,
+                3,
+                27,
+                0x00203040,
+                MENU_GOLD,
+                "PauseAchievementsFull",
+            );
+
+            // 6. Controls & Help fullscreen page inside Pause
+            ui.submenu = PauseSubMenu::Controls;
+            render_pause_ui_to_fb(
+                &mut fb,
+                &game_frame,
+                &mut ui,
+                &cfg,
+                &[],
+                &netplay,
+                None,
+                &ach,
+                &recorder,
+                "7777",
+                "127.0.0.1:7777",
+                long_rom_name,
+                "/tmp/synthetic_cart.nes",
+            );
+            assert_fullscreen_frame_intact(&fb, "PauseControls");
+
+            // 7. Quick Overlay across all 6 rows
+            let mut quick_fbs = Vec::new();
+            ui.paused = false;
+            ui.quick_overlay = true;
+            for idx in 0..PAUSE_QUICK_ROWS.len() {
+                ui.quick_overlay_selected = idx;
+                ui.current_save_slot = ((idx % 5) + 1) as u8;
+                render_quick_overlay_to_fb(
+                    &mut fb,
+                    &game_frame,
+                    &ui,
+                    &cfg,
+                    "/tmp/synthetic_cart.nes",
+                );
+                assert_modal_box_intact(
+                    &fb,
+                    QUICK_OVERLAY_LEFT,
+                    QUICK_OVERLAY_RIGHT,
+                    QUICK_OVERLAY_TOP,
+                    QUICK_OVERLAY_BOTTOM,
+                    0x00304860,
+                    MENU_LIGHT_BLUE,
+                    &format!("QuickOverlay[{idx}]"),
+                );
+                quick_fbs.push(fb.clone());
+            }
+            for i in 0..quick_fbs.len() {
+                for j in (i + 1)..quick_fbs.len() {
+                    assert_ne!(
+                        quick_fbs[i], quick_fbs[j],
+                        "QuickOverlay {i} vs {j} identical"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn metaos_all_screens_respect_borders_and_render_distinct_selections() {
+            let mut fb = vec![0u32; 256 * 240];
+
+            // Home screen empty + populated
+            let empty_cfg = EmulatorConfig::default();
+            let mut menu = MenuState::new();
+            let mut home_fbs = Vec::new();
+            for idx in 0..5 {
+                menu.selected = idx;
+                render_home_screen(&mut fb, &menu, &empty_cfg, true, &[], &[]);
+                assert_fullscreen_frame_intact(&fb, &format!("HomeEmpty[{idx}]"));
+                home_fbs.push(fb.clone());
+            }
+            for i in 0..home_fbs.len() {
+                for j in (i + 1)..home_fbs.len() {
+                    assert_ne!(home_fbs[i], home_fbs[j], "HomeEmpty {i} vs {j} identical");
+                }
+            }
+            let pop_cfg = EmulatorConfig {
+                favorite_games: vec![
+                    "/tmp/SYNTHETIC_VERY_LONG_FAVORITE_CARTRIDGE_TITLE_0123456789ABCDEF.nes"
+                        .to_string(),
+                ],
+                recent_games: vec![
+                    "/tmp/SYNTHETIC_VERY_LONG_RECENT_CARTRIDGE_TITLE_0123456789ABCDEF.nes"
+                        .to_string(),
+                ],
+                ..Default::default()
+            };
+            render_home_screen(&mut fb, &menu, &pop_cfg, true, &[true], &[true]);
+            assert_fullscreen_frame_intact(&fb, "HomePopulated");
+
+            // ROM Shelf
+            let shelf_entries = vec![
+                make_synthetic_shelf_entry(
+                    "SYNTHETIC_LONG_SHELF_CARTRIDGE_ALPHA_FOR_MARQUEE_TEST",
+                    "/tmp/cart_alpha.nes",
+                    false,
+                ),
+                make_synthetic_shelf_entry(
+                    "SYNTHETIC_BROKEN_SYMLINK_CARTRIDGE_ENTRY",
+                    "/tmp/cart_broken.nes",
+                    true,
+                ),
+            ];
+            let shelf = RomShelfState {
+                entries: shelf_entries,
+                filtered: vec![0, 1],
+                query: "SYNTHETIC_QUERY_STR".to_string(),
+                selected: 0,
+                scroll_offset: 0,
+                status_message: Some("UNLINKED (ROM KEPT)".to_string()),
+                status_timer: 30,
+            };
+            render_rom_shelf(&mut fb, &shelf, true, 12);
+            assert_fullscreen_frame_intact(&fb, "RomShelfPopulated");
+            let empty_shelf = RomShelfState {
+                entries: Vec::new(),
+                filtered: Vec::new(),
+                query: String::new(),
+                selected: 0,
+                scroll_offset: 0,
+                status_message: None,
+                status_timer: 0,
+            };
+            render_rom_shelf(&mut fb, &empty_shelf, true, 0);
+            assert_fullscreen_frame_intact(&fb, "RomShelfEmpty");
+
+            // Cartridge Inspector across all provenance variants
+            let provenances = [
+                ("Builtin", RomProvenance::Builtin, false),
+                ("External", RomProvenance::ExternalFile, false),
+                ("VaultCopy", RomProvenance::VaultCopy, false),
+                (
+                    "SymlinkOk",
+                    RomProvenance::Symlink {
+                        target: PathBuf::from("/tmp/src.nes"),
+                        broken: false,
+                    },
+                    false,
+                ),
+                (
+                    "SymlinkBroken",
+                    RomProvenance::Symlink {
+                        target: PathBuf::from("/tmp/missing.nes"),
+                        broken: true,
+                    },
+                    true,
+                ),
+            ];
+            for (tag, prov, broken) in provenances {
+                let mut insp = CartridgeInspectorState {
+                    info: CartridgeInspectorInfo {
+                        path: "/tmp/SYNTHETIC_CART_FOR_INSPECTOR.nes".to_string(),
+                        display_title: "SYNTHETIC_CARTRIDGE_INSPECTOR_TITLE_LONG_0123456789"
+                            .to_string(),
+                        file_name: "synthetic_cart.nes".to_string(),
+                        is_builtin: matches!(prov, RomProvenance::Builtin),
+                        is_favorite: true,
+                        provenance: prov,
+                        is_broken_link: broken,
+                        mapper: Some(4),
+                        mirroring: "FOUR-SCREEN".to_string(),
+                        prg_kb: 512,
+                        chr_kb: 256,
+                        has_battery: true,
+                        region: Some("US".to_string()),
+                        existing_slots: if broken { Vec::new() } else { vec![1, 2, 3] },
+                    },
+                    selected_action: 0,
+                    slot_index: 0,
+                    thumbnail: (!broken).then(|| vec![0x44u8; 64 * 60 * 3]),
+                    return_to_shelf: None,
+                    confirm_delete: false,
+                    status_message: Some("STATUS OK".to_string()),
+                };
+                let count = insp.action_count();
+                assert!(
+                    count <= 6,
+                    "{tag}: expected <= 6 inspector actions, got {count}"
+                );
+                for a in 0..count {
+                    insp.selected_action = a;
+                    render_cartridge_inspector(&mut fb, &insp, true, 5);
+                    assert_fullscreen_frame_intact(&fb, &format!("Inspector[{tag}:{a}]"));
+                }
+            }
+
+            // Settings across 0..=9 (BACK at 9)
+            let mut settings_fbs = Vec::new();
+            for idx in 0..=9usize {
+                render_settings(&mut fb, &empty_cfg, idx, true, 85, 60, 0);
+                assert_fullscreen_frame_intact(&fb, &format!("Settings[{idx}]"));
+                settings_fbs.push(fb.clone());
+            }
+            for i in 0..settings_fbs.len() {
+                for j in (i + 1)..settings_fbs.len() {
+                    assert_ne!(
+                        settings_fbs[i], settings_fbs[j],
+                        "Settings {i} vs {j} identical"
+                    );
+                }
+            }
+
+            // CRT Settings across 0..=10 (ApertureGrille + negative contrast)
+            let mut crt_cfg = empty_cfg.clone();
+            crt_cfg.crt_config.mask_mode = CrtMaskMode::ApertureGrille;
+            crt_cfg.crt_config.brightness = 15;
+            crt_cfg.crt_config.contrast = -25;
+            let mut crt_fbs = Vec::new();
+            for idx in 0..CRT_SETTING_ROWS.len() {
+                render_crt_settings(&mut fb, &crt_cfg, idx, true, 0);
+                assert_fullscreen_frame_intact(&fb, &format!("CrtSettings[{idx}]"));
+                crt_fbs.push(fb.clone());
+            }
+            for i in 0..crt_fbs.len() {
+                for j in (i + 1)..crt_fbs.len() {
+                    assert_ne!(crt_fbs[i], crt_fbs[j], "CrtSettings {i} vs {j} identical");
+                }
+            }
+
+            // Input Settings across all 4 tabs and all items (incl. BACK & waiting_for_input)
+            let mut input_state = InputSettingsState {
+                tab: 0,
+                selected: 0,
+                waiting_for_input: false,
+                bindings: InputBindings::default(),
+                conflict_message: Some("CONFLICT DETECTED!".to_string()),
+                conflict_timer: 60,
+            };
+            for tab in 0..4u8 {
+                input_state.tab = tab;
+                let max_sel = if tab < 2 { 10 } else { 7 };
+                for sel in 0..=max_sel {
+                    input_state.selected = sel;
+                    input_state.waiting_for_input = sel == 0 && tab % 2 == 1;
+                    render_input_settings(&mut fb, &input_state, true);
+                    assert_fullscreen_frame_intact(&fb, &format!("InputSettings[tab={tab}:{sel}]"));
+                }
+            }
+
+            // ROM Library across 0..=9
+            let mut lib_fbs = Vec::new();
+            for idx in 0..=9usize {
+                let st = RomLibraryState::with_status(
+                    idx,
+                    "SYNTHETIC_STATUS_BANNER_MESSAGE_THAT_SHOULD_TRUNCATE_CLEANLY".to_string(),
+                );
+                render_rom_library(&mut fb, &empty_cfg, &st, true, idx % 2 == 0);
+                assert_fullscreen_frame_intact(&fb, &format!("RomLibrary[{idx}]"));
+                lib_fbs.push(fb.clone());
+            }
+            for i in 0..lib_fbs.len() {
+                for j in (i + 1)..lib_fbs.len() {
+                    assert_ne!(lib_fbs[i], lib_fbs[j], "RomLibrary {i} vs {j} identical");
+                }
+            }
+
+            // File Browser, Folder Setup, Rom Import
+            let browser = FileBrowser {
+                current_dir: PathBuf::from(
+                    "/tmp/SYNTHETIC_NESTED_FOLDER_NAME/SUBFOLDER_ALPHA/ROMS_COLLECTION",
+                ),
+                entries: vec![
+                    FileBrowserEntry {
+                        name: "SYNTHETIC_LONG_FILE_BROWSER_ROM_TITLE_0123456789ABCDEF.nes"
+                            .to_string(),
+                        is_dir: false,
+                        full_path: PathBuf::from("/tmp/cart.nes"),
+                        size_kb: 512,
+                    },
+                    FileBrowserEntry {
+                        name: "SYNTHETIC_LONG_SUBDIRECTORY_FOLDER_NAME_0123456789".to_string(),
+                        is_dir: true,
+                        full_path: PathBuf::from("/tmp/dir"),
+                        size_kb: 0,
+                    },
+                ],
+                selected: 0,
+                scroll_offset: 0,
+                error_message: Some("FAILED TO OPEN FILE".to_string()),
+                error_timer: 30,
+            };
+            render_file_browser(&mut fb, &browser, true, &empty_cfg, 10);
+            assert_fullscreen_frame_intact(&fb, "FileBrowser");
+            render_folder_setup(&mut fb, &browser, true, 10);
+            assert_fullscreen_frame_intact(&fb, "FolderSetup");
+            render_rom_import(&mut fb, &browser, RomImportMode::Copy, true, 10);
+            assert_fullscreen_frame_intact(&fb, "RomImportCopy");
+            render_rom_import(&mut fb, &browser, RomImportMode::Symlink, true, 10);
+            assert_fullscreen_frame_intact(&fb, "RomImportSymlink");
+        }
+
+        #[test]
+        fn build_menu_input_from_keys_respects_all_contexts() {
+            let kb = oxidenes::config::KeyboardBindings::default();
+
+            // Standard: WASD + K/J + mod_held guard
+            let mut rep = RepeatTracker::new();
+            let mi = build_menu_input_from_keys(
+                MenuInputContext::Standard,
+                &[Key::K],
+                &[Key::W],
+                false,
+                false,
+                &kb,
+                &mut rep,
+            );
+            assert!(mi.up && mi.confirm && !mi.back);
+
+            let mut rep = RepeatTracker::new();
+            let mi_back = build_menu_input_from_keys(
+                MenuInputContext::Standard,
+                &[Key::J],
+                &[],
+                false,
+                false,
+                &kb,
+                &mut rep,
+            );
+            assert!(mi_back.back && !mi_back.confirm);
+
+            let mut rep = RepeatTracker::new();
+            let mi_mod = build_menu_input_from_keys(
+                MenuInputContext::Standard,
+                &[Key::K],
+                &[Key::W],
+                true,
+                false,
+                &kb,
+                &mut rep,
+            );
+            assert!(!mi_mod.up && !mi_mod.confirm);
+
+            // FolderBrowser: J triggers backspace, Escape triggers back
+            let mut rep = RepeatTracker::new();
+            let mi_fb_j = build_menu_input_from_keys(
+                MenuInputContext::FolderBrowser,
+                &[Key::J],
+                &[],
+                false,
+                false,
+                &kb,
+                &mut rep,
+            );
+            assert!(mi_fb_j.backspace && !mi_fb_j.back);
+            let mi_fb_esc = build_menu_input_from_keys(
+                MenuInputContext::FolderBrowser,
+                &[Key::Escape],
+                &[],
+                false,
+                false,
+                &kb,
+                &mut rep,
+            );
+            assert!(mi_fb_esc.back && !mi_fb_esc.backspace);
+
+            // LiveSearch: WASD/K/J type into search instead of navigating/confirming/backing
+            let mut rep = RepeatTracker::new();
+            let mi_search = build_menu_input_from_keys(
+                MenuInputContext::LiveSearch,
+                &[Key::W, Key::K, Key::J, Key::Enter],
+                &[Key::W],
+                false,
+                false,
+                &kb,
+                &mut rep,
+            );
+            assert_eq!(mi_search.typed_text, "WKJ");
+            assert!(!mi_search.up && mi_search.confirm && !mi_search.back);
+
+            let mut rep = RepeatTracker::new();
+            let mi_search_arrow = build_menu_input_from_keys(
+                MenuInputContext::LiveSearch,
+                &[Key::Escape],
+                &[Key::Down],
+                false,
+                false,
+                &kb,
+                &mut rep,
+            );
+            assert!(mi_search_arrow.down && mi_search_arrow.back);
+
+            // TextEntry: Semicolon -> ':', WASD/K/J append to typed_text without nav
+            let mut rep = RepeatTracker::new();
+            let mi_text = build_menu_input_from_keys(
+                MenuInputContext::TextEntry,
+                &[Key::W, Key::K, Key::J, Key::Semicolon],
+                &[Key::W],
+                false,
+                false,
+                &kb,
+                &mut rep,
+            );
+            assert_eq!(mi_text.typed_text, "WKJ:");
+            assert!(!mi_text.up && !mi_text.confirm && !mi_text.back);
+        }
+
+        #[test]
+        fn pause_quick_and_eject_state_transitions_clean_up_correctly() {
+            let root = ui_temp_dir("pause-eject");
+            let mut bus = make_state_test_bus();
+            let mut cpu = Cpu::new();
+            let mut cfg = EmulatorConfig::default();
+            let mut fav_v = Vec::new();
+            let mut rec_v = Vec::new();
+            let mut netplay = NetplaySession::new();
+            let mut script_engine: Option<ScriptEngine> = None;
+            let mut ui = GameUiState::new();
+            let mut port_in = "7777".to_string();
+            let mut ip_in = "127.0.0.1:7777".to_string();
+            let mut recorder = InputRecording::new([0xAAu8; 32]);
+            let mut rom_sha = [0xBBu8; 32];
+            let mut rom_name = "SYNTH_CART".to_string();
+            let mut rom_path = TEST_GAME_VIRTUAL_PATH.to_string();
+
+            ui.open_pause(&cfg, &root, &rom_path);
+            assert!(ui.paused);
+            assert_eq!(ui.pause_selected, 0);
+
+            // Open Tools & Extras (5) -> Cheats (0) -> back -> back -> unpause
+            ui.pause_selected = PauseMainItem::ToolsAndExtras as usize;
+            let enter = MenuInput {
+                confirm: true,
+                ..Default::default()
+            };
+            step_pause_ui_interaction(
+                &mut ui,
+                &enter,
+                &[],
+                &mut bus,
+                &mut cpu,
+                &mut cfg,
+                &mut fav_v,
+                &mut rec_v,
+                &mut netplay,
+                &mut script_engine,
+                None,
+                &mut recorder,
+                &mut port_in,
+                &mut ip_in,
+                &rom_name,
+                &rom_path,
+                &root,
+            );
+            assert!(matches!(ui.submenu, PauseSubMenu::Tools { selected: 0 }));
+
+            step_pause_ui_interaction(
+                &mut ui,
+                &enter,
+                &[],
+                &mut bus,
+                &mut cpu,
+                &mut cfg,
+                &mut fav_v,
+                &mut rec_v,
+                &mut netplay,
+                &mut script_engine,
+                None,
+                &mut recorder,
+                &mut port_in,
+                &mut ip_in,
+                &rom_name,
+                &rom_path,
+                &root,
+            );
+            assert!(matches!(ui.submenu, PauseSubMenu::Cheats { .. }));
+
+            let back = MenuInput {
+                back: true,
+                ..Default::default()
+            };
+            step_pause_ui_interaction(
+                &mut ui,
+                &back,
+                &[],
+                &mut bus,
+                &mut cpu,
+                &mut cfg,
+                &mut fav_v,
+                &mut rec_v,
+                &mut netplay,
+                &mut script_engine,
+                None,
+                &mut recorder,
+                &mut port_in,
+                &mut ip_in,
+                &rom_name,
+                &rom_path,
+                &root,
+            );
+            assert!(matches!(ui.submenu, PauseSubMenu::Tools { .. }));
+
+            step_pause_ui_interaction(
+                &mut ui,
+                &back,
+                &[],
+                &mut bus,
+                &mut cpu,
+                &mut cfg,
+                &mut fav_v,
+                &mut rec_v,
+                &mut netplay,
+                &mut script_engine,
+                None,
+                &mut recorder,
+                &mut port_in,
+                &mut ip_in,
+                &rom_name,
+                &rom_path,
+                &root,
+            );
+            assert_eq!(ui.submenu, PauseSubMenu::None);
+
+            // Up from 0 wraps cleanly to EjectCartridge (7), Enter requests eject + SRAM save
+            ui.pause_selected = 0;
+            let up = MenuInput {
+                up: true,
+                ..Default::default()
+            };
+            step_pause_ui_interaction(
+                &mut ui,
+                &up,
+                &[],
+                &mut bus,
+                &mut cpu,
+                &mut cfg,
+                &mut fav_v,
+                &mut rec_v,
+                &mut netplay,
+                &mut script_engine,
+                None,
+                &mut recorder,
+                &mut port_in,
+                &mut ip_in,
+                &rom_name,
+                &rom_path,
+                &root,
+            );
+            assert_eq!(ui.pause_selected, PauseMainItem::EjectCartridge as usize);
+
+            let res = step_pause_ui_interaction(
+                &mut ui,
+                &enter,
+                &[],
+                &mut bus,
+                &mut cpu,
+                &mut cfg,
+                &mut fav_v,
+                &mut rec_v,
+                &mut netplay,
+                &mut script_engine,
+                None,
+                &mut recorder,
+                &mut port_in,
+                &mut ip_in,
+                &rom_name,
+                &rom_path,
+                &root,
+            );
+            assert!(res.eject_to_metaos && res.save_sram_on_eject);
+
+            // Quick Overlay: item 4 -> Full Pause Menu; item 5 -> Eject
+            ui.paused = false;
+            ui.quick_overlay = true;
+            ui.quick_overlay_selected = 4;
+            let q_full = step_quick_overlay_interaction(
+                &mut ui, &enter, &mut bus, &mut cpu, &mut cfg, &mut fav_v, &mut rec_v, &rom_path,
+                &root,
+            );
+            assert!(!q_full.eject_to_metaos && ui.paused && !ui.quick_overlay);
+
+            ui.paused = false;
+            ui.quick_overlay = true;
+            ui.quick_overlay_selected = 5;
+            let q_eject = step_quick_overlay_interaction(
+                &mut ui, &enter, &mut bus, &mut cpu, &mut cfg, &mut fav_v, &mut rec_v, &rom_path,
+                &root,
+            );
+            assert!(q_eject.eject_to_metaos && q_eject.save_sram_on_eject && !ui.quick_overlay);
+
+            // eject_game_to_metaos resets all transient runtime & UI state
+            ui.paused = true;
+            ui.show_help = true;
+            ui.quit_hold_frames = 42;
+            ui.thumbnail_cache[0] = Some(vec![1, 2, 3]);
+            let mut game_bus = Some(bus);
+            let mut game_cpu = Some(cpu);
+            let mut rep = RepeatTracker::new();
+            let mut ach = AchievementEngine::new();
+            let returned_menu = eject_game_to_metaos(
+                &mut game_bus,
+                &mut game_cpu,
+                &cfg,
+                &mut fav_v,
+                &mut rec_v,
+                &mut netplay,
+                &mut script_engine,
+                &mut ui,
+                &mut rep,
+                &mut ach,
+                &mut recorder,
+                &mut rom_sha,
+                &mut rom_name,
+                &mut rom_path,
+                true,
+            );
+            assert!(game_bus.is_none() && game_cpu.is_none());
+            assert!(!ui.paused && !ui.quick_overlay && !ui.show_help && ui.quit_hold_frames == 0);
+            assert!(ui.thumbnail_cache.iter().all(|c| c.is_none()));
+            assert_eq!(rom_sha, [0u8; 32]);
+            assert!(rom_name.is_empty() && rom_path.is_empty());
+            assert!(returned_menu.submenu.is_none() && returned_menu.selected == 0);
+
+            let _ = fs::remove_dir_all(root);
+        }
+
+        #[test]
+        fn metaos_steppers_help_dismiss_and_mouse_tv_panel_work() {
+            let root = ui_temp_dir("steppers-mouse");
+            let sub_dir = root.join("nested_roms");
+            fs::create_dir_all(&sub_dir).unwrap();
+
+            let mut cfg = EmulatorConfig::default();
+            let mut compositor = CabinetCompositor::new(&cfg);
+            let mut glass = cfg.glass_intensity;
+
+            // CRT Settings stepper adjusts contrast (9) and returns to Settings[5] on BACK (10)
+            let mut sel = 9usize;
+            let mut dirty = false;
+            let mut flash = 0u8;
+            let right = MenuInput {
+                right: true,
+                ..Default::default()
+            };
+            let (_, _, osd) = {
+                let mut refs = compositor.as_table_refs();
+                step_crt_settings_input(
+                    &mut sel, &mut dirty, &mut flash, &right, &mut cfg, None, false, &mut glass,
+                    &mut refs,
+                )
+            };
+            assert_eq!(cfg.crt_config.contrast, 5);
+            assert!(matches!(osd, Some((OsdType::Contrast, 5))));
+
+            sel = 10;
+            let enter = MenuInput {
+                confirm: true,
+                ..Default::default()
+            };
+            let (crt_res, _, _) = {
+                let mut refs = compositor.as_table_refs();
+                step_crt_settings_input(
+                    &mut sel, &mut dirty, &mut flash, &enter, &mut cfg, None, false, &mut glass,
+                    &mut refs,
+                )
+            };
+            assert!(matches!(
+                crt_res,
+                SubMenuStepResult::ToSubMenu(SubMenu::Settings { selected: 5, .. })
+            ));
+
+            // Input Settings exits to Settings[6] via headless stepper
+            let mut menu = MenuState::new();
+            menu.submenu = Some(SubMenu::InputSettings(InputSettingsState {
+                tab: 2,
+                selected: 7, // BACK on controller tab
+                waiting_for_input: false,
+                bindings: cfg.input_bindings.clone(),
+                conflict_message: None,
+                conflict_timer: 0,
+            }));
+            let mut fav_v = Vec::new();
+            let mut rec_v = Vec::new();
+            let mut crt_en = cfg.crt_enabled;
+            let mut barrel = cfg.barrel_distortion;
+            let mut vol = cfg.audio_volume;
+            let romdb = RomDatabase::new();
+            step_headless_menu_frame(
+                &mut menu,
+                &[HeadlessMenuEvent::Confirm],
+                &mut cfg,
+                None,
+                &mut fav_v,
+                &mut rec_v,
+                &mut crt_en,
+                &mut barrel,
+                &mut vol,
+                &mut glass,
+                &mut compositor,
+                &romdb,
+            );
+            assert!(matches!(
+                menu.submenu,
+                Some(SubMenu::Settings { selected: 6, .. })
+            ));
+
+            // FolderSetup: Backspace moves to parent and stays; Back cancels immediately
+            let mut fb_browser = FileBrowser::new(Some(sub_dir.to_string_lossy().as_ref()));
+            let bs = MenuInput {
+                backspace: true,
+                ..Default::default()
+            };
+            let (bs_res, _) = step_folder_setup_input(
+                &mut fb_browser,
+                FolderSetupReturn::RomLibrary,
+                &bs,
+                &mut cfg,
+                None,
+                false,
+                &romdb,
+                None,
+            );
+            assert!(matches!(bs_res, SubMenuStepResult::Stay));
+            assert_eq!(fb_browser.current_dir, root);
+
+            let esc = MenuInput {
+                back: true,
+                ..Default::default()
+            };
+            let (esc_res, _) = step_folder_setup_input(
+                &mut fb_browser,
+                FolderSetupReturn::RomLibrary,
+                &esc,
+                &mut cfg,
+                None,
+                false,
+                &romdb,
+                None,
+            );
+            assert!(matches!(
+                esc_res,
+                SubMenuStepResult::ToSubMenu(SubMenu::RomLibrary(_))
+            ));
+
+            // Help dismissal rules
+            assert!(should_dismiss_help_overlay(
+                &[Key::Escape],
+                Some(Key::J),
+                false,
+                false
+            ));
+            assert!(should_dismiss_help_overlay(
+                &[Key::Enter],
+                Some(Key::J),
+                false,
+                false
+            ));
+            assert!(should_dismiss_help_overlay(
+                &[Key::F12],
+                Some(Key::J),
+                false,
+                false
+            ));
+            assert!(should_dismiss_help_overlay(
+                &[Key::J],
+                Some(Key::J),
+                false,
+                false
+            ));
+            assert!(should_dismiss_help_overlay(&[], Some(Key::J), true, false));
+            assert!(should_dismiss_help_overlay(&[], Some(Key::J), false, true));
+            assert!(!should_dismiss_help_overlay(
+                &[Key::W],
+                Some(Key::J),
+                false,
+                false
+            ));
+
+            // TV bezel button hit testing
+            assert_eq!(hit_test_tv_panel(500, 820), Some(TvPanelButton::Power));
+            assert_eq!(hit_test_tv_panel(620, 820), Some(TvPanelButton::Av));
+            assert_eq!(hit_test_tv_panel(650, 820), Some(TvPanelButton::VolDown));
+            assert_eq!(hit_test_tv_panel(680, 820), Some(TvPanelButton::VolUp));
+            assert_eq!(hit_test_tv_panel(710, 820), Some(TvPanelButton::ChDown));
+            assert_eq!(hit_test_tv_panel(735, 820), Some(TvPanelButton::ChUp));
+            assert_eq!(hit_test_tv_panel(500, 790), None);
+
+            // Coordinate transforms (1:1, letterboxed 1920x1080, CRT inverse mapping)
+            assert_eq!(
+                window_pos_to_frame_coords(546.0, 440.0, WINDOW_WIDTH, WINDOW_HEIGHT),
+                Some((546, 440))
+            );
+            let scale = 1080.0f32 / WINDOW_HEIGHT as f32;
+            let off_x = (1920.0f32 - WINDOW_WIDTH as f32 * scale) * 0.5;
+            assert_eq!(
+                window_pos_to_frame_coords(off_x + 546.5 * scale, 440.5 * scale, 1920, 1080),
+                Some((546, 440))
+            );
+            assert_eq!(window_pos_to_frame_coords(10.0, 10.0, 1920, 1080), None);
+
+            let center_nes = window_to_nes_coords(
+                SCREEN_X + SCREEN_W / 2,
+                SCREEN_Y + SCREEN_H / 2,
+                &compositor.distortion_table,
+                &compositor.screen_curve_table,
+            )
+            .expect("center screen pixel maps to NES tile");
+            assert!((120..=136).contains(&center_nes.0));
+            assert!((112..=128).contains(&center_nes.1));
+            assert_eq!(
+                window_to_nes_coords(
+                    0,
+                    0,
+                    &compositor.distortion_table,
+                    &compositor.screen_curve_table,
+                ),
+                None
+            );
+
+            // Pause mouse hover / left-click / right-click / outside-modal click
+            let mut ui = GameUiState::new();
+            ui.paused = true;
+            let hover_eject = apply_pause_mouse_interaction(
+                &mut ui,
+                0,
+                Some((8 * 8, PAUSE_MAIN_ROWS[7] * 8)),
+                true,
+                false,
+                false,
+            );
+            assert_eq!(ui.pause_selected, PauseMainItem::EjectCartridge as usize);
+            assert!(!hover_eject.confirm);
+
+            let click_eject = apply_pause_mouse_interaction(
+                &mut ui,
+                0,
+                Some((8 * 8, PAUSE_MAIN_ROWS[7] * 8)),
+                false,
+                true,
+                false,
+            );
+            assert!(click_eject.confirm);
+
+            let right_back = apply_pause_mouse_interaction(&mut ui, 0, None, false, false, true);
+            assert!(right_back.back);
+
+            let outside_back =
+                apply_pause_mouse_interaction(&mut ui, 0, Some((8, 8)), false, true, false);
+            assert!(outside_back.back);
+
+            let _ = fs::remove_dir_all(root);
+        }
     }
 }
