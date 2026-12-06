@@ -32,8 +32,21 @@ A feature-rich NES-compatible emulator written in Rust.
 
 ## Quick Start
 
-### Pre-built Binaries
-Download the latest release from the [Releases](../../releases) page. See the [user guide](docs/USER_GUIDE.md) for platform support, first-run setup, Linux dependencies, and data locations.
+### Install via Homebrew (Recommended — macOS & Linux)
+```bash
+# Install OxideNES.app (Apple Silicon macOS, Gatekeeper quarantine automatically cleared) + `oxidenes` CLI
+brew install --cask deaddeadbeef/tap/oxidenes
+```
+
+To upgrade later with `brew upgrade`, trust the tap once:
+```bash
+brew tap deaddeadbeef/tap
+brew trust deaddeadbeef/tap
+brew upgrade --cask oxidenes
+```
+
+### Direct Releases (Windows / macOS / Linux)
+Download pre-built binaries and installers (`.msi`, `.dmg`, `.app.zip`, Linux ELF) from the [Releases](../../releases) page. If macOS blocks a browser-downloaded `.dmg`, prefer Homebrew above or clear quarantine once: `xattr -dr com.apple.quarantine ~/Downloads/OxideNES-macos-arm64.dmg`. See the [user guide](docs/USER_GUIDE.md) for platform support, first-run setup, Linux dependencies, and data locations.
 
 ### Build from Source
 ```bash
