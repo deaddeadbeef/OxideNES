@@ -22,8 +22,8 @@ A feature-rich NES-compatible emulator written in Rust.
 - **Achievement system** — Local achievement definitions with unlock notifications
 - **Input recording** — Record and playback with FM2 export for TAS
 - **ROM database** — CRC-based compatibility metadata with user overrides for mapper, mirroring, and battery fixes
-- **Enriched NES MetaOS** — Zero-setup Home launcher with 1-click `OXIDE RUNNER`, recursive ROM Shelf with live keyboard search & `[L]`/`[C]`/`[!]` vault status badges, Cartridge Inspector with `64x60` save-slot thumbnail resume, and native OS file/folder pickers
-- **Autonomous ROM discovery & symlink vault** — Manages `.nes` files in a central vault (`~/.nes-emulator/roms`) via native symlinks (with Windows `.nes.link` fallback when Developer Mode is off), CRC32 deduplication, moved-file self-healing, `DEL`/Inspector unlinking that respects user removals (`dismissed`), and `Consolidate Copy` / `Import` controls
+- **Enriched NES MetaOS** — Zero-setup Home launcher with 1-click `OXIDE RUNNER`, relevance-ranked ROM Shelf with separator-insensitive fuzzy search, acronym matching, structured query filters (`m:4`, `is:fav`, `has:save`, `has:sram`, `link`, `copy`, `broken`, folder names), `Right`-arrow quick-play, `[L]`/`[C]`/`[!]` vault status badges, Cartridge Inspector with `64x60` save-slot thumbnail resume, and native OS file/folder pickers
+- **Autonomous ROM discovery & symlink vault** — Enabled out of the box on fresh installs, managing `.nes` files in `~/.nes-emulator/roms` via native symlinks (with Windows `.nes.link` fallback), `.library_index.json` v2 incremental size/mtime/CRC32 metadata caching, background nested-subdirectory watching, automatic symlinking when opening/dropping external ROMs or folders, CRC32 deduplication, instant on-demand moved-file self-healing, `DEL`/Inspector unlinking that respects user removals (`dismissed`), and `Consolidate Copy` / recursive `Import` controls
 - **Game Genie cheats** — Enter cheat codes in the pause menu
 - **Battery save** — Automatic SRAM persistence for cartridges that use SRAM
 - **Auto-updater** — Checks GitHub Releases for new versions
@@ -78,16 +78,16 @@ python3 scripts/build_macos_bundle.py \
 ./target/release/oxidenes --clean-broken-links
 ./target/release/oxidenes --restore-dismissed-roms
 
-# Import a folder of .nes files into the default library
+# Import a folder of .nes files recursively into the default library
 ./target/release/oxidenes --import-roms path/to/rom-folder --import-mode copy
 
 # Or leave ROMs in place and symlink them into the default library
 ./target/release/oxidenes --import-roms path/to/rom-folder --import-mode symlink
 ```
 
-On first launch, OxideNES opens directly to the MetaOS **Home** screen with 1-click access to the built-in `OXIDE RUNNER` cartridge, **ROM Shelf / Search** (central vault `~/.nes-emulator/roms` + recursive folder indexing + live typing filter), **Open ROM File...** (native OS picker or `Ctrl+O` / `Cmd+O`), **Browse Folders**, and **Settings** — no mandatory folder setup wizard required. Drag and drop any `.nes` file, `.nes.link` pointer, or ROM folder onto the window at any time (Home, menus, or active gameplay) on Windows or macOS to load it immediately.
+On first launch, OxideNES opens directly to the MetaOS **Home** screen with 1-click access to the built-in `OXIDE RUNNER` cartridge, **ROM Shelf / Search** (central vault `~/.nes-emulator/roms` + recursive folder indexing + fuzzy/ranked live search), **Open ROM File...** (native OS picker or `Ctrl+O` / `Cmd+O`), **Browse Folders** (`L` links the highlighted `.nes` file or folder directly into the vault), and **Settings** — no mandatory folder setup wizard required. Drag and drop or open any `.nes` file, `.nes.link` pointer, or ROM folder at any time (Home, menus, CLI, or active gameplay) to auto-symlink/watch it (when auto-discovery is enabled) and load it immediately.
 
-Enable autonomous discovery in **Settings > ROM Library > Auto-Discover ROMs** (or run **Scan & Link ROMs Now** / `Ctrl+Shift+R` / `Cmd+Shift+R`). OxideNES validates `NES\x1A` headers, deduplicates identical CRC32 hashes, heals broken links if a source file moves, and tracks user unlinks (`Del` on ROM Shelf, `Unlink (Keep ROM)` in Cartridge Inspector, or deleting a symlink in Finder/Explorer) inside `.library_index.json` so unlinked ROMs stay gone without modifying your source `.nes` files.
+Autonomous discovery is enabled by default on fresh configurations and can be toggled in **Settings > ROM Library > Auto-Discover ROMs** (or triggered immediately with **Scan & Link ROMs Now** / `Ctrl+Shift+R` / `Cmd+Shift+R`). OxideNES caches `(size, mtime, CRC32, iNES header)` entries inside `.library_index.json` v2 to avoid re-reading unchanged files, monitors nested subdirectories off the main render loop, heals moved files on the spot when launching or inspecting a broken link, and remembers user unlinks (`Del` on ROM Shelf, `Unlink (Keep ROM)` in Cartridge Inspector, or deleting a symlink in Finder/Explorer) so dismissed ROMs stay hidden without touching your source `.nes` files.
 
 ## Controls
 

@@ -5,8 +5,9 @@ use oxidenes::config::EmulatorConfig;
 use oxidenes::headless::HeadlessRunReport;
 use oxidenes::metaos::rom_save_stem;
 use oxidenes::rom_discovery::{
-    consolidate_link_in_library, link_single_rom_to_library, prune_broken_links,
-    restore_dismissed_roms, run_discovery_scan, unlink_rom_from_library, LibraryIndex,
+    auto_ingest_rom_for_open, compute_directory_tree_fingerprint, consolidate_link_in_library,
+    link_single_rom_to_library, prune_broken_links, restore_dismissed_roms, run_discovery_scan,
+    try_heal_broken_rom_link, unlink_rom_from_library, LibraryIndex,
 };
 use oxidenes::rom_library::{is_nes_link_file, read_rom_bytes, resolve_rom_target};
 use oxidenes::romdb::RomDatabase;
@@ -456,6 +457,305 @@ fn headless_metaos_consolidates_and_unlinks_discovered_roms() {
         consolidate_link_in_library(&alpha_vault, &vault).expect("consolidate is idempotent");
     assert_eq!(consolidated_again, alpha_vault);
     assert!(consolidate_link_in_library(&root.join("missing.nes"), &vault).is_err());
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn incremental_cache_skips_redundant_disk_reads_and_detects_modifications() {
+    let root = temp_dir("inc-cache");
+    let source = root.join("source");
+    let vault = root.join("vault");
+    fs::create_dir_all(&source).unwrap();
+
+    fs::write(source.join("quest_a.nes"), make_tagged_rom(0x12)).unwrap();
+    fs::write(source.join("quest_b.nes"), make_tagged_rom(0x34)).unwrap();
+    fs::write(source.join("junk.nes"), vec![0xFFu8; 256]).unwrap();
+
+    let romdb = RomDatabase::new();
+    let first = run_discovery_scan(std::slice::from_ref(&source), &vault, &romdb);
+    assert_eq!(first.newly_linked, 2);
+    assert_eq!(first.cache_misses, 3);
+    assert_eq!(first.cache_hits, 0);
+
+    let idx = LibraryIndex::load(&vault);
+    assert_eq!(idx.version, 2);
+    assert_eq!(idx.file_cache.len(), 3);
+
+    // Second scan hits cache for all unchanged vault links and source files (zero full reads)
+    let second = run_discovery_scan(std::slice::from_ref(&source), &vault, &romdb);
+    assert_eq!(second.newly_linked, 0);
+    assert_eq!(second.already_present, 2);
+    assert_eq!(second.cache_misses, 0);
+    assert!(second.cache_hits >= 5);
+
+    // Modify quest_a.nes in-place with a different size/mapper/payload -> only the modified file
+    // misses the cache, the existing vault symlink stays valid without duplicating, and the v2
+    // cache updates its stored header & size.
+    let mut updated_rom = make_ines_rom(2, 1, 2, 0x00);
+    updated_rom[16] = 0xEA;
+    updated_rom[17] = 0x77;
+    let quest_a_path = source.join("quest_a.nes");
+    fs::write(&quest_a_path, &updated_rom).unwrap();
+
+    let third = run_discovery_scan(&[source], &vault, &romdb);
+    assert_eq!(third.newly_linked, 0);
+    assert_eq!(third.already_present, 2);
+    assert_eq!(third.cache_misses, 1);
+    assert!(third.cache_hits >= 4);
+
+    let updated_idx = LibraryIndex::load(&vault);
+    let canonical_a = fs::canonicalize(&quest_a_path)
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let cached_a = updated_idx
+        .file_cache
+        .get(&canonical_a)
+        .expect("modified ROM should update v2 cache entry");
+    assert!(cached_a.valid_ines);
+    assert_eq!(cached_a.size_bytes, updated_rom.len() as u64);
+    assert_eq!(cached_a.mapper, Some(2));
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn auto_ingest_on_open_links_dedups_by_crc_and_promotes_favorites_recents() {
+    let root = temp_dir("auto-ingest");
+    let ext_dir = root.join("downloads");
+    let dup_dir = root.join("backups");
+    let vault = root.join("vault");
+    fs::create_dir_all(&ext_dir).unwrap();
+    fs::create_dir_all(&dup_dir).unwrap();
+
+    let hero_bytes = make_tagged_rom(0x88);
+    let ext_path = ext_dir.join("hero_ext.nes");
+    let dup_path = dup_dir.join("hero_copy.nes");
+    fs::write(&ext_path, &hero_bytes).unwrap();
+    fs::write(&dup_path, &hero_bytes).unwrap();
+
+    // When auto_discover_roms is false, auto_ingest_rom_for_open is a no-op
+    let mut disabled_cfg = EmulatorConfig::default();
+    assert!(auto_ingest_rom_for_open(&ext_path, &mut disabled_cfg, &vault).is_none());
+    assert!(!vault.exists());
+
+    // When enabled, auto_ingest_rom_for_open links into vault and upgrades favorite/recent paths
+    let mut cfg = EmulatorConfig {
+        auto_discover_roms: true,
+        favorite_games: vec![ext_path.to_string_lossy().to_string()],
+        recent_games: vec![ext_path.to_string_lossy().to_string()],
+        ..Default::default()
+    };
+    let linked = auto_ingest_rom_for_open(&ext_path, &mut cfg, &vault)
+        .expect("external ROM should auto-link into vault");
+    assert_eq!(
+        linked.parent().map(|p| fs::canonicalize(p).unwrap()),
+        Some(fs::canonicalize(&vault).unwrap())
+    );
+    assert_eq!(
+        cfg.favorite_games,
+        vec![linked.to_string_lossy().to_string()]
+    );
+    assert_eq!(cfg.recent_games, vec![linked.to_string_lossy().to_string()]);
+    assert_eq!(read_rom_bytes(&linked).unwrap(), hero_bytes);
+
+    // Opening a duplicate copy elsewhere with identical CRC reuses existing vault link
+    let dup_linked = auto_ingest_rom_for_open(&dup_path, &mut cfg, &vault)
+        .expect("duplicate ROM reuses existing vault link");
+    assert_eq!(dup_linked, linked);
+    let index = LibraryIndex::load(&vault);
+    assert_eq!(index.records.len(), 1);
+    let rec = index.records.values().next().unwrap();
+    assert!(rec
+        .alternate_sources
+        .iter()
+        .any(|p| PathBuf::from(p).file_name() == dup_path.file_name()));
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn instant_self_heal_recovers_moved_rom_from_alternate_source_and_roots() {
+    let root = temp_dir("instant-heal");
+    let dir_a = root.join("dir_a");
+    let dir_b = root.join("dir_b");
+    let dir_c = root.join("dir_c").join("nested");
+    let vault = root.join("vault");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::create_dir_all(&dir_c).unwrap();
+
+    let payload = make_tagged_rom(0x91);
+    let path_a = dir_a.join("comet_run.nes");
+    let path_b = dir_b.join("comet_backup.nes");
+    let path_c = dir_c.join("comet_relocated.nes");
+    fs::write(&path_a, &payload).unwrap();
+    fs::write(&path_b, &payload).unwrap();
+
+    let romdb = RomDatabase::new();
+    let init = run_discovery_scan(&[dir_a.clone(), dir_b.clone()], &vault, &romdb);
+    assert_eq!(init.newly_linked, 1);
+
+    let vault_link = find_vault_entry(&vault, "comet_run");
+    assert_eq!(
+        rom_save_stem(&vault_link.to_string_lossy()),
+        Some("comet_run".to_string())
+    );
+
+    // Break primary source -> fast path heals immediately from recorded alternate_source
+    fs::remove_file(&path_a).unwrap();
+    let cfg_no_roots = EmulatorConfig::default();
+    let healed_fast = try_heal_broken_rom_link(&vault_link, &cfg_no_roots, &vault, &romdb)
+        .expect("fast path should heal from alternate_sources");
+    assert_eq!(
+        rom_save_stem(&healed_fast.to_string_lossy()),
+        Some("comet_run".to_string())
+    );
+    assert_eq!(read_rom_bytes(&healed_fast).unwrap(), payload);
+
+    // Move remaining source into watched dir_c/nested -> fallback scan heals in place
+    fs::rename(&path_b, &path_c).unwrap();
+    let cfg_watch_c = EmulatorConfig {
+        watch_directories: vec![root.join("dir_c").to_string_lossy().to_string()],
+        ..Default::default()
+    };
+    let healed_scan = try_heal_broken_rom_link(&healed_fast, &cfg_watch_c, &vault, &romdb)
+        .expect("discovery fallback should heal moved file");
+    assert_eq!(
+        rom_save_stem(&healed_scan.to_string_lossy()),
+        Some("comet_run".to_string())
+    );
+    assert_eq!(read_rom_bytes(&healed_scan).unwrap(), payload);
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn directory_tree_fingerprint_detects_nested_subdirectory_changes() {
+    let root = temp_dir("tree-fp");
+    let watch_root = root.join("watched");
+    let nested = watch_root.join("tier1").join("tier2");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("initial.nes"), make_tagged_rom(0x10)).unwrap();
+
+    let fp1 = compute_directory_tree_fingerprint(std::slice::from_ref(&watch_root));
+    let fp2 = compute_directory_tree_fingerprint(std::slice::from_ref(&watch_root));
+    assert_eq!(fp1, fp2);
+
+    // Adding a nested subdirectory/ROM changes fingerprint without touching top-level mtime
+    let new_pack = nested.join("new_pack");
+    fs::create_dir_all(&new_pack).unwrap();
+    fs::write(new_pack.join("added.nes"), make_tagged_rom(0x20)).unwrap();
+
+    let fp3 = compute_directory_tree_fingerprint(&[watch_root]);
+    assert_ne!(fp1, fp3);
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn headless_file_browser_link_key_and_mock_open_auto_ingest_end_to_end() {
+    let root = temp_dir("headless-auto-ingest");
+    let empty_roots = root.join("empty_roots");
+    let picked_dir = root.join("picked_dir");
+    let browse_dir = root.join("browse_dir");
+    let vault = root.join("vault");
+    let saves = root.join("saves");
+    fs::create_dir_all(&empty_roots).unwrap();
+    fs::create_dir_all(&picked_dir).unwrap();
+    fs::create_dir_all(&browse_dir).unwrap();
+    fs::create_dir_all(&saves).unwrap();
+
+    let picked_rom = picked_dir.join("picked_hero.nes");
+    let picked_bytes = make_tagged_rom(0xA5);
+    fs::write(&picked_rom, &picked_bytes).unwrap();
+
+    let manual_rom = browse_dir.join("manual_cart.nes");
+    let manual_bytes = make_tagged_rom(0xB6);
+    fs::write(&manual_rom, &manual_bytes).unwrap();
+
+    // Part A: Opening an external ROM via mock open dialog with auto_discover_roms = true
+    // auto-links the cartridge into the central vault and records the vault path in recent_games.
+    let cfg1_path = root.join("cfg1.json");
+    let report1_path = root.join("r1.json");
+    let cfg1 = EmulatorConfig {
+        auto_discover_roms: true,
+        ..Default::default()
+    };
+    fs::write(&cfg1_path, serde_json::to_string_pretty(&cfg1).unwrap()).unwrap();
+
+    let out1 = Command::new(oxidenes_binary())
+        .args(["--headless", "--headless-menu", "--config"])
+        .arg(&cfg1_path)
+        .args([
+            "--frames",
+            "12",
+            "--input-script",
+            "wait:2; tap:menu:open; wait:4",
+            "--report-json",
+        ])
+        .arg(&report1_path)
+        .env("OXIDENES_LIBRARY_DIR", &vault)
+        .env("OXIDENES_DISCOVERY_ROOTS", &empty_roots)
+        .env("OXIDENES_MOCK_DIALOG_PATH", &picked_rom)
+        .env("OXIDENES_SAVES_DIR", &saves)
+        .output()
+        .expect("run headless mock open with auto-ingest");
+    assert!(
+        out1.status.success(),
+        "headless mock open auto-ingest failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let r1: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&report1_path).unwrap()).unwrap();
+    assert_eq!(r1.final_ui_state, "game");
+    let picked_vault_entry = find_vault_entry(&vault, "picked_hero");
+    assert_eq!(read_rom_bytes(&picked_vault_entry).unwrap(), picked_bytes);
+    let saved_cfg1: EmulatorConfig =
+        serde_json::from_str(&fs::read_to_string(&cfg1_path).unwrap()).unwrap();
+    assert_eq!(
+        saved_cfg1.recent_games.first().map(PathBuf::from),
+        Some(picked_vault_entry)
+    );
+
+    // Part B: In Browse Folders (Home -> 3x Down -> Enter), pressing `L` (`menu:link`)
+    // links the selected file directly into the vault.
+    let cfg2_path = root.join("cfg2.json");
+    let report2_path = root.join("r2.json");
+    let cfg2 = EmulatorConfig {
+        auto_discover_roms: false,
+        rom_directory: Some(browse_dir.to_string_lossy().to_string()),
+        ..Default::default()
+    };
+    fs::write(&cfg2_path, serde_json::to_string_pretty(&cfg2).unwrap()).unwrap();
+
+    let out2 = Command::new(oxidenes_binary())
+        .args(["--headless", "--headless-menu", "--config"])
+        .arg(&cfg2_path)
+        .args([
+            "--frames",
+            "16",
+            "--input-script",
+            "wait:2; tap:menu:down; tap:menu:down; tap:menu:down; tap:menu:enter; wait:2; tap:menu:link; wait:2",
+            "--report-json",
+        ])
+        .arg(&report2_path)
+        .env("OXIDENES_LIBRARY_DIR", &vault)
+        .env("OXIDENES_DISCOVERY_ROOTS", &empty_roots)
+        .env("OXIDENES_SAVES_DIR", &saves)
+        .output()
+        .expect("run headless Browse Folders link key");
+    assert!(
+        out2.status.success(),
+        "headless FileBrowser menu:link failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let r2: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&report2_path).unwrap()).unwrap();
+    assert_eq!(r2.final_ui_state, "menu:file_browser");
+    let manual_vault_entry = find_vault_entry(&vault, "manual_cart");
+    assert_eq!(read_rom_bytes(&manual_vault_entry).unwrap(), manual_bytes);
 
     let _ = fs::remove_dir_all(root);
 }

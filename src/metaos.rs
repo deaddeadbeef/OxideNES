@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Read;
@@ -5,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::EmulatorConfig;
 use crate::file_browser::home_dir;
-use crate::rom_discovery::{is_path_inside_library, LibraryIndex};
+use crate::rom_discovery::{inspect_rom_cached, is_path_inside_library, LibraryIndex};
 use crate::rom_library::{
     default_rom_library_dir, is_nes_link_file, is_nes_or_link_file, read_rom_bytes,
     resolve_rom_target, strip_nes_suffix,
@@ -41,6 +42,7 @@ pub struct ShelfEntry {
     pub path: String,
     pub display_title: String,
     pub file_name: String,
+    pub source_folder: String,
     pub is_builtin: bool,
     pub is_favorite: bool,
     pub is_recent: bool,
@@ -277,90 +279,100 @@ fn collect_nes_files_recursive(
     }
 }
 
-pub fn scan_rom_shelf(
+#[allow(clippy::too_many_arguments)]
+fn build_shelf_entry(
+    raw_path: String,
+    allow_broken: bool,
     config: &EmulatorConfig,
     romdb: &RomDatabase,
     saves_dir: &Path,
-) -> Vec<ShelfEntry> {
-    let mut entries = Vec::new();
-    let mut seen_keys = HashSet::new();
-    let default_lib = default_rom_library_dir();
-    let library_index = LibraryIndex::load(&default_lib);
+    default_lib: &Path,
+    fav_keys: &HashSet<String>,
+    recent_keys: &HashSet<String>,
+    seen_keys: &mut HashSet<String>,
+    file_cache: &mut std::collections::BTreeMap<String, crate::rom_discovery::CachedRomMetadata>,
+    cache_dirty: &mut bool,
+) -> Option<ShelfEntry> {
+    let provenance = classify_rom_provenance(&raw_path, default_lib);
+    let is_broken_link = matches!(provenance, RomProvenance::Symlink { broken: true, .. });
+    if !is_valid_rom_reference(&raw_path) && !(allow_broken && is_broken_link) {
+        return None;
+    }
+    let key = canonical_dedup_key(&raw_path);
+    if !seen_keys.insert(key.clone()) {
+        return None;
+    }
+    let is_builtin = is_builtin_test_game_path(&raw_path);
+    let is_favorite = fav_keys.contains(&key)
+        || config
+            .favorite_games
+            .iter()
+            .any(|p| p == &raw_path || (is_builtin && is_builtin_test_game_path(p)));
+    let is_recent = recent_keys.contains(&key)
+        || config
+            .recent_games
+            .iter()
+            .any(|p| p == &raw_path || (is_builtin && is_builtin_test_game_path(p)));
+    let existing_slots = discover_save_slots(saves_dir, &raw_path);
 
-    let fav_keys: HashSet<String> = config
-        .favorite_games
-        .iter()
-        .map(|p| canonical_dedup_key(p))
-        .collect();
-    let recent_keys: HashSet<String> = config
-        .recent_games
-        .iter()
-        .map(|p| canonical_dedup_key(p))
-        .collect();
+    if is_builtin {
+        let summary = parse_ines_header(&build_test_game_rom());
+        return Some(ShelfEntry {
+            path: TEST_GAME_VIRTUAL_PATH.to_string(),
+            display_title: TEST_GAME_TITLE.to_string(),
+            file_name: "OXIDE RUNNER [BUILT-IN]".to_string(),
+            source_folder: String::new(),
+            is_builtin: true,
+            is_favorite,
+            is_recent,
+            provenance: RomProvenance::Builtin,
+            is_broken_link: false,
+            existing_slots,
+            mapper: summary.as_ref().map(|s| s.mapper),
+            mirroring: summary.as_ref().map(|s| s.mirroring.clone()),
+            prg_kb: summary.as_ref().map_or(32, |s| s.prg_kb),
+            chr_kb: summary.as_ref().map_or(8, |s| s.chr_kb),
+            has_battery: summary.as_ref().is_none_or(|s| s.has_battery),
+        });
+    }
 
-    let mut push_candidate = |raw_path: String, allow_broken: bool| {
-        let provenance = classify_rom_provenance(&raw_path, &default_lib);
-        let is_broken_link = matches!(provenance, RomProvenance::Symlink { broken: true, .. });
-        if !is_valid_rom_reference(&raw_path) && !(allow_broken && is_broken_link) {
-            return;
-        }
-        let key = canonical_dedup_key(&raw_path);
-        if !seen_keys.insert(key.clone()) {
-            return;
-        }
-        let is_builtin = is_builtin_test_game_path(&raw_path);
-        let is_favorite = fav_keys.contains(&key)
-            || config
-                .favorite_games
-                .iter()
-                .any(|p| p == &raw_path || (is_builtin && is_builtin_test_game_path(p)));
-        let is_recent = recent_keys.contains(&key)
-            || config
-                .recent_games
-                .iter()
-                .any(|p| p == &raw_path || (is_builtin && is_builtin_test_game_path(p)));
-        let existing_slots = discover_save_slots(saves_dir, &raw_path);
+    let p = Path::new(&raw_path);
+    let file_name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| raw_path.clone());
+    let target_path = match &provenance {
+        RomProvenance::Symlink { target, .. } if !target.as_os_str().is_empty() => target.clone(),
+        _ => p.to_path_buf(),
+    };
+    let source_folder = target_path
+        .parent()
+        .and_then(|dir| dir.file_name())
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
 
-        if is_builtin {
-            let summary = parse_ines_header(&build_test_game_rom());
-            entries.push(ShelfEntry {
-                path: TEST_GAME_VIRTUAL_PATH.to_string(),
-                display_title: TEST_GAME_TITLE.to_string(),
-                file_name: "OXIDE RUNNER [BUILT-IN]".to_string(),
-                is_builtin: true,
-                is_favorite,
-                is_recent,
-                provenance: RomProvenance::Builtin,
-                is_broken_link: false,
-                existing_slots,
-                mapper: summary.as_ref().map(|s| s.mapper),
-                mirroring: summary.as_ref().map(|s| s.mirroring.clone()),
-                prg_kb: summary.as_ref().map_or(32, |s| s.prg_kb),
-                chr_kb: summary.as_ref().map_or(8, |s| s.chr_kb),
-                has_battery: summary.as_ref().is_none_or(|s| s.has_battery),
-            });
-            return;
-        }
+    let mut display_title = rom_display_label(&raw_path);
+    let mut summary = None;
+    let mut db_entry = None;
 
-        let p = Path::new(&raw_path);
-        let file_name = p
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| raw_path.clone());
-        let mut display_title = rom_display_label(&raw_path);
-        let mut summary = if is_broken_link {
-            None
+    if !is_broken_link {
+        if let Some((crc_hex, cached_hdr)) =
+            inspect_rom_cached(&target_path, file_cache, cache_dirty)
+        {
+            if let Ok(crc) = u32::from_str_radix(&crc_hex, 16) {
+                db_entry = romdb.lookup(crc);
+            }
+            if let Some(m) = cached_hdr.mapper {
+                summary = Some(InesSummary {
+                    mapper: m,
+                    mirroring: cached_hdr.mirroring,
+                    prg_kb: cached_hdr.prg_kb,
+                    chr_kb: cached_hdr.chr_kb,
+                    has_battery: cached_hdr.has_battery,
+                });
+            }
         } else {
-            read_ines_header_from_file(p)
-        };
-
-        // Quick CRC title lookup for small/typical NES cartridges (<= 2 MB)
-        if !is_broken_link {
-            let target_path = if is_nes_link_file(p) {
-                crate::rom_library::read_pointer_link_target(p).unwrap_or_else(|_| p.to_path_buf())
-            } else {
-                p.to_path_buf()
-            };
+            summary = read_ines_header_from_file(p);
             if let Ok(meta) = fs::metadata(&target_path) {
                 if meta.len() > 16 && meta.len() <= 2 * 1024 * 1024 {
                     if let Ok(bytes) = read_rom_bytes(p) {
@@ -373,51 +385,95 @@ pub fn scan_rom_shelf(
                             &bytes[..]
                         };
                         let crc = crc32fast::hash(payload);
-                        if let Some(db_entry) = romdb.lookup(crc) {
-                            display_title = db_entry.title.to_uppercase();
-                        }
+                        db_entry = romdb.lookup(crc);
                     }
                 }
             }
         }
+    }
 
-        entries.push(ShelfEntry {
-            path: raw_path,
-            display_title,
-            file_name,
-            is_builtin: false,
-            is_favorite,
-            is_recent,
-            provenance,
-            is_broken_link,
-            existing_slots,
-            mapper: summary.as_ref().map(|s| s.mapper),
-            mirroring: summary.as_ref().map(|s| s.mirroring.clone()),
-            prg_kb: summary.as_ref().map_or(0, |s| s.prg_kb),
-            chr_kb: summary.as_ref().map_or(0, |s| s.chr_kb),
-            has_battery: summary.as_ref().is_some_and(|s| s.has_battery),
-        });
-    };
+    if let Some(entry) = db_entry {
+        display_title = entry.title.to_uppercase();
+    }
 
-    // Always include built-in test cartridge
-    push_candidate(TEST_GAME_VIRTUAL_PATH.to_string(), false);
+    let mapper = db_entry
+        .map(|e| e.mapper)
+        .or_else(|| summary.as_ref().map(|s| s.mapper));
+    let mirroring = db_entry
+        .map(|e| e.mirroring.to_uppercase())
+        .or_else(|| summary.as_ref().map(|s| s.mirroring.clone()));
+    let prg_kb = db_entry
+        .map(|e| e.prg_size / 1024)
+        .or_else(|| summary.as_ref().map(|s| s.prg_kb))
+        .unwrap_or(0);
+    let chr_kb = db_entry
+        .map(|e| e.chr_size / 1024)
+        .or_else(|| summary.as_ref().map(|s| s.chr_kb))
+        .unwrap_or(0);
+    let has_battery = db_entry
+        .map(|e| e.battery)
+        .or_else(|| summary.as_ref().map(|s| s.has_battery))
+        .unwrap_or(false);
+
+    Some(ShelfEntry {
+        path: raw_path,
+        display_title,
+        file_name,
+        source_folder,
+        is_builtin: false,
+        is_favorite,
+        is_recent,
+        provenance,
+        is_broken_link,
+        existing_slots,
+        mapper,
+        mirroring,
+        prg_kb,
+        chr_kb,
+        has_battery,
+    })
+}
+
+pub fn scan_rom_shelf(
+    config: &EmulatorConfig,
+    romdb: &RomDatabase,
+    saves_dir: &Path,
+) -> Vec<ShelfEntry> {
+    let mut entries = Vec::new();
+    let mut seen_keys = HashSet::new();
+    let default_lib = default_rom_library_dir();
+    let mut library_index = LibraryIndex::load(&default_lib);
+    let mut cache_dirty = false;
+
+    let fav_keys: HashSet<String> = config
+        .favorite_games
+        .iter()
+        .map(|p| canonical_dedup_key(p))
+        .collect();
+    let recent_keys: HashSet<String> = config
+        .recent_games
+        .iter()
+        .map(|p| canonical_dedup_key(p))
+        .collect();
+
+    let mut candidates: Vec<(String, bool)> = vec![(TEST_GAME_VIRTUAL_PATH.to_string(), false)];
 
     // Prioritize central ROM vault (~/.nes-emulator/roms), including broken links so users can clean/heal them
     let mut visited_dirs = HashSet::new();
     let mut vault_files = Vec::new();
     collect_nes_files_recursive(&default_lib, 0, &mut visited_dirs, &mut vault_files);
     for path in vault_files {
-        push_candidate(path.to_string_lossy().to_string(), true);
+        candidates.push((path.to_string_lossy().to_string(), true));
     }
 
     for fav in &config.favorite_games {
-        push_candidate(fav.clone(), false);
+        candidates.push((fav.clone(), false));
     }
     for rec in &config.recent_games {
         if library_index.is_source_dismissed(Path::new(rec), None) {
             continue;
         }
-        push_candidate(rec.clone(), false);
+        candidates.push((rec.clone(), false));
     }
 
     let mut found_external = Vec::new();
@@ -442,7 +498,29 @@ pub fn scan_rom_shelf(
         if library_index.is_source_dismissed(&path, None) {
             continue;
         }
-        push_candidate(path.to_string_lossy().to_string(), false);
+        candidates.push((path.to_string_lossy().to_string(), false));
+    }
+
+    for (raw_path, allow_broken) in candidates {
+        if let Some(entry) = build_shelf_entry(
+            raw_path,
+            allow_broken,
+            config,
+            romdb,
+            saves_dir,
+            &default_lib,
+            &fav_keys,
+            &recent_keys,
+            &mut seen_keys,
+            &mut library_index.file_cache,
+            &mut cache_dirty,
+        ) {
+            entries.push(entry);
+        }
+    }
+
+    if cache_dirty && default_lib.is_dir() {
+        let _ = library_index.save(&default_lib);
     }
 
     entries.sort_by(|a, b| {
@@ -465,50 +543,401 @@ pub fn scan_rom_shelf(
     entries
 }
 
+fn normalize_words_and_compact(input: &str) -> (Vec<String>, String, String, String) {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    for ch in input.chars() {
+        if ch.is_ascii_alphanumeric() {
+            current.push(ch.to_ascii_lowercase());
+        } else if !current.is_empty() {
+            words.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    let norm = words.join(" ");
+    let compact = words.concat();
+    let acronym: String = words.iter().filter_map(|w| w.chars().next()).collect();
+    (words, norm, compact, acronym)
+}
+
+fn subsequence_fuzzy_score(
+    query_compact: &str,
+    target_words: &[String],
+    target_compact: &str,
+) -> u32 {
+    if query_compact.len() < 3 || target_compact.len() < query_compact.len() {
+        return 0;
+    }
+    let q_bytes = query_compact.as_bytes();
+    let t_bytes = target_compact.as_bytes();
+
+    // Require first query byte to align with a word-start boundary in target_compact
+    let mut word_starts = Vec::with_capacity(target_words.len());
+    let mut offset = 0usize;
+    for w in target_words {
+        word_starts.push(offset);
+        offset += w.len();
+    }
+
+    let mut best = 0u32;
+    for start_pos in word_starts {
+        if start_pos >= t_bytes.len() || t_bytes[start_pos] != q_bytes[0] {
+            continue;
+        }
+        let mut qi = 1usize;
+        let mut ti = start_pos + 1;
+        let mut prev_pos = start_pos;
+        let mut adjacent_hits = 0u32;
+        let mut gap_penalty = 0u32;
+
+        while qi < q_bytes.len() && ti < t_bytes.len() {
+            if t_bytes[ti] == q_bytes[qi] {
+                if ti == prev_pos + 1 {
+                    adjacent_hits += 1;
+                } else {
+                    gap_penalty = gap_penalty.saturating_add(((ti - prev_pos - 1) * 3) as u32);
+                }
+                prev_pos = ti;
+                qi += 1;
+            }
+            ti += 1;
+        }
+        if qi == q_bytes.len() {
+            let bonus = adjacent_hits.saturating_mul(15);
+            let score = 220u32
+                .saturating_add(bonus)
+                .saturating_sub(gap_penalty)
+                .clamp(200, 320);
+            if score > best {
+                best = score;
+            }
+        }
+    }
+    best
+}
+
+fn score_text_field(
+    tok_norm: &str,
+    tok_compact: &str,
+    words: &[String],
+    norm: &str,
+    compact: &str,
+    acronym: &str,
+) -> u32 {
+    if tok_compact.is_empty() || compact.is_empty() {
+        return 0;
+    }
+    if norm == tok_norm || compact == tok_compact {
+        return 1000;
+    }
+    if norm.starts_with(tok_norm) {
+        return 850;
+    }
+    if compact.starts_with(tok_compact) {
+        return 750;
+    }
+    if words.iter().any(|w| w.starts_with(tok_compact)) {
+        return 650;
+    }
+    if tok_compact.len() >= 2 && words.len() >= 2 && acronym.starts_with(tok_compact) {
+        return 580;
+    }
+    if norm.contains(tok_norm) || compact.contains(tok_compact) {
+        return 480;
+    }
+    subsequence_fuzzy_score(tok_compact, words, compact)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParsedQueryToken {
+    Mapper(u16),
+    Link(bool),
+    Copy(bool),
+    Broken(bool),
+    External(bool),
+    Builtin(bool),
+    Favorite(bool),
+    Recent(bool),
+    HasSave(bool),
+    HasSram(bool),
+    Text(String),
+}
+
+fn parse_query_tokens(query: &str) -> Vec<ParsedQueryToken> {
+    let raw: Vec<&str> = query.split_whitespace().collect();
+    let mut merged = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i].eq_ignore_ascii_case("mapper")
+            && i + 1 < raw.len()
+            && raw[i + 1].bytes().all(|b| b.is_ascii_digit())
+        {
+            merged.push(format!("mapper:{}", raw[i + 1]));
+            i += 2;
+        } else {
+            merged.push(raw[i].to_ascii_lowercase());
+            i += 1;
+        }
+    }
+
+    merged
+        .into_iter()
+        .filter_map(|tok| {
+            if tok.is_empty() {
+                return None;
+            }
+            if let Some(rest) = tok
+                .strip_prefix("m:")
+                .or_else(|| tok.strip_prefix("mapper:"))
+            {
+                if let Ok(m) = rest.parse::<u16>() {
+                    return Some(ParsedQueryToken::Mapper(m));
+                }
+            }
+            if let Some(rest) = tok.strip_prefix("mapper") {
+                if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(m) = rest.parse::<u16>() {
+                        return Some(ParsedQueryToken::Mapper(m));
+                    }
+                }
+            }
+            let parsed = match tok.as_str() {
+                "is:link" => ParsedQueryToken::Link(true),
+                "link" | "symlink" => ParsedQueryToken::Link(false),
+                "is:copy" | "is:vault" => ParsedQueryToken::Copy(true),
+                "copy" => ParsedQueryToken::Copy(false),
+                "is:broken" | "is:missing" => ParsedQueryToken::Broken(true),
+                "broken" => ParsedQueryToken::Broken(false),
+                "is:ext" | "is:external" => ParsedQueryToken::External(true),
+                "ext" | "external" => ParsedQueryToken::External(false),
+                "is:builtin" => ParsedQueryToken::Builtin(true),
+                "builtin" => ParsedQueryToken::Builtin(false),
+                "is:fav" | "is:favorite" => ParsedQueryToken::Favorite(true),
+                "fav" | "favorite" => ParsedQueryToken::Favorite(false),
+                "is:recent" => ParsedQueryToken::Recent(true),
+                "recent" => ParsedQueryToken::Recent(false),
+                "has:save" | "has:saves" | "is:saved" => ParsedQueryToken::HasSave(true),
+                "save" | "saved" => ParsedQueryToken::HasSave(false),
+                "has:sram" | "has:bat" | "has:battery" => ParsedQueryToken::HasSram(true),
+                "sram" | "battery" => ParsedQueryToken::HasSram(false),
+                _ => ParsedQueryToken::Text(tok),
+            };
+            Some(parsed)
+        })
+        .collect()
+}
+
+fn score_text_for_entry(token: &str, entry: &ShelfEntry) -> u32 {
+    let (_, tok_norm, tok_compact, _) = normalize_words_and_compact(token);
+    if tok_compact.is_empty() {
+        return 0;
+    }
+
+    let (title_words, title_norm, title_compact, title_acronym) =
+        normalize_words_and_compact(&entry.display_title);
+    let stem = strip_nes_suffix(&entry.file_name);
+    let (stem_words, stem_norm, stem_compact, stem_acronym) = normalize_words_and_compact(stem);
+    let (folder_words, folder_norm, folder_compact, folder_acronym) =
+        normalize_words_and_compact(&entry.source_folder);
+
+    let title_score = score_text_field(
+        &tok_norm,
+        &tok_compact,
+        &title_words,
+        &title_norm,
+        &title_compact,
+        &title_acronym,
+    );
+    let stem_score = score_text_field(
+        &tok_norm,
+        &tok_compact,
+        &stem_words,
+        &stem_norm,
+        &stem_compact,
+        &stem_acronym,
+    );
+    let best_primary = title_score.max(stem_score);
+    if best_primary > 0 {
+        return best_primary;
+    }
+
+    if !folder_compact.is_empty() {
+        let folder_raw = score_text_field(
+            &tok_norm,
+            &tok_compact,
+            &folder_words,
+            &folder_norm,
+            &folder_compact,
+            &folder_acronym,
+        );
+        if folder_raw >= 480 {
+            return 360;
+        }
+    }
+
+    if let Some(rest) = token.strip_prefix('m') {
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(m) = rest.parse::<u16>() {
+                if entry.mapper == Some(m) {
+                    return 600;
+                }
+            }
+        }
+    }
+
+    0
+}
+
 pub fn filter_shelf_entries(entries: &[ShelfEntry], query: &str) -> Vec<usize> {
-    let terms: Vec<String> = query
-        .split_whitespace()
-        .map(|t| t.to_ascii_uppercase())
-        .filter(|t| !t.is_empty())
-        .collect();
-    if terms.is_empty() {
+    let tokens = parse_query_tokens(query);
+    if tokens.is_empty() {
         return (0..entries.len()).collect();
     }
-    entries
+
+    let query_mentions_broken = tokens
+        .iter()
+        .any(|t| matches!(t, ParsedQueryToken::Broken(_)));
+
+    let mut matched: Vec<(u32, usize)> = entries
         .iter()
         .enumerate()
         .filter_map(|(idx, entry)| {
-            let mapper_tag = entry
-                .mapper
-                .map(|m| format!("MAPPER {m} M{m}"))
-                .unwrap_or_default();
-            let builtin_tag = if entry.is_builtin { "BUILTIN" } else { "" };
-            let save_tag = if entry.existing_slots.is_empty() {
-                ""
-            } else {
-                "SAVE"
-            };
-            let link_tag = match &entry.provenance {
-                RomProvenance::Symlink { broken: true, .. } => "LINK SYMLINK BROKEN MISSING",
-                RomProvenance::Symlink { broken: false, .. } => "LINK SYMLINK",
-                RomProvenance::VaultCopy => "VAULT COPY",
-                _ => "",
-            };
-            let haystack = format!(
-                "{} {} {} {} {} {}",
-                entry.display_title.to_ascii_uppercase(),
-                entry.file_name.to_ascii_uppercase(),
-                mapper_tag,
-                builtin_tag,
-                save_tag,
-                link_tag
-            );
-            terms
-                .iter()
-                .all(|term| haystack.contains(term))
-                .then_some(idx)
+            let mut total_score = 0u32;
+            for tok in &tokens {
+                let token_score = match tok {
+                    ParsedQueryToken::Mapper(m) => {
+                        if entry.mapper == Some(*m) {
+                            150
+                        } else {
+                            0
+                        }
+                    }
+                    ParsedQueryToken::Link(strict) => {
+                        let meta_hit = if matches!(entry.provenance, RomProvenance::Symlink { .. })
+                        {
+                            300
+                        } else {
+                            0
+                        };
+                        if *strict {
+                            meta_hit
+                        } else {
+                            meta_hit.max(score_text_for_entry("link", entry))
+                        }
+                    }
+                    ParsedQueryToken::Copy(strict) => {
+                        let meta_hit = if matches!(entry.provenance, RomProvenance::VaultCopy) {
+                            300
+                        } else {
+                            0
+                        };
+                        if *strict {
+                            meta_hit
+                        } else {
+                            meta_hit.max(score_text_for_entry("copy", entry))
+                        }
+                    }
+                    ParsedQueryToken::Broken(strict) => {
+                        let meta_hit = if entry.is_broken_link { 300 } else { 0 };
+                        if *strict {
+                            meta_hit
+                        } else {
+                            meta_hit.max(score_text_for_entry("broken", entry))
+                        }
+                    }
+                    ParsedQueryToken::External(strict) => {
+                        let meta_hit = if matches!(entry.provenance, RomProvenance::ExternalFile) {
+                            300
+                        } else {
+                            0
+                        };
+                        if *strict {
+                            meta_hit
+                        } else {
+                            meta_hit.max(score_text_for_entry("external", entry))
+                        }
+                    }
+                    ParsedQueryToken::Builtin(strict) => {
+                        let meta_hit = if entry.is_builtin { 300 } else { 0 };
+                        if *strict {
+                            meta_hit
+                        } else {
+                            meta_hit.max(score_text_for_entry("builtin", entry))
+                        }
+                    }
+                    ParsedQueryToken::Favorite(strict) => {
+                        let meta_hit = if entry.is_favorite { 300 } else { 0 };
+                        if *strict {
+                            meta_hit
+                        } else {
+                            meta_hit.max(score_text_for_entry("favorite", entry))
+                        }
+                    }
+                    ParsedQueryToken::Recent(strict) => {
+                        let meta_hit = if entry.is_recent { 300 } else { 0 };
+                        if *strict {
+                            meta_hit
+                        } else {
+                            meta_hit.max(score_text_for_entry("recent", entry))
+                        }
+                    }
+                    ParsedQueryToken::HasSave(strict) => {
+                        let meta_hit = if !entry.existing_slots.is_empty() {
+                            300
+                        } else {
+                            0
+                        };
+                        if *strict {
+                            meta_hit
+                        } else {
+                            meta_hit.max(score_text_for_entry("save", entry))
+                        }
+                    }
+                    ParsedQueryToken::HasSram(strict) => {
+                        let meta_hit = if entry.has_battery { 300 } else { 0 };
+                        if *strict {
+                            meta_hit
+                        } else {
+                            meta_hit.max(score_text_for_entry("sram", entry))
+                        }
+                    }
+                    ParsedQueryToken::Text(raw) => score_text_for_entry(raw, entry),
+                };
+                if token_score == 0 {
+                    return None;
+                }
+                total_score = total_score.saturating_add(token_score);
+            }
+            Some((total_score, idx))
         })
-        .collect()
+        .collect();
+
+    matched.sort_by(|&(score_a, idx_a), &(score_b, idx_b)| {
+        let a = &entries[idx_a];
+        let b = &entries[idx_b];
+        (
+            Reverse(score_a),
+            a.is_broken_link && !query_mentions_broken,
+            !a.is_favorite,
+            !a.is_recent,
+            a.display_title.to_ascii_lowercase(),
+            a.file_name.to_ascii_lowercase(),
+            idx_a,
+        )
+            .cmp(&(
+                Reverse(score_b),
+                b.is_broken_link && !query_mentions_broken,
+                !b.is_favorite,
+                !b.is_recent,
+                b.display_title.to_ascii_lowercase(),
+                b.file_name.to_ascii_lowercase(),
+                idx_b,
+            ))
+    });
+
+    matched.into_iter().map(|(_, idx)| idx).collect()
 }
 
 impl CartridgeInspectorInfo {
@@ -738,5 +1167,144 @@ mod tests {
         assert!(load_rom_slot_thumbnail(&saves, TEST_GAME_VIRTUAL_PATH, 2).is_some());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_search_entry(
+        title: &str,
+        file_name: &str,
+        folder: &str,
+        mapper: Option<u16>,
+        fav: bool,
+        slots: Vec<u8>,
+        has_battery: bool,
+        provenance: RomProvenance,
+    ) -> ShelfEntry {
+        let broken = matches!(provenance, RomProvenance::Symlink { broken: true, .. });
+        ShelfEntry {
+            path: format!("/vault/{file_name}"),
+            display_title: title.to_string(),
+            file_name: file_name.to_string(),
+            source_folder: folder.to_string(),
+            is_builtin: matches!(provenance, RomProvenance::Builtin),
+            is_favorite: fav,
+            is_recent: false,
+            provenance,
+            is_broken_link: broken,
+            existing_slots: slots,
+            mapper,
+            mirroring: Some("HORIZONTAL".to_string()),
+            prg_kb: 32,
+            chr_kb: 8,
+            has_battery,
+        }
+    }
+
+    #[test]
+    fn filter_shelf_entries_supports_fuzzy_ranking_and_structured_tokens() {
+        let entries = vec![
+            make_search_entry(
+                "ALPHA QUEST",
+                "alpha_quest.nes",
+                "action",
+                Some(2),
+                true,
+                vec![],
+                false,
+                RomProvenance::Symlink {
+                    target: PathBuf::from("/roms/action/alpha_quest.nes"),
+                    broken: false,
+                },
+            ),
+            make_search_entry(
+                "STAR QUEST",
+                "star_quest.nes",
+                "shooter",
+                Some(4),
+                false,
+                vec![1],
+                true,
+                RomProvenance::VaultCopy,
+            ),
+            make_search_entry(
+                "QUEST",
+                "quest.nes",
+                "rpg",
+                Some(1),
+                false,
+                vec![],
+                true,
+                RomProvenance::ExternalFile,
+            ),
+            make_search_entry(
+                "QUEST PRO",
+                "quest_pro.nes",
+                "rpg",
+                Some(4),
+                false,
+                vec![],
+                false,
+                RomProvenance::Symlink {
+                    target: PathBuf::from("/roms/rpg/quest_pro.nes"),
+                    broken: true,
+                },
+            ),
+            make_search_entry(
+                "OXIDE RUNNER",
+                "OXIDE RUNNER [BUILT-IN]",
+                "",
+                Some(0),
+                false,
+                vec![1, 2],
+                true,
+                RomProvenance::Builtin,
+            ),
+            make_search_entry(
+                "BETA BLOCKS",
+                "beta_blocks.nes",
+                "puzzle",
+                Some(0),
+                false,
+                vec![],
+                false,
+                RomProvenance::Symlink {
+                    target: PathBuf::from("/roms/puzzle/beta_blocks.nes"),
+                    broken: false,
+                },
+            ),
+        ];
+
+        // Ranking: exact "quest" beats prefix "quest pro" which beats word-boundary
+        // ("alpha_quest" is favorited and still yields to exact "quest" and prefix "quest pro")
+        let quest_ranked = filter_shelf_entries(&entries, "quest");
+        assert_eq!(
+            quest_ranked
+                .iter()
+                .map(|&i| entries[i].display_title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["QUEST", "QUEST PRO", "ALPHA QUEST", "STAR QUEST"]
+        );
+
+        // Separator-insensitive, acronym, and fuzzy subsequence matching
+        assert_eq!(filter_shelf_entries(&entries, "oxiderun"), vec![4]);
+        assert_eq!(filter_shelf_entries(&entries, "oxrun"), vec![4]);
+        assert_eq!(filter_shelf_entries(&entries, "or"), vec![4]);
+        assert_eq!(filter_shelf_entries(&entries, "bblocks"), vec![5]);
+
+        // Source folder search
+        assert_eq!(filter_shelf_entries(&entries, "puzzle"), vec![5]);
+
+        // Structured filter tokens
+        let m4 = filter_shelf_entries(&entries, "m:4");
+        assert_eq!(m4, vec![1, 3]);
+        assert_eq!(filter_shelf_entries(&entries, "mapper:4"), vec![1, 3]);
+        assert_eq!(filter_shelf_entries(&entries, "mapper 2"), vec![0]);
+        assert_eq!(filter_shelf_entries(&entries, "is:fav"), vec![0]);
+        assert_eq!(filter_shelf_entries(&entries, "has:save"), vec![4, 1]);
+        assert_eq!(filter_shelf_entries(&entries, "has:sram"), vec![4, 2, 1]);
+        assert_eq!(filter_shelf_entries(&entries, "link"), vec![0, 5, 3]);
+        assert_eq!(filter_shelf_entries(&entries, "copy"), vec![1]);
+        assert_eq!(filter_shelf_entries(&entries, "broken"), vec![3]);
+        assert_eq!(filter_shelf_entries(&entries, "m:4 has:save"), vec![1]);
     }
 }

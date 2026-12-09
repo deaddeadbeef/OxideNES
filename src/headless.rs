@@ -48,6 +48,7 @@ pub enum HeadlessMenuEvent {
     Favorite,
     Select,
     Delete,
+    Link,
     OpenDialog,
     Pause,
     Eject,
@@ -241,6 +242,7 @@ fn parse_actions(actions_raw: &str) -> Result<HeadlessFrameInput, String> {
                 "fav" | "favorite" | "f" => HeadlessMenuEvent::Favorite,
                 "tab" | "select" | "sel" => HeadlessMenuEvent::Select,
                 "del" | "delete" => HeadlessMenuEvent::Delete,
+                "link" | "l" => HeadlessMenuEvent::Link,
                 "open" | "opendialog" => HeadlessMenuEvent::OpenDialog,
                 "pause" => HeadlessMenuEvent::Pause,
                 "eject" | "close" => HeadlessMenuEvent::Eject,
@@ -533,7 +535,8 @@ mod tests {
             vec![HeadlessMenuEvent::TypeText("Runner".to_string())]
         );
 
-        let pause_eject = HeadlessInputScript::parse("0:menu:pause; 2:menu:eject").unwrap();
+        let pause_eject =
+            HeadlessInputScript::parse("0:menu:pause; 2:menu:eject; 4:menu:link").unwrap();
         assert_eq!(
             pause_eject.frame_input(0).menu_events,
             vec![HeadlessMenuEvent::Pause]
@@ -541,6 +544,10 @@ mod tests {
         assert_eq!(
             pause_eject.frame_input(2).menu_events,
             vec![HeadlessMenuEvent::Eject]
+        );
+        assert_eq!(
+            pause_eject.frame_input(4).menu_events,
+            vec![HeadlessMenuEvent::Link]
         );
     }
 

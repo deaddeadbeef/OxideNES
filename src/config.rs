@@ -216,7 +216,10 @@ pub fn load_config_from_path(path: &Path) -> EmulatorConfig {
         }
     }
 
-    let cfg = EmulatorConfig::default();
+    let mut cfg = EmulatorConfig::default();
+    if !path.exists() {
+        cfg.auto_discover_roms = true;
+    }
     save_config_to_path(&cfg, path);
     cfg
 }
@@ -278,6 +281,63 @@ pub fn add_recent_game(cfg: &mut EmulatorConfig, path: &str) {
     cfg.recent_games.retain(|p| p != path);
     cfg.recent_games.insert(0, path.to_string());
     cfg.recent_games.truncate(10);
+}
+
+pub fn promote_rom_reference(
+    cfg: &mut EmulatorConfig,
+    source_path: &Path,
+    vault_link_path: &Path,
+) -> bool {
+    let vault_str = vault_link_path.to_string_lossy().to_string();
+    let source_str = source_path.to_string_lossy().to_string();
+    let source_canon = fs::canonicalize(source_path).ok();
+    let vault_canon = fs::canonicalize(vault_link_path).ok();
+
+    let matches_target = |entry: &str| -> bool {
+        if entry == source_str || entry == vault_str {
+            return true;
+        }
+        let Ok(entry_canon) = fs::canonicalize(entry) else {
+            return false;
+        };
+        source_canon
+            .as_ref()
+            .is_some_and(|canon| canon == &entry_canon)
+            || vault_canon
+                .as_ref()
+                .is_some_and(|canon| canon == &entry_canon)
+    };
+
+    let promote_list = |list: &mut Vec<String>| -> bool {
+        let mut updated = Vec::with_capacity(list.len());
+        let mut inserted_vault = false;
+        let mut changed = false;
+
+        for entry in list.iter() {
+            if matches_target(entry) {
+                if !inserted_vault {
+                    if entry != &vault_str {
+                        changed = true;
+                    }
+                    updated.push(vault_str.clone());
+                    inserted_vault = true;
+                } else {
+                    changed = true;
+                }
+            } else {
+                updated.push(entry.clone());
+            }
+        }
+
+        if changed {
+            *list = updated;
+        }
+        changed
+    };
+
+    let changed_recent = promote_list(&mut cfg.recent_games);
+    let changed_fav = promote_list(&mut cfg.favorite_games);
+    changed_recent || changed_fav
 }
 
 pub fn toggle_favorite(config: &mut EmulatorConfig, path: &str) -> bool {
@@ -379,6 +439,7 @@ mod tests {
         let cfg = load_config_from_path(&path);
 
         assert_eq!(cfg.config_version, 3);
+        assert!(cfg.auto_discover_roms);
         assert!(path.exists());
         let _ = fs::remove_dir_all(dir);
     }
@@ -442,6 +503,53 @@ mod tests {
         let reloaded = load_config_from_path(&path);
         assert!(!reloaded.barrel_distortion);
         assert!(reloaded.tv_curved_default_applied);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn promote_rom_reference_upgrades_and_deduplicates() {
+        let dir = temp_config_path("promote").parent().unwrap().to_path_buf();
+        let src_dir = dir.join("downloads");
+        let vault_dir = dir.join("vault");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&vault_dir).unwrap();
+
+        let src = src_dir.join("quest.nes");
+        let link = vault_dir.join("quest.nes");
+        fs::write(&src, b"dummy").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&src, &link).unwrap();
+        #[cfg(not(unix))]
+        fs::write(&link, b"dummy").unwrap();
+
+        let src_s = src.to_string_lossy().to_string();
+        let link_s = link.to_string_lossy().to_string();
+        let mut cfg = EmulatorConfig {
+            recent_games: vec![
+                "/other/one.nes".to_string(),
+                src_s.clone(),
+                link_s.clone(),
+                "/other/two.nes".to_string(),
+            ],
+            favorite_games: vec![src_s, "/other/fav.nes".to_string()],
+            ..EmulatorConfig::default()
+        };
+
+        assert!(promote_rom_reference(&mut cfg, &src, &link));
+        assert_eq!(
+            cfg.recent_games,
+            vec![
+                "/other/one.nes".to_string(),
+                link_s.clone(),
+                "/other/two.nes".to_string(),
+            ]
+        );
+        assert_eq!(
+            cfg.favorite_games,
+            vec![link_s.clone(), "/other/fav.nes".to_string()]
+        );
+        assert!(!promote_rom_reference(&mut cfg, &src, &link));
+
         let _ = fs::remove_dir_all(dir);
     }
 }

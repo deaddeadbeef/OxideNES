@@ -98,6 +98,116 @@ pub fn import_rom_folder_and_configure_library(
     Ok(summary)
 }
 
+pub const IMPORT_MAX_DEPTH: usize = 6;
+pub const IMPORT_MAX_FILES: usize = 4000;
+
+pub fn should_skip_discovery_dir_name(name: &str) -> bool {
+    name.starts_with('.')
+        || name.eq_ignore_ascii_case("Library")
+        || name.eq_ignore_ascii_case("AppData")
+        || name.eq_ignore_ascii_case("node_modules")
+        || name.eq_ignore_ascii_case("target")
+        || name.eq_ignore_ascii_case("$RECYCLE.BIN")
+        || name.eq_ignore_ascii_case("System Volume Information")
+        || name.eq_ignore_ascii_case("Trash")
+        || name.eq_ignore_ascii_case("__pycache__")
+        || name.eq_ignore_ascii_case("venv")
+        || name.eq_ignore_ascii_case("build")
+        || name.eq_ignore_ascii_case("dist")
+        || name.eq_ignore_ascii_case("Caches")
+        || name.eq_ignore_ascii_case("Music")
+        || name.eq_ignore_ascii_case("Movies")
+        || name.eq_ignore_ascii_case("Pictures")
+        || name.eq_ignore_ascii_case("Photos Library.photoslibrary")
+        || name.to_ascii_lowercase().ends_with(".app")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_import_roms_recursive(
+    dir: &Path,
+    depth: usize,
+    target_canonical: Option<&Path>,
+    visited_dirs: &mut std::collections::HashSet<PathBuf>,
+    roms: &mut Vec<PathBuf>,
+    skipped_entries: &mut usize,
+) -> Result<(), RomImportError> {
+    if depth > IMPORT_MAX_DEPTH || roms.len() >= IMPORT_MAX_FILES || !dir.is_dir() {
+        return Ok(());
+    }
+    let canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    if target_canonical.is_some_and(|t| t == canon) || !visited_dirs.insert(canon) {
+        return Ok(());
+    }
+
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(source) => {
+            if depth == 0 {
+                return Err(RomImportError::Io {
+                    path: dir.to_path_buf(),
+                    source,
+                });
+            }
+            return Ok(());
+        }
+    };
+
+    let mut subdirs = Vec::new();
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(source) => {
+                if depth == 0 {
+                    return Err(RomImportError::Io {
+                        path: dir.to_path_buf(),
+                        source,
+                    });
+                }
+                *skipped_entries += 1;
+                continue;
+            }
+        };
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if path.is_dir() {
+            if !should_skip_discovery_dir_name(&name) {
+                subdirs.push(path);
+            }
+        } else if !name.starts_with('.') && is_nes_rom(&path) {
+            files.push(path);
+        } else if !name.starts_with('.') {
+            *skipped_entries += 1;
+        }
+    }
+
+    files.sort();
+    subdirs.sort();
+    for file in files {
+        if roms.len() >= IMPORT_MAX_FILES {
+            break;
+        }
+        roms.push(file);
+    }
+
+    if depth < IMPORT_MAX_DEPTH {
+        for sub in subdirs {
+            if roms.len() >= IMPORT_MAX_FILES {
+                break;
+            }
+            collect_import_roms_recursive(
+                &sub,
+                depth + 1,
+                target_canonical,
+                visited_dirs,
+                roms,
+                skipped_entries,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub fn import_rom_folder_to(
     source_dir: impl AsRef<Path>,
     target_dir: impl AsRef<Path>,
@@ -111,35 +221,33 @@ pub fn import_rom_folder_to(
     }
 
     let source_canonical = canonicalize_path(source_dir)?;
-    if target_dir.exists() {
-        let target_canonical = canonicalize_path(target_dir)?;
-        if source_canonical == target_canonical {
+    let target_canonical = if target_dir.exists() {
+        let tc = canonicalize_path(target_dir)?;
+        if source_canonical == tc {
             return Err(RomImportError::SourceIsTarget(source_dir.to_path_buf()));
         }
-    }
+        Some(tc)
+    } else {
+        None
+    };
 
     fs::create_dir_all(target_dir).map_err(|source| RomImportError::Io {
         path: target_dir.to_path_buf(),
         source,
     })?;
 
+    let target_canonical = target_canonical.or_else(|| target_dir.canonicalize().ok());
+    let mut visited_dirs = std::collections::HashSet::new();
     let mut roms = Vec::new();
     let mut skipped_entries = 0;
-    for entry in fs::read_dir(&source_canonical).map_err(|source| RomImportError::Io {
-        path: source_dir.to_path_buf(),
-        source,
-    })? {
-        let entry = entry.map_err(|source| RomImportError::Io {
-            path: source_dir.to_path_buf(),
-            source,
-        })?;
-        let path = entry.path();
-        if is_nes_rom(&path) {
-            roms.push(path);
-        } else {
-            skipped_entries += 1;
-        }
-    }
+    collect_import_roms_recursive(
+        &source_canonical,
+        0,
+        target_canonical.as_deref(),
+        &mut visited_dirs,
+        &mut roms,
+        &mut skipped_entries,
+    )?;
 
     roms.sort_by_key(|path| {
         path.file_name()
@@ -155,7 +263,9 @@ pub fn import_rom_folder_to(
             continue;
         };
         let target_path = target_dir.join(file_name);
-        if fs::symlink_metadata(&target_path).is_ok() {
+        let pointer_path = pointer_path_for_nes_target(&target_path);
+        if fs::symlink_metadata(&target_path).is_ok() || fs::symlink_metadata(&pointer_path).is_ok()
+        {
             skipped_existing += 1;
             continue;
         }
@@ -168,7 +278,7 @@ pub fn import_rom_folder_to(
                 })?;
             }
             RomImportMode::Symlink => {
-                create_file_symlink(&source_path, &target_path).map_err(|source| {
+                create_managed_rom_link(&source_path, &target_path).map_err(|source| {
                     RomImportError::Io {
                         path: target_path.clone(),
                         source,
@@ -420,50 +530,58 @@ mod tests {
         let root = temp_dir("copy");
         let source = root.join("source");
         let target = root.join("target");
-        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(source.join("subdir")).unwrap();
+        fs::create_dir_all(source.join(".hidden")).unwrap();
         fs::write(source.join("zeta.NES"), b"zeta").unwrap();
         fs::write(source.join("alpha.nes"), b"alpha").unwrap();
         fs::write(source.join("notes.txt"), b"not a rom").unwrap();
-        fs::create_dir_all(source.join("subdir")).unwrap();
+        fs::write(source.join("subdir").join("nested.nes"), b"nested").unwrap();
+        fs::write(source.join(".hidden").join("ignored.nes"), b"ignored").unwrap();
         fs::create_dir_all(&target).unwrap();
         fs::write(target.join("alpha.nes"), b"existing").unwrap();
 
         let summary = import_rom_folder_to(&source, &target, RomImportMode::Copy).unwrap();
 
         assert_eq!(summary.mode, RomImportMode::Copy);
-        assert_eq!(summary.imported, 1);
+        assert_eq!(summary.imported, 2);
         assert_eq!(summary.skipped_existing, 1);
-        assert_eq!(summary.skipped_entries, 2);
+        assert_eq!(summary.skipped_entries, 1);
         assert_eq!(fs::read(target.join("alpha.nes")).unwrap(), b"existing");
         assert_eq!(fs::read(target.join("zeta.NES")).unwrap(), b"zeta");
+        assert_eq!(fs::read(target.join("nested.nes")).unwrap(), b"nested");
         assert!(!target.join("notes.txt").exists());
+        assert!(!target.join("ignored.nes").exists());
         let _ = fs::remove_dir_all(root);
     }
 
     #[test]
-    fn import_symlink_links_nes_files_when_platform_allows_it() {
+    fn import_symlink_links_nes_files_recursively_with_pointer_skip_check() {
         let root = temp_dir("symlink");
         let source = root.join("source");
         let target = root.join("target");
-        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(source.join("sub")).unwrap();
         fs::write(source.join("game.nes"), b"linked").unwrap();
+        fs::write(source.join("sub").join("nested.nes"), b"nested-link").unwrap();
 
-        match import_rom_folder_to(&source, &target, RomImportMode::Symlink) {
-            Ok(summary) => {
-                assert_eq!(summary.imported, 1);
-                assert_eq!(fs::read(target.join("game.nes")).unwrap(), b"linked");
-            }
-            Err(RomImportError::Io { source, .. })
-                if matches!(
-                    source.kind(),
-                    io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported
-                ) || source.raw_os_error() == Some(1314) =>
-            {
-                let _ = fs::remove_dir_all(root);
-                return;
-            }
-            Err(error) => panic!("unexpected symlink import error: {error}"),
-        }
+        let summary = import_rom_folder_to(&source, &target, RomImportMode::Symlink).unwrap();
+        assert_eq!(summary.imported, 2);
+        let game_entry = if target.join("game.nes").exists() {
+            target.join("game.nes")
+        } else {
+            target.join("game.nes.link")
+        };
+        let nested_entry = if target.join("nested.nes").exists() {
+            target.join("nested.nes")
+        } else {
+            target.join("nested.nes.link")
+        };
+        assert_eq!(read_rom_bytes(&game_entry).unwrap(), b"linked");
+        assert_eq!(read_rom_bytes(&nested_entry).unwrap(), b"nested-link");
+
+        // Second pass skips existing symlinks and .nes.link pointers
+        let rescan = import_rom_folder_to(&source, &target, RomImportMode::Symlink).unwrap();
+        assert_eq!(rescan.imported, 0);
+        assert_eq!(rescan.skipped_existing, 2);
 
         let _ = fs::remove_dir_all(root);
     }
