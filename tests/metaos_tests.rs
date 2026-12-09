@@ -185,6 +185,12 @@ fn metaos_rom_shelf_recursive_scan_type_filter_and_cartridge_inspector() {
     let filtered = filter_shelf_entries(&entries, "beta");
     assert_eq!(filtered.len(), 1);
     assert_eq!(entries[filtered[0]].file_name, "beta_blocks.nes");
+    let by_folder = filter_shelf_entries(&entries, "puzzle");
+    assert_eq!(by_folder.len(), 1);
+    assert_eq!(entries[by_folder[0]].file_name, "beta_blocks.nes");
+    let by_mapper = filter_shelf_entries(&entries, "mapper:2 is:fav");
+    assert_eq!(by_mapper.len(), 1);
+    assert_eq!(entries[by_mapper[0]].file_name, "alpha_quest.nes");
 
     let inspector =
         CartridgeInspectorInfo::inspect(&beta_path.to_string_lossy(), &cfg, &romdb, &saves_dir)
