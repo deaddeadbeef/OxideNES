@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [0.3.54] - 2026-12-10
+
+### Added
+- `.library_index.json` v2 incremental file fingerprint cache (`(size, mtime)` -> validity, CRC32, and parsed iNES header) skipping redundant full-file reads in discovery scans and ROM Shelf, plus off-thread deep directory tree monitoring across MetaOS Menu and Game modes.
+- Default out-of-the-box ROM auto-discovery on new configs, automatic vault symlinking and canonical favorite/recent promotion when opening or dropping external `.nes` files or folders, recursive symlink folder import, `L` file/folder linking in Browse Folders, and instant on-demand broken-link self-healing.
+- Smart ranked fuzzy, acronym, subsequence, and source-folder search in ROM Shelf with structured filter tokens (`m:4`, `mapper:4`, `mapper 2`, `is:fav`, `has:save`, `has:sram`, `link`, `copy`, `broken`) and `Right` quick-play.
+- Five-way cartridge eject workflows (`Esc` -> `EJECT TO METAOS`, `Ctrl+Shift+E` / `Cmd+Shift+E`, macOS `File > Eject Cartridge`, TV bezel `POWER` button, and `Start + Select` controller hold) with dedicated UI/UX unit and headless E2E tests.
+- Official Homebrew Cask distribution (`brew install --cask deaddeadbeef/tap/oxidenes`) with automatic Gatekeeper quarantine removal and release sync.
+
+### Changed
+- Aligned MetaOS, Pause Menu, Quick Actions, and Cartridge Inspector framing, hit-testing, and input context handling.
+- Updated `serde_json` in `Cargo.lock` to address `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, and `RUSTSEC-2026-0659`.
+
 ## [0.3.53] - 2026-12-05
 
 ### Added
