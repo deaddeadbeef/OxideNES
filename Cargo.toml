@@ -1,6 +1,6 @@
 [package]
 name = "oxidenes"
-version = "0.3.53"
+version = "0.3.54"
 edition = "2021"
 default-run = "oxidenes"
 authors = ["pf-github-code"]
