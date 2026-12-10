@@ -1286,6 +1286,7 @@ dependencies = [
  "cpal",
  "crc32fast",
  "criterion",
+ "flate2",
  "gilrs",
  "minifb",
  "mlua",

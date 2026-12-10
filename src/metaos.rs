@@ -9,13 +9,14 @@ use crate::file_browser::home_dir;
 use crate::rom_discovery::{inspect_rom_cached, is_path_inside_library, LibraryIndex};
 use crate::rom_library::{
     default_rom_library_dir, is_nes_link_file, is_nes_or_link_file, read_rom_bytes,
-    resolve_rom_target, strip_nes_suffix,
+    resolve_rom_link_spec, resolve_rom_target, strip_nes_suffix,
 };
 use crate::romdb::RomDatabase;
 use crate::test_game::{
     build_test_game_rom, is_builtin_test_game_path, TEST_GAME_FILE_STEM, TEST_GAME_TITLE,
     TEST_GAME_VIRTUAL_PATH,
 };
+use crate::zip_rom::is_zip_path;
 
 pub const MAX_SHELF_SCAN_DEPTH: usize = 4;
 pub const MAX_SHELF_SCAN_ENTRIES: usize = 2000;
@@ -48,6 +49,7 @@ pub struct ShelfEntry {
     pub is_recent: bool,
     pub provenance: RomProvenance,
     pub is_broken_link: bool,
+    pub is_zip: bool,
     pub existing_slots: Vec<u8>,
     pub mapper: Option<u16>,
     pub mirroring: Option<String>,
@@ -65,6 +67,7 @@ pub struct CartridgeInspectorInfo {
     pub is_favorite: bool,
     pub provenance: RomProvenance,
     pub is_broken_link: bool,
+    pub is_zip: bool,
     pub mapper: Option<u16>,
     pub mirroring: String,
     pub prg_kb: usize,
@@ -72,6 +75,16 @@ pub struct CartridgeInspectorInfo {
     pub has_battery: bool,
     pub region: Option<String>,
     pub existing_slots: Vec<u8>,
+}
+
+fn is_zip_rom_reference(path: &Path) -> bool {
+    if is_zip_path(path) {
+        return true;
+    }
+    if let Some((target, zip_entry, _)) = resolve_rom_link_spec(path) {
+        return zip_entry.is_some() || is_zip_path(&target);
+    }
+    false
 }
 
 pub fn classify_rom_provenance(rom_path: &str, library_dir: &Path) -> RomProvenance {
@@ -200,12 +213,14 @@ pub fn parse_ines_header(header: &[u8]) -> Option<InesSummary> {
 }
 
 fn read_ines_header_from_file(path: &Path) -> Option<InesSummary> {
-    let actual = if is_nes_link_file(path) {
-        crate::rom_library::read_pointer_link_target(path).ok()?
-    } else {
-        path.to_path_buf()
-    };
-    let mut file = File::open(actual).ok()?;
+    if is_nes_link_file(path)
+        || is_zip_path(path)
+        || resolve_rom_link_spec(path).is_some_and(|(t, ze, _)| ze.is_some() || is_zip_path(&t))
+    {
+        let bytes = read_rom_bytes(path).ok()?;
+        return parse_ines_header(&bytes);
+    }
+    let mut file = File::open(path).ok()?;
     let mut buf = [0u8; 16];
     if file.read_exact(&mut buf).is_err() {
         return None;
@@ -218,11 +233,15 @@ fn canonical_dedup_key(path: &str) -> String {
         return TEST_GAME_VIRTUAL_PATH.to_string();
     }
     let p = Path::new(path);
-    if let Some((target, broken)) = resolve_rom_target(p) {
+    if let Some((target, zip_entry, broken)) = resolve_rom_link_spec(p) {
         if !broken && !target.as_os_str().is_empty() {
-            return fs::canonicalize(&target)
+            let base = fs::canonicalize(&target)
                 .map(|t| t.to_string_lossy().to_string())
                 .unwrap_or_else(|_| target.to_string_lossy().to_string());
+            return match zip_entry {
+                Some(member) => format!("{base}::{member}"),
+                None => base,
+            };
         }
         return format!("broken:{path}");
     }
@@ -327,6 +346,7 @@ fn build_shelf_entry(
             is_recent,
             provenance: RomProvenance::Builtin,
             is_broken_link: false,
+            is_zip: false,
             existing_slots,
             mapper: summary.as_ref().map(|s| s.mapper),
             mirroring: summary.as_ref().map(|s| s.mirroring.clone()),
@@ -351,13 +371,16 @@ fn build_shelf_entry(
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_default();
 
+    let is_zip = is_zip_rom_reference(p);
+    let inspect_target: &Path = if is_nes_link_file(p) { p } else { &target_path };
+
     let mut display_title = rom_display_label(&raw_path);
     let mut summary = None;
     let mut db_entry = None;
 
     if !is_broken_link {
         if let Some((crc_hex, cached_hdr)) =
-            inspect_rom_cached(&target_path, file_cache, cache_dirty)
+            inspect_rom_cached(inspect_target, file_cache, cache_dirty)
         {
             if let Ok(crc) = u32::from_str_radix(&crc_hex, 16) {
                 db_entry = romdb.lookup(crc);
@@ -372,9 +395,14 @@ fn build_shelf_entry(
                 });
             }
         } else {
-            summary = read_ines_header_from_file(p);
+            summary = read_ines_header_from_file(inspect_target);
+            let max_inspect_bytes = if is_zip {
+                crate::zip_rom::MAX_ZIP_ARCHIVE_BYTES
+            } else {
+                2 * 1024 * 1024
+            };
             if let Ok(meta) = fs::metadata(&target_path) {
-                if meta.len() > 16 && meta.len() <= 2 * 1024 * 1024 {
+                if meta.len() > 16 && meta.len() <= max_inspect_bytes {
                     if let Ok(bytes) = read_rom_bytes(p) {
                         if summary.is_none() {
                             summary = parse_ines_header(&bytes);
@@ -425,6 +453,7 @@ fn build_shelf_entry(
         is_recent,
         provenance,
         is_broken_link,
+        is_zip,
         existing_slots,
         mapper,
         mirroring,
@@ -462,7 +491,12 @@ pub fn scan_rom_shelf(
     let mut visited_dirs = HashSet::new();
     let mut vault_files = Vec::new();
     collect_nes_files_recursive(&default_lib, 0, &mut visited_dirs, &mut vault_files);
+    let mut linked_pack_zips = HashSet::new();
     for path in vault_files {
+        if let Some((target, Some(_), false)) = resolve_rom_link_spec(&path) {
+            let canon = fs::canonicalize(&target).unwrap_or(target);
+            linked_pack_zips.insert(canon);
+        }
         candidates.push((path.to_string_lossy().to_string(), true));
     }
 
@@ -497,6 +531,23 @@ pub fn scan_rom_shelf(
     for path in found_external {
         if library_index.is_source_dismissed(&path, None) {
             continue;
+        }
+        if is_zip_path(&path) {
+            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if linked_pack_zips.contains(&canon) {
+                continue;
+            }
+            let canon_str = canon.to_string_lossy();
+            if let Ok(members) = crate::zip_rom::list_zip_nes_members(&path) {
+                if !members.is_empty()
+                    && members.iter().all(|m| {
+                        let virtual_src = format!("{canon_str}::{}", m.entry_name);
+                        library_index.dismissed_paths.contains(&virtual_src)
+                    })
+                {
+                    continue;
+                }
+            }
         }
         candidates.push((path.to_string_lossy().to_string(), false));
     }
@@ -662,6 +713,7 @@ enum ParsedQueryToken {
     Recent(bool),
     HasSave(bool),
     HasSram(bool),
+    Zip(bool),
     Text(String),
 }
 
@@ -722,6 +774,8 @@ fn parse_query_tokens(query: &str) -> Vec<ParsedQueryToken> {
                 "save" | "saved" => ParsedQueryToken::HasSave(false),
                 "has:sram" | "has:bat" | "has:battery" => ParsedQueryToken::HasSram(true),
                 "sram" | "battery" => ParsedQueryToken::HasSram(false),
+                "is:zip" | "is:archive" => ParsedQueryToken::Zip(true),
+                "zip" | "archive" => ParsedQueryToken::Zip(false),
                 _ => ParsedQueryToken::Text(tok),
             };
             Some(parsed)
@@ -903,6 +957,14 @@ pub fn filter_shelf_entries(entries: &[ShelfEntry], query: &str) -> Vec<usize> {
                             meta_hit.max(score_text_for_entry("sram", entry))
                         }
                     }
+                    ParsedQueryToken::Zip(strict) => {
+                        let meta_hit = if entry.is_zip { 300 } else { 0 };
+                        if *strict {
+                            meta_hit
+                        } else {
+                            meta_hit.max(score_text_for_entry("zip", entry))
+                        }
+                    }
                     ParsedQueryToken::Text(raw) => score_text_for_entry(raw, entry),
                 };
                 if token_score == 0 {
@@ -951,6 +1013,7 @@ impl CartridgeInspectorInfo {
         let default_lib = default_rom_library_dir();
         let provenance = classify_rom_provenance(rom_path, &default_lib);
         let is_broken_link = matches!(provenance, RomProvenance::Symlink { broken: true, .. });
+        let is_zip = !is_builtin && is_zip_rom_reference(Path::new(rom_path));
 
         let file_name = if is_builtin {
             "OXIDE_RUNNER [BUILT-IN]".to_string()
@@ -977,6 +1040,7 @@ impl CartridgeInspectorInfo {
                 is_favorite,
                 provenance,
                 is_broken_link: true,
+                is_zip,
                 mapper: None,
                 mirroring: "MISSING".to_string(),
                 prg_kb: 0,
@@ -1048,6 +1112,7 @@ impl CartridgeInspectorInfo {
             is_favorite,
             provenance,
             is_broken_link: false,
+            is_zip,
             mapper,
             mirroring,
             prg_kb,
@@ -1181,6 +1246,10 @@ mod tests {
         provenance: RomProvenance,
     ) -> ShelfEntry {
         let broken = matches!(provenance, RomProvenance::Symlink { broken: true, .. });
+        let is_zip = matches!(
+            &provenance,
+            RomProvenance::Symlink { target, .. } if is_zip_path(target)
+        ) || file_name.to_ascii_lowercase().ends_with(".zip");
         ShelfEntry {
             path: format!("/vault/{file_name}"),
             display_title: title.to_string(),
@@ -1191,6 +1260,7 @@ mod tests {
             is_recent: false,
             provenance,
             is_broken_link: broken,
+            is_zip,
             existing_slots: slots,
             mapper,
             mirroring: Some("HORIZONTAL".to_string()),
@@ -1268,7 +1338,7 @@ mod tests {
                 vec![],
                 false,
                 RomProvenance::Symlink {
-                    target: PathBuf::from("/roms/puzzle/beta_blocks.nes"),
+                    target: PathBuf::from("/roms/puzzle/beta_blocks.zip"),
                     broken: false,
                 },
             ),
@@ -1305,6 +1375,8 @@ mod tests {
         assert_eq!(filter_shelf_entries(&entries, "link"), vec![0, 5, 3]);
         assert_eq!(filter_shelf_entries(&entries, "copy"), vec![1]);
         assert_eq!(filter_shelf_entries(&entries, "broken"), vec![3]);
+        assert_eq!(filter_shelf_entries(&entries, "is:zip"), vec![5]);
+        assert_eq!(filter_shelf_entries(&entries, "zip"), vec![5]);
         assert_eq!(filter_shelf_entries(&entries, "m:4 has:save"), vec![1]);
     }
 }

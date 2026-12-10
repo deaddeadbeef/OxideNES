@@ -27,3 +27,4 @@ pub mod scripting;
 pub mod state_io;
 pub mod test_game;
 pub mod updater;
+pub mod zip_rom;

@@ -82,8 +82,8 @@ fn pick_rom_file_platform(initial_dir: Option<&Path>) -> Option<PathBuf> {
     let ps_script = format!(
         "Add-Type -AssemblyName System.Windows.Forms; \
          $d = New-Object System.Windows.Forms.OpenFileDialog; \
-         $d.Filter = 'NES ROMs (*.nes)|*.nes|All Files (*.*)|*.*'; \
-         $d.Title = 'Open NES ROM'; \
+         $d.Filter = 'NES ROMs & Zips (*.nes;*.zip)|*.nes;*.zip|All Files (*.*)|*.*'; \
+         $d.Title = 'Open NES ROM (.nes / .zip)'; \
          if ('{init}' -ne '') {{ $d.InitialDirectory = '{init}'; }} \
          if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.FileName }}"
     );
@@ -143,8 +143,8 @@ fn pick_rom_file_platform(initial_dir: Option<&Path>) -> Option<PathBuf> {
     }
     let mut zenity_args = vec![
         "--file-selection".to_string(),
-        "--title=Select NES ROM".to_string(),
-        "--file-filter=NES ROMs | *.nes *.NES".to_string(),
+        "--title=Select NES ROM (.nes / .zip)".to_string(),
+        "--file-filter=NES ROMs & Zips | *.nes *.NES *.zip *.ZIP".to_string(),
     ];
     if let Some(dir) = initial_dir.filter(|d| d.exists()) {
         let mut s = dir.to_string_lossy().to_string();
@@ -167,7 +167,11 @@ fn pick_rom_file_platform(initial_dir: Option<&Path>) -> Option<PathBuf> {
         .map(|d| d.to_string_lossy().to_string())
         .unwrap_or_else(|| ".".to_string());
     if let Ok(out) = Command::new("kdialog")
-        .args(["--getopenfilename", &start_arg, "*.nes|NES ROMs"])
+        .args([
+            "--getopenfilename",
+            &start_arg,
+            "*.nes *.zip|NES ROMs & Zips",
+        ])
         .output()
     {
         if out.status.success() {

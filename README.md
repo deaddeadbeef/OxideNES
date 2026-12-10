@@ -64,13 +64,14 @@ python3 scripts/build_macos_bundle.py \
 
 ### Run
 ```bash
-# With a ROM file (supports .nes symlinks and .nes.link pointers)
+# With a ROM file or archive (supports .nes, .zip, symlinks, and .nes.link pointers)
 ./target/release/oxidenes path/to/game.nes
+./target/release/oxidenes path/to/game.zip
 
 # Or launch directly into the MetaOS Home screen
 ./target/release/oxidenes
 
-# Scan configured/user folders and link discovered .nes files into ~/.nes-emulator/roms
+# Scan configured/user folders and link discovered .nes and .zip ROMs into ~/.nes-emulator/roms
 ./target/release/oxidenes --discover-roms
 ./target/release/oxidenes --discover-roms path/to/rom-folder
 
@@ -78,16 +79,16 @@ python3 scripts/build_macos_bundle.py \
 ./target/release/oxidenes --clean-broken-links
 ./target/release/oxidenes --restore-dismissed-roms
 
-# Import a folder of .nes files recursively into the default library
+# Import a folder of .nes / .zip ROMs recursively into the default library
 ./target/release/oxidenes --import-roms path/to/rom-folder --import-mode copy
 
 # Or leave ROMs in place and symlink them into the default library
 ./target/release/oxidenes --import-roms path/to/rom-folder --import-mode symlink
 ```
 
-On first launch, OxideNES opens directly to the MetaOS **Home** screen with 1-click access to the built-in `OXIDE RUNNER` cartridge, **ROM Shelf / Search** (central vault `~/.nes-emulator/roms` + recursive folder indexing + fuzzy/ranked live search), **Open ROM File...** (native OS picker or `Ctrl+O` / `Cmd+O`), **Browse Folders** (`L` links the highlighted `.nes` file or folder directly into the vault), and **Settings** — no mandatory folder setup wizard required. Drag and drop or open any `.nes` file, `.nes.link` pointer, or ROM folder at any time (Home, menus, CLI, or active gameplay) to auto-symlink/watch it (when auto-discovery is enabled) and load it immediately.
+On first launch, OxideNES opens directly to the MetaOS **Home** screen with 1-click access to the built-in `OXIDE RUNNER` cartridge, **ROM Shelf / Search** (central vault `~/.nes-emulator/roms` + recursive folder indexing + fuzzy/ranked live search), **Open ROM / .ZIP...** (native OS picker or `Ctrl+O` / `Cmd+O`), **Browse & Link** (`L` links the highlighted `.nes`, `.zip`, or folder directly into the vault), **Settings**, and **Scan & Link ROMs** (triggers an immediate scan of `.nes` and `.zip` files and opens the shelf with status feedback) — no mandatory folder setup wizard required. Drag and drop or open any `.nes`, `.zip` archive (single-ROM symlinks or multi-ROM pack `.nes.link` virtual pointers), `.nes.link` pointer, or ROM folder at any time (Home, menus, CLI, or active gameplay) to auto-symlink/watch it (when auto-discovery is enabled) and load or browse it immediately.
 
-Autonomous discovery is enabled by default on fresh configurations and can be toggled in **Settings > ROM Library > Auto-Discover ROMs** (or triggered immediately with **Scan & Link ROMs Now** / `Ctrl+Shift+R` / `Cmd+Shift+R`). OxideNES caches `(size, mtime, CRC32, iNES header)` entries inside `.library_index.json` v2 to avoid re-reading unchanged files, monitors nested subdirectories off the main render loop, heals moved files on the spot when launching or inspecting a broken link, and remembers user unlinks (`Del` on ROM Shelf, `Unlink (Keep ROM)` in Cartridge Inspector, or deleting a symlink in Finder/Explorer) so dismissed ROMs stay hidden without touching your source `.nes` files.
+Autonomous discovery is enabled on fresh user configurations and can be toggled in **Settings > ROM Library > Auto-Discover ROMs** (or triggered immediately via **Scan & Link ROMs** on Home, **Scan & Link ROMs Now**, or `Ctrl+Shift+R` / `Cmd+Shift+R`). OxideNES caches `(size, mtime, CRC32, iNES header)` entries inside `.library_index.json` v2 (including `.zip` archive member listings) to avoid re-reading unchanged files, monitors nested subdirectories off the main render loop, heals moved files on the spot when launching or inspecting a broken link, and remembers user unlinks (`Del` on ROM Shelf, `Unlink (Keep ROM)` in Cartridge Inspector, or deleting a symlink in Finder/Explorer) so dismissed ROMs stay hidden without touching your source `.nes` or `.zip` files.
 
 ## Controls
 
@@ -109,7 +110,7 @@ The table below lists default gameplay bindings. Menu controls, save slots, scre
 | Escape | Pause Menu (`Eject Cartridge` to return to MetaOS) |
 | Ctrl+E / Cmd+E | Eject Cartridge to MetaOS Home (auto-saves SRAM) |
 | Ctrl+W / Cmd+W | Eject / Close ROM to MetaOS Home (auto-saves SRAM) |
-| Ctrl+O / Cmd+O | Open ROM File (Native Picker) |
+| Ctrl+O / Cmd+O | Open ROM File (`.nes` / `.zip`, Native Picker) |
 | Ctrl+Shift+O / Cmd+Shift+O | Open ROM Folder (Native Picker) |
 | Ctrl+T / Cmd+T | Play Built-in `OXIDE RUNNER` |
 | Ctrl+L / Cmd+L | Open ROM Shelf / Search |

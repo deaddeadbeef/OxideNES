@@ -1,10 +1,12 @@
 mod common;
 
-use common::synthetic_rom::make_ines_rom;
+use common::synthetic_rom::{build_test_zip, make_ines_rom};
 use oxidenes::config::EmulatorConfig;
 use oxidenes::headless::HeadlessRunReport;
 use oxidenes::metaos::{filter_shelf_entries, scan_rom_shelf, CartridgeInspectorInfo};
 use oxidenes::png::decode_png_rgb;
+use oxidenes::rom_discovery::link_rom_or_pack_to_library;
+use oxidenes::rom_library::resolve_rom_link_spec;
 use oxidenes::romdb::RomDatabase;
 use oxidenes::test_game::TEST_GAME_VIRTUAL_PATH;
 use std::fs;
@@ -594,6 +596,169 @@ fn headless_direct_menu_eject_and_start_select_hold_return_to_metaos() {
     let hold_report: HeadlessRunReport =
         serde_json::from_str(&fs::read_to_string(&hold_report_path).unwrap()).unwrap();
     assert_eq!(hold_report.final_ui_state, "menu:home");
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn shelf_and_inspector_handle_multi_member_zip_packs_and_zip_filter() {
+    let root = temp_dir("zip-shelf-inspector");
+    let src = root.join("src");
+    let vault = root.join("vault");
+    let saves = root.join("saves");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&saves).unwrap();
+
+    let rom_a = make_zero_page_marker_rom(2, 0, 0x3A);
+    let rom_b = make_zero_page_marker_rom(4, 4, 0x4B);
+    let pack_zip = src.join("arcade_pack.zip");
+    fs::write(
+        &pack_zip,
+        build_test_zip(&[
+            ("arcade_alpha.nes", &rom_a, true),
+            ("arcade_beta.nes", &rom_b, true),
+        ]),
+    )
+    .unwrap();
+
+    let linked = link_rom_or_pack_to_library(&pack_zip, &vault).expect("link multi-member zip");
+    assert_eq!(linked.len(), 2);
+
+    let cfg = EmulatorConfig {
+        rom_directory: Some(vault.to_string_lossy().to_string()),
+        ..Default::default()
+    };
+    let db = RomDatabase::new();
+    let entries = scan_rom_shelf(&cfg, &db, &saves);
+
+    let zip_indices = filter_shelf_entries(&entries, "is:zip");
+    assert_eq!(
+        zip_indices.len(),
+        2,
+        "expected both .zip pack members indexed on Shelf: {entries:?}"
+    );
+    assert!(zip_indices.iter().all(|&i| entries[i].is_zip));
+    assert!(entries
+        .iter()
+        .any(|e| e.is_zip && e.mapper == Some(0) && e.display_title == "ARCADE_ALPHA"));
+    assert!(entries
+        .iter()
+        .any(|e| e.is_zip && e.mapper == Some(4) && e.display_title == "ARCADE_BETA"));
+
+    let link_b = linked
+        .iter()
+        .find(|p| p.to_string_lossy().contains("arcade_beta"))
+        .expect("beta link");
+    assert!(matches!(
+        resolve_rom_link_spec(link_b),
+        Some((_, Some(ref m), false)) if m == "arcade_beta.nes"
+    ));
+
+    let info = CartridgeInspectorInfo::inspect(&link_b.to_string_lossy(), &cfg, &db, &saves)
+        .expect("inspect beta pack member");
+    assert!(info.is_zip);
+    assert_eq!(info.mapper, Some(4));
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn headless_launches_zip_rom_and_home_scan_links_zip_into_shelf() {
+    let root = temp_dir("zip-headless-scan");
+    let roms_dir = root.join("roms");
+    let empty_roots = root.join("empty_roots");
+    let vault = root.join("vault");
+    let saves_dir = root.join("saves");
+    fs::create_dir_all(&roms_dir).unwrap();
+    fs::create_dir_all(&empty_roots).unwrap();
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&saves_dir).unwrap();
+
+    let single_rom = make_zero_page_marker_rom(2, 0, 0x5A);
+    let zip_path = roms_dir.join("zip_quest.zip");
+    fs::write(
+        &zip_path,
+        build_test_zip(&[
+            ("docs.txt", b"info", false),
+            ("zip_quest.nes", &single_rom, true),
+        ]),
+    )
+    .unwrap();
+
+    // Part A: Direct `--headless <archive.zip>` boots the compressed cartridge
+    let direct_report_path = root.join("direct_zip.json");
+    let direct_out = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .env("OXIDENES_LIBRARY_DIR", &vault)
+        .env("OXIDENES_DISCOVERY_ROOTS", &empty_roots)
+        .arg("--headless")
+        .arg(&zip_path)
+        .args(["--frames", "5", "--watch-ram", "0x0010", "--report-json"])
+        .arg(&direct_report_path)
+        .output()
+        .expect("run headless directly on .zip ROM");
+    assert!(
+        direct_out.status.success(),
+        "headless direct .zip launch failed: stderr={}",
+        String::from_utf8_lossy(&direct_out.stderr)
+    );
+    let direct_report: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&direct_report_path).unwrap()).unwrap();
+    assert_eq!(direct_report.final_ui_state, "game");
+    assert_eq!(direct_report.watched_memory.get("0x0010"), Some(&0x5A));
+
+    // Part B: On fresh config with auto-discovery off and empty vault, selecting the 6th Home action
+    // (`SCAN & LINK ROMS`, 5x Down + Enter) discovers `.zip` files and opens `ROM Shelf`.
+    let scan_vault = root.join("scan_vault");
+    fs::create_dir_all(&scan_vault).unwrap();
+    let cfg_path = root.join("scan_cfg.json");
+    let cfg = EmulatorConfig {
+        rom_directory: Some(roms_dir.to_string_lossy().to_string()),
+        auto_discover_roms: false,
+        ..Default::default()
+    };
+    fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+
+    let scan_report_path = root.join("home_scan_zip.json");
+    let scan_out = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .env("OXIDENES_LIBRARY_DIR", &scan_vault)
+        .env("OXIDENES_DISCOVERY_ROOTS", &empty_roots)
+        .args(["--headless", "--headless-menu", "--config"])
+        .arg(&cfg_path)
+        .args([
+            "--frames",
+            "16",
+            "--input-script",
+            "wait:2; tap:menu:down; tap:menu:down; tap:menu:down; tap:menu:down; tap:menu:down; tap:menu:enter; wait:2",
+            "--report-json",
+        ])
+        .arg(&scan_report_path)
+        .output()
+        .expect("run Home SCAN & LINK ROMS action");
+    assert!(
+        scan_out.status.success(),
+        "Home SCAN & LINK ROMS failed: stderr={}",
+        String::from_utf8_lossy(&scan_out.stderr)
+    );
+    let scan_report: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&scan_report_path).unwrap()).unwrap();
+    assert_eq!(scan_report.final_ui_state, "menu:rom_shelf");
+    let linked_entry = ["zip_quest.zip", "zip_quest.nes", "zip_quest.nes.link"]
+        .into_iter()
+        .map(|name| scan_vault.join(name))
+        .find(|p| fs::symlink_metadata(p).is_ok())
+        .unwrap_or_else(|| {
+            panic!(
+                "Home SCAN & LINK ROMS should link zip_quest.zip into vault {}",
+                scan_vault.display()
+            )
+        });
+    assert_eq!(
+        oxidenes::rom_library::read_rom_bytes(&linked_entry).unwrap(),
+        single_rom
+    );
 
     let _ = fs::remove_dir_all(root);
 }
