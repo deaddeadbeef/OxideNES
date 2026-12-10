@@ -1,15 +1,18 @@
 mod common;
 
-use common::synthetic_rom::make_ines_rom;
+use common::synthetic_rom::{build_test_zip, make_ines_rom};
 use oxidenes::config::EmulatorConfig;
 use oxidenes::headless::HeadlessRunReport;
 use oxidenes::metaos::rom_save_stem;
 use oxidenes::rom_discovery::{
-    auto_ingest_rom_for_open, compute_directory_tree_fingerprint, consolidate_link_in_library,
-    link_single_rom_to_library, prune_broken_links, restore_dismissed_roms, run_discovery_scan,
-    try_heal_broken_rom_link, unlink_rom_from_library, LibraryIndex,
+    auto_ingest_rom_for_open, auto_ingest_rom_or_pack_for_open, compute_directory_tree_fingerprint,
+    consolidate_link_in_library, effective_manual_discovery_roots, link_single_rom_to_library,
+    prune_broken_links, restore_dismissed_roms, run_discovery_scan, try_heal_broken_rom_link,
+    unlink_rom_from_library, LibraryIndex,
 };
-use oxidenes::rom_library::{is_nes_link_file, read_rom_bytes, resolve_rom_target};
+use oxidenes::rom_library::{
+    is_nes_link_file, read_rom_bytes, resolve_rom_link_spec, resolve_rom_target,
+};
 use oxidenes::romdb::RomDatabase;
 use std::fs;
 use std::path::PathBuf;
@@ -34,12 +37,13 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 fn find_vault_entry(vault: &std::path::Path, stem: &str) -> PathBuf {
-    let direct = vault.join(format!("{stem}.nes"));
-    if fs::symlink_metadata(&direct).is_ok() {
-        direct
-    } else {
-        vault.join(format!("{stem}.nes.link"))
+    for ext in ["nes", "zip", "nes.link"] {
+        let candidate = vault.join(format!("{stem}.{ext}"));
+        if fs::symlink_metadata(&candidate).is_ok() {
+            return candidate;
+        }
     }
+    vault.join(format!("{stem}.nes.link"))
 }
 
 fn make_tagged_rom(tag_byte: u8) -> Vec<u8> {
@@ -756,6 +760,157 @@ fn headless_file_browser_link_key_and_mock_open_auto_ingest_end_to_end() {
     assert_eq!(r2.final_ui_state, "menu:file_browser");
     let manual_vault_entry = find_vault_entry(&vault, "manual_cart");
     assert_eq!(read_rom_bytes(&manual_vault_entry).unwrap(), manual_bytes);
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn discovery_supports_single_and_multi_member_zip_cache_consolidate_unlink_and_self_heal() {
+    let root = temp_dir("zip_pack_full");
+    let sources = root.join("sources");
+    let moved_dir = root.join("relocated");
+    let vault = root.join("vault");
+    fs::create_dir_all(&sources).unwrap();
+    fs::create_dir_all(&moved_dir).unwrap();
+    fs::create_dir_all(&vault).unwrap();
+
+    let single_bytes = make_tagged_rom(0x11);
+    let pack_a_bytes = make_tagged_rom(0x22);
+    let pack_b_bytes = make_tagged_rom(0x33);
+
+    let single_zip = sources.join("hero_one.zip");
+    fs::write(
+        &single_zip,
+        build_test_zip(&[
+            ("readme.txt", b"manual", false),
+            ("hero_one.nes", &single_bytes, true),
+        ]),
+    )
+    .unwrap();
+
+    let pack_zip = sources.join("retro_pack.zip");
+    fs::write(
+        &pack_zip,
+        build_test_zip(&[
+            ("pack/orb_a.nes", &pack_a_bytes, true),
+            ("pack/orb_b.nes", &pack_b_bytes, true),
+        ]),
+    )
+    .unwrap();
+
+    let docs_zip = sources.join("docs_only.zip");
+    fs::write(&docs_zip, build_test_zip(&[("notes.txt", b"hello", false)])).unwrap();
+
+    let db = RomDatabase::new();
+    let summary1 = run_discovery_scan(std::slice::from_ref(&sources), &vault, &db);
+    assert_eq!(
+        summary1.newly_linked, 3,
+        "expected 1 single .zip link + 2 pack .nes.link entries, got {summary1:?}"
+    );
+
+    let hero_entry = find_vault_entry(&vault, "hero_one");
+    let orb_a_entry = find_vault_entry(&vault, "orb_a");
+    let orb_b_entry = find_vault_entry(&vault, "orb_b");
+
+    assert_eq!(read_rom_bytes(&hero_entry).unwrap(), single_bytes);
+    assert_eq!(read_rom_bytes(&orb_a_entry).unwrap(), pack_a_bytes);
+    assert_eq!(read_rom_bytes(&orb_b_entry).unwrap(), pack_b_bytes);
+
+    let (target_a, zip_entry_a, broken_a) = resolve_rom_link_spec(&orb_a_entry).unwrap();
+    assert!(!broken_a);
+    assert_eq!(zip_entry_a.as_deref(), Some("pack/orb_a.nes"));
+    assert_eq!(
+        fs::canonicalize(&target_a).unwrap(),
+        fs::canonicalize(&pack_zip).unwrap()
+    );
+
+    // Second scan hits v2 .library_index.json cache without re-reading ROM bytes
+    let summary2 = run_discovery_scan(std::slice::from_ref(&sources), &vault, &db);
+    assert_eq!(summary2.newly_linked, 0);
+    assert_eq!(summary2.cache_misses, 0);
+    assert!(
+        summary2.cache_hits >= 2,
+        "expected cached zip inspect hits, got {summary2:?}"
+    );
+
+    // Consolidate a zip_entry pack member into a standalone .nes vault copy
+    let consolidated_a = consolidate_link_in_library(&orb_a_entry, &vault).unwrap();
+    assert_eq!(consolidated_a, vault.join("orb_a.nes"));
+    assert!(!is_nes_link_file(&consolidated_a));
+    assert!(resolve_rom_link_spec(&consolidated_a).is_none());
+    assert_eq!(fs::read(&consolidated_a).unwrap(), pack_a_bytes);
+
+    // Unlinking orb_b keeps its pack sibling orb_a and does not re-link orb_b on scan
+    unlink_rom_from_library(&orb_b_entry, &vault).unwrap();
+    assert!(fs::symlink_metadata(&orb_b_entry).is_err());
+    let summary_after_unlink = run_discovery_scan(std::slice::from_ref(&sources), &vault, &db);
+    assert_eq!(summary_after_unlink.newly_linked, 0);
+    assert!(consolidated_a.is_file());
+    assert!(fs::symlink_metadata(&hero_entry).is_ok());
+
+    // Moving single-ROM .zip breaks the link and next scan heals it
+    let moved_zip = moved_dir.join("hero_one.zip");
+    fs::rename(&single_zip, &moved_zip).unwrap();
+    assert!(matches!(
+        resolve_rom_link_spec(&hero_entry),
+        Some((_, _, true))
+    ));
+    let summary_heal = run_discovery_scan(&[sources.clone(), moved_dir.clone()], &vault, &db);
+    assert!(
+        summary_heal.healed_links >= 1,
+        "expected healed zip link, got {summary_heal:?}"
+    );
+    assert_eq!(read_rom_bytes(&hero_entry).unwrap(), single_bytes);
+    let (healed_target, _, healed_broken) = resolve_rom_link_spec(&hero_entry).unwrap();
+    assert!(!healed_broken);
+    assert_eq!(
+        fs::canonicalize(healed_target).unwrap(),
+        fs::canonicalize(&moved_zip).unwrap()
+    );
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn auto_ingest_rom_or_pack_expands_zip_and_manual_roots_respect_config_when_auto_off() {
+    let root = temp_dir("zip_auto_ingest_and_manual_roots");
+    let src = root.join("src");
+    let vault = root.join("vault");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&vault).unwrap();
+
+    let rom1 = make_tagged_rom(0x61);
+    let rom2 = make_tagged_rom(0x62);
+    let pack = src.join("combo_pack.zip");
+    fs::write(
+        &pack,
+        build_test_zip(&[
+            ("combo_one.nes", &rom1, true),
+            ("combo_two.nes", &rom2, true),
+        ]),
+    )
+    .unwrap();
+
+    let mut cfg = EmulatorConfig {
+        auto_discover_roms: true,
+        rom_directory: Some(src.to_string_lossy().to_string()),
+        ..Default::default()
+    };
+    let linked = auto_ingest_rom_or_pack_for_open(&pack, &mut cfg, &vault).unwrap();
+    assert_eq!(linked.len(), 2);
+    assert_eq!(read_rom_bytes(&linked[0]).unwrap(), rom1);
+    assert_eq!(read_rom_bytes(&linked[1]).unwrap(), rom2);
+
+    let manual_only_cfg = EmulatorConfig {
+        auto_discover_roms: false,
+        rom_directory: Some(src.to_string_lossy().to_string()),
+        ..Default::default()
+    };
+    let manual_roots = effective_manual_discovery_roots(&manual_only_cfg);
+    assert!(
+        manual_roots.iter().any(|p| p == &src),
+        "manual scan roots should include configured rom_directory even when auto_discover_roms is false"
+    );
 
     let _ = fs::remove_dir_all(root);
 }

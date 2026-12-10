@@ -46,7 +46,7 @@ impl FileBrowser {
         let roms_dir = default_rom_library_dir();
         let home = home_dir();
         let downloads = home.join("Downloads");
-        if roms_dir.is_dir() {
+        if roms_dir.is_dir() && !scan_directory(&roms_dir).is_empty() {
             roms_dir
         } else if downloads.is_dir() {
             downloads
@@ -137,18 +137,21 @@ pub fn scan_directory_result(dir: &Path) -> Result<Vec<FileBrowserEntry>, std::i
                 full_path: path,
                 size_kb: 0,
             });
-        } else if name.to_lowercase().ends_with(".nes") {
-            let size_kb = if path.is_file() {
-                (fs::metadata(&path).map(|m| m.len()).unwrap_or(0) / 1024) as u32
-            } else {
-                0
-            };
-            files.push(FileBrowserEntry {
-                name,
-                is_dir: false,
-                full_path: path,
-                size_kb,
-            });
+        } else {
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".nes") || lower.ends_with(".zip") || lower.ends_with(".nes.link") {
+                let size_kb = if path.is_file() {
+                    (fs::metadata(&path).map(|m| m.len()).unwrap_or(0) / 1024) as u32
+                } else {
+                    0
+                };
+                files.push(FileBrowserEntry {
+                    name,
+                    is_dir: false,
+                    full_path: path,
+                    size_kb,
+                });
+            }
         }
     }
 
@@ -179,6 +182,7 @@ mod tests {
         let dir = temp_dir("scan");
         fs::write(dir.join("zeta.NES"), vec![0u8; 2048]).unwrap();
         fs::write(dir.join("alpha.nes"), vec![0u8; 1024]).unwrap();
+        fs::write(dir.join("pack.zip"), vec![0u8; 4096]).unwrap();
         fs::write(dir.join("notes.txt"), b"not a rom").unwrap();
         fs::create_dir_all(dir.join("beta_dir")).unwrap();
         fs::create_dir_all(dir.join("AlphaDir")).unwrap();
@@ -186,10 +190,13 @@ mod tests {
         let entries = scan_directory_result(&dir).unwrap();
         let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
 
-        assert_eq!(names, vec!["alpha.nes", "zeta.NES", "AlphaDir", "beta_dir"]);
+        assert_eq!(
+            names,
+            vec!["alpha.nes", "pack.zip", "zeta.NES", "AlphaDir", "beta_dir"]
+        );
         assert!(!entries[0].is_dir);
         assert_eq!(entries[0].size_kb, 1);
-        assert!(entries[2].is_dir);
+        assert!(entries[3].is_dir);
         let _ = fs::remove_dir_all(dir);
     }
 

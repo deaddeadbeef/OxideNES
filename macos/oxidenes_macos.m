@@ -2,6 +2,8 @@
 
 #import <Cocoa/Cocoa.h>
 #import <CoreServices/CoreServices.h>
+#include <limits.h>
+#include <mach-o/dyld.h>
 #include <objc/runtime.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -91,7 +93,9 @@ static bool is_supported_drop_url(NSURL *url) {
         return true;
     }
     NSString *ext = [[path pathExtension] lowercaseString];
-    return [ext isEqualToString:@"nes"] || [[path lowercaseString] hasSuffix:@".nes.link"];
+    return [ext isEqualToString:@"nes"]
+        || [ext isEqualToString:@"zip"]
+        || [[path lowercaseString] hasSuffix:@".nes.link"];
 }
 
 static NSDragOperation oxidenes_dragging_entered(id self, SEL _cmd, id<NSDraggingInfo> sender) {
@@ -244,6 +248,31 @@ void oxidenes_macos_init_after_window(const char *version_utf8) {
                                   reason:@"OxideNES 60Hz Emulation"] retain];
         }
 
+        NSString *iconPath = [[NSBundle mainBundle] pathForResource:@"OxideNES" ofType:@"icns"];
+        if (!iconPath || ![[NSFileManager defaultManager] fileExistsAtPath:iconPath]) {
+            char exeRaw[PATH_MAX];
+            uint32_t exeCap = (uint32_t)sizeof(exeRaw);
+            if (_NSGetExecutablePath(exeRaw, &exeCap) == 0) {
+                char resolved[PATH_MAX];
+                const char *exeActual = realpath(exeRaw, resolved) ? resolved : exeRaw;
+                NSString *exeStr = [NSString stringWithUTF8String:exeActual];
+                if (exeStr) {
+                    NSString *resCandidate = [[[exeStr stringByDeletingLastPathComponent]
+                        stringByAppendingPathComponent:@"../Resources/OxideNES.icns"]
+                        stringByStandardizingPath];
+                    if ([[NSFileManager defaultManager] fileExistsAtPath:resCandidate]) {
+                        iconPath = resCandidate;
+                    }
+                }
+            }
+        }
+        if (iconPath) {
+            NSImage *iconImage = [[[NSImage alloc] initWithContentsOfFile:iconPath] autorelease];
+            if (iconImage) {
+                [app setApplicationIconImage:iconImage];
+            }
+        }
+
         if (!g_menu_target) {
             g_menu_target = [[OxideNESMenuTarget alloc] init];
         }
@@ -299,9 +328,9 @@ void oxidenes_macos_init_after_window(const char *version_utf8) {
         NSMenuItem *fileMenuItem = [[[NSMenuItem alloc] init] autorelease];
         NSMenu *fileMenu = [[[NSMenu alloc] initWithTitle:@"File"] autorelease];
         [fileMenu addItem:make_action_item(
-            @"Open ROM…", @"o", NSEventModifierFlagCommand, OXIDE_ACTION_OPEN_ROM)];
+            @"Open ROM (.nes / .zip)…", @"o", NSEventModifierFlagCommand, OXIDE_ACTION_OPEN_ROM)];
         [fileMenu addItem:make_action_item(
-            @"Open ROM Folder…",
+            @"Link / Watch ROM Folder…",
             @"O",
             (NSEventModifierFlagCommand | NSEventModifierFlagShift),
             OXIDE_ACTION_OPEN_FOLDER)];
@@ -311,7 +340,7 @@ void oxidenes_macos_init_after_window(const char *version_utf8) {
         [fileMenu addItem:make_action_item(
             @"ROM Shelf / Search", @"l", NSEventModifierFlagCommand, OXIDE_ACTION_OPEN_ROM_SHELF)];
         [fileMenu addItem:make_action_item(
-            @"Scan & Link ROMs",
+            @"Scan & Link ROMs (.nes / .zip)",
             @"R",
             (NSEventModifierFlagCommand | NSEventModifierFlagShift),
             OXIDE_ACTION_SCAN_LIBRARY)];
@@ -443,12 +472,12 @@ bool oxidenes_macos_pick_rom_file(const char *initial_dir_utf8, char *out_buf, s
     }
     @autoreleasepool {
         NSOpenPanel *panel = [NSOpenPanel openPanel];
-        [panel setTitle:@"Open NES ROM"];
+        [panel setTitle:@"Open NES ROM (.nes / .zip)"];
         [panel setPrompt:@"Open"];
         [panel setCanChooseFiles:YES];
         [panel setCanChooseDirectories:NO];
         [panel setAllowsMultipleSelection:NO];
-        [panel setAllowedFileTypes:@[ @"nes", @"NES" ]];
+        [panel setAllowedFileTypes:@[ @"nes", @"NES", @"zip", @"ZIP" ]];
         if (initial_dir_utf8 && initial_dir_utf8[0] != '\0') {
             NSString *dir = [NSString stringWithUTF8String:initial_dir_utf8];
             if (dir) {

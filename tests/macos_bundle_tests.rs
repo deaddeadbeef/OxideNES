@@ -78,6 +78,7 @@ fn build_macos_bundle_script_assembles_verifies_and_executes_app_bundle() {
     assert!(plist_text.contains(env!("CARGO_PKG_VERSION")));
     assert!(!plist_text.contains("@VERSION@"));
     assert!(plist_text.contains("<string>nes</string>"));
+    assert!(plist_text.contains("<string>zip</string>"));
     assert_eq!(fs::read(&pkginfo_path).unwrap(), b"APPL????");
 
     let icns = fs::read(&icns_path).unwrap();

@@ -90,6 +90,8 @@ pub struct EmulatorConfig {
     #[serde(default)]
     pub auto_discover_roms: bool,
     #[serde(default)]
+    pub auto_discover_default_applied: bool,
+    #[serde(default)]
     pub watch_directories: Vec<String>,
     #[serde(default)]
     pub tv_curved_default_applied: bool,
@@ -182,6 +184,7 @@ impl Default for EmulatorConfig {
             favorite_games: Vec::new(),
             rom_directory: None,
             auto_discover_roms: false,
+            auto_discover_default_applied: true,
             watch_directories: Vec::new(),
             tv_curved_default_applied: true,
         }
@@ -200,7 +203,21 @@ pub fn config_path() -> PathBuf {
 }
 
 pub fn load_config() -> EmulatorConfig {
-    load_config_from_path(&config_path())
+    let path = config_path();
+    let mut cfg = load_config_from_path(&path);
+    if apply_user_auto_discover_default(&mut cfg) {
+        save_config_to_path(&cfg, &path);
+    }
+    cfg
+}
+
+pub fn apply_user_auto_discover_default(cfg: &mut EmulatorConfig) -> bool {
+    if !cfg.auto_discover_default_applied {
+        cfg.auto_discover_roms = true;
+        cfg.auto_discover_default_applied = true;
+        return true;
+    }
+    false
 }
 
 pub fn load_config_from_path(path: &Path) -> EmulatorConfig {
@@ -219,6 +236,7 @@ pub fn load_config_from_path(path: &Path) -> EmulatorConfig {
     let mut cfg = EmulatorConfig::default();
     if !path.exists() {
         cfg.auto_discover_roms = true;
+        cfg.auto_discover_default_applied = true;
     }
     save_config_to_path(&cfg, path);
     cfg
@@ -549,6 +567,40 @@ mod tests {
             vec![link_s.clone(), "/other/fav.nes".to_string()]
         );
         assert!(!promote_rom_reference(&mut cfg, &src, &link));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn apply_user_auto_discover_default_runs_once_and_respects_manual_disable() {
+        let legacy_json = r#"{
+            "recent_games": [],
+            "crt_enabled": true,
+            "barrel_distortion": true,
+            "audio_volume": 100,
+            "config_version": 3,
+            "tv_curved_default_applied": true
+        }"#;
+        let path = temp_config_path("auto_discover_default_once");
+        let dir = path.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, legacy_json).unwrap();
+
+        let mut cfg = load_config_from_path(&path);
+        assert!(!cfg.auto_discover_default_applied);
+        assert!(apply_user_auto_discover_default(&mut cfg));
+        assert!(cfg.auto_discover_roms);
+        assert!(cfg.auto_discover_default_applied);
+        save_config_to_path(&cfg, &path);
+
+        // User disables auto-discover manually -> migration does not re-enable it.
+        cfg.auto_discover_roms = false;
+        save_config_to_path(&cfg, &path);
+
+        let mut reloaded = load_config_from_path(&path);
+        assert!(!apply_user_auto_discover_default(&mut reloaded));
+        assert!(!reloaded.auto_discover_roms);
+        assert!(reloaded.auto_discover_default_applied);
 
         let _ = fs::remove_dir_all(dir);
     }

@@ -50,8 +50,9 @@ use oxidenes::ppu::Region;
 use oxidenes::recording::{sha256, InputRecording};
 use oxidenes::rendering::*;
 use oxidenes::rom_discovery::{
-    auto_ingest_rom_for_open, consolidate_link_in_library, delete_vault_copy_from_library,
-    effective_discovery_roots, is_path_inside_library, link_single_rom_to_library,
+    auto_ingest_rom_for_open, auto_ingest_rom_or_pack_for_open, consolidate_link_in_library,
+    count_user_library_roms, delete_vault_copy_from_library, effective_discovery_roots,
+    effective_manual_discovery_roots, is_path_inside_library, link_rom_or_pack_to_library,
     prune_broken_links, restore_dismissed_roms, run_discovery_scan, should_auto_ingest_roms,
     try_heal_broken_rom_link, unlink_rom_from_library, DiscoveryWorker,
 };
@@ -65,6 +66,7 @@ use oxidenes::test_game::{
     build_test_game_rom, is_builtin_test_game_path, TEST_GAME_TITLE, TEST_GAME_VIRTUAL_PATH,
 };
 use oxidenes::updater::Updater;
+use oxidenes::zip_rom::is_zip_path;
 
 // Single source of truth for all screen/window dimensions
 const TV_WIDTH: usize = SCREEN_W + SCREEN_X * 2; // 1092
@@ -601,6 +603,10 @@ struct MenuState {
     transition_timer: u8, // counts down from 6 to 0
     transition_out: bool, // true = fading out, false = fading in
     favorites_page: usize,
+    vault_rom_count: usize,
+    is_scanning: bool,
+    home_status: Option<String>,
+    home_status_timer: u16,
 }
 
 impl MenuState {
@@ -615,6 +621,28 @@ impl MenuState {
             transition_timer: 0,
             transition_out: false,
             favorites_page: 0,
+            vault_rom_count: 0,
+            is_scanning: false,
+            home_status: None,
+            home_status_timer: 0,
+        }
+    }
+
+    fn refresh_vault_count(&mut self, config: &EmulatorConfig) {
+        self.vault_rom_count = count_user_library_roms(config);
+    }
+
+    fn set_home_status(&mut self, msg: String, frames: u16) {
+        self.home_status = Some(msg);
+        self.home_status_timer = frames;
+    }
+
+    fn tick_home_status(&mut self) {
+        if self.home_status_timer > 0 {
+            self.home_status_timer -= 1;
+            if self.home_status_timer == 0 {
+                self.home_status = None;
+            }
         }
     }
 
@@ -664,6 +692,7 @@ enum HomeActionKind {
     OpenNativeFileDialog,
     BrowseFolders,
     OpenSettings,
+    ScanAndLinkRoms,
 }
 
 #[derive(Clone)]
@@ -1596,8 +1625,8 @@ fn compute_home_layout(
     let page_end = (page_start + per_page).min(total_favs);
     let fav_page = valid_favorites[page_start..page_end].to_vec();
 
-    // Fixed launcher block: 5 actions + optional separator line above (row budget: rows 4..=23 = 20 rows)
-    let launcher_rows = 5usize;
+    // Fixed launcher block: 6 actions + optional separator line above (row budget: rows 4..=23 = 20 rows)
+    let launcher_rows = 6usize;
     let fav_block_rows = if fav_page.is_empty() {
         0
     } else {
@@ -1620,7 +1649,7 @@ fn compute_home_layout(
     let recent_items: Vec<(usize, String)> =
         recent_candidates.into_iter().take(max_recent).collect();
 
-    let mut actions = Vec::with_capacity(fav_page.len() + recent_items.len() + 5);
+    let mut actions = Vec::with_capacity(fav_page.len() + recent_items.len() + 6);
     for idx in 0..fav_page.len() {
         actions.push(HomeActionKind::LoadFavorite(idx));
     }
@@ -1632,6 +1661,7 @@ fn compute_home_layout(
     actions.push(HomeActionKind::OpenNativeFileDialog);
     actions.push(HomeActionKind::BrowseFolders);
     actions.push(HomeActionKind::OpenSettings);
+    actions.push(HomeActionKind::ScanAndLinkRoms);
 
     HomeLayout {
         total_pages,
@@ -2137,12 +2167,24 @@ fn render_home_screen(
 
     let test_has_save = !discover_save_slots(&saves_dir, TEST_GAME_VIRTUAL_PATH).is_empty();
     let test_badge = if test_has_save { "[SAV]" } else { "[CART]" };
-    let launcher_rows: [(&str, Option<&str>, u32); 5] = [
+    let shelf_badge_owned = if menu.is_scanning {
+        Some("[SCAN]".to_string())
+    } else if menu.vault_rom_count > 0 {
+        Some(format!("[{}]", menu.vault_rom_count))
+    } else {
+        None
+    };
+    let launcher_rows: [(&str, Option<&str>, u32); 6] = [
         ("PLAY OXIDE RUNNER", Some(test_badge), MENU_GOLD),
-        ("ROM SHELF / SEARCH", None, MENU_LIGHT_BLUE),
-        ("OPEN ROM FILE...", None, MENU_GRAY),
-        ("BROWSE FOLDERS", None, MENU_GRAY),
+        (
+            "ROM SHELF / SEARCH",
+            shelf_badge_owned.as_deref(),
+            MENU_LIGHT_BLUE,
+        ),
+        ("OPEN ROM / .ZIP...", None, MENU_GRAY),
+        ("BROWSE & LINK", Some("[L]"), MENU_GRAY),
         ("SETTINGS", None, MENU_GRAY),
+        ("SCAN & LINK ROMS", Some("[ZIP]"), MENU_LIGHT_BLUE),
     ];
     for (label, badge, idle_color) in launcher_rows {
         if current_row >= 24 {
@@ -2176,9 +2218,26 @@ fn render_home_screen(
         current_row += 1;
     }
 
+    if menu.vault_rom_count == 0
+        && layout.fav_page.is_empty()
+        && layout.recent_items.is_empty()
+        && current_row + 4 <= 23
+    {
+        draw_text_centered_8x8(fb, "NO LINKED USER ROMS YET", 14, MENU_GOLD);
+        draw_text_centered_8x8(fb, "DROP .NES/.ZIP OR RUN", 15, MENU_DARK_GRAY);
+        draw_text_centered_8x8(fb, "SCAN & LINK ROMS ABOVE", 16, MENU_LIGHT_BLUE);
+    }
+
     draw_separator_line(fb, 24);
-    draw_text_centered_8x8(fb, "ENT/K:GO  \x10:INFO  F:FAV", 25, MENU_DARK_GRAY);
-    draw_text_centered_8x8(fb, "CTRL+O:OPEN  TAB:PAGE", 26, MENU_DARK_GRAY);
+    if let Some(ref msg) = menu.home_status {
+        let disp = truncate_with_ellipsis_chars(msg, 24);
+        draw_text_centered_8x8(fb, &disp, 25, MENU_GOLD);
+    } else if menu.is_scanning {
+        draw_text_centered_8x8(fb, "SCANNING .NES & .ZIP...", 25, MENU_LIGHT_BLUE);
+    } else {
+        draw_text_centered_8x8(fb, "ENT/K:GO  \x10:INFO  F:FAV", 25, MENU_DARK_GRAY);
+    }
+    draw_text_centered_8x8(fb, "CTRL+O:OPEN  DROP:NES/ZIP", 26, MENU_DARK_GRAY);
     draw_text_centered_8x8(fb, "IN GAME: ESC / EJECT CART", 27, MENU_DARK_GRAY);
 }
 
@@ -2265,6 +2324,7 @@ fn render_rom_shelf(
                 } else {
                     "[S]"
                 };
+                let zip_part = if entry.is_zip { "[Z]" } else { "" };
                 let link_part = match &entry.provenance {
                     RomProvenance::Symlink { broken: false, .. } => "[L]",
                     _ => "",
@@ -2273,7 +2333,7 @@ fn render_rom_shelf(
                     Some(m) => format!("M{m}"),
                     None => String::new(),
                 };
-                format!("{save_part}{link_part}{mapper_part}")
+                format!("{save_part}{zip_part}{link_part}{mapper_part}")
             };
             let max_title = if tag.is_empty() {
                 25
@@ -2293,7 +2353,7 @@ fn render_rom_shelf(
                 let tag_x = 29usize.saturating_sub(tag.len());
                 let tag_color = if entry.is_broken_link {
                     0xF85858
-                } else if !entry.existing_slots.is_empty() {
+                } else if !entry.existing_slots.is_empty() || entry.is_zip {
                     MENU_LIGHT_BLUE
                 } else if matches!(
                     entry.provenance,
@@ -2306,6 +2366,12 @@ fn render_rom_shelf(
                 draw_text_8x8(fb, &tag, tag_x, row, tag_color);
             }
         }
+        if shelf.query.is_empty() && shelf.entries.iter().all(|e| e.is_builtin) {
+            draw_text_centered_8x8(fb, "VAULT READY FOR ROMS", 9, MENU_GOLD);
+            draw_text_centered_8x8(fb, "USE SCAN & LINK ROMS ON", 11, MENU_DARK_GRAY);
+            draw_text_centered_8x8(fb, "HOME OR DROP .NES / .ZIP", 12, MENU_LIGHT_BLUE);
+            draw_text_centered_8x8(fb, "SYMLINKS KEEP FILES SAFE", 14, MENU_DARK_GRAY);
+        }
     }
 
     draw_separator_line(fb, 24);
@@ -2316,7 +2382,7 @@ fn render_rom_shelf(
         draw_text_centered_8x8(fb, "ENT:INFO  ->:PLAY  DEL:RM", 25, MENU_DARK_GRAY);
     }
     draw_text_centered_8x8(fb, "TAB:FAV   ESC:CLEAR/BACK", 26, MENU_DARK_GRAY);
-    draw_text_centered_8x8(fb, "TYPE: FUZZY / M:4 / FAV", 27, MENU_DARK_GRAY);
+    draw_text_centered_8x8(fb, "TYPE: FUZZY / ZIP / M:4", 27, MENU_DARK_GRAY);
 }
 
 fn render_cartridge_inspector(
@@ -2341,9 +2407,21 @@ fn render_cartridge_inspector(
     let (src_label, src_color) = match &state.info.provenance {
         RomProvenance::Builtin => ("SRC: BUILT-IN", MENU_LIGHT_BLUE),
         RomProvenance::Symlink { broken: true, .. } => ("SRC: BROKEN LINK", 0xF85858),
-        RomProvenance::Symlink { broken: false, .. } => ("SRC: SYMLINK", MENU_GOLD),
+        RomProvenance::Symlink { broken: false, .. } => {
+            if state.info.is_zip {
+                ("SRC: ZIP LINK", MENU_GOLD)
+            } else {
+                ("SRC: SYMLINK", MENU_GOLD)
+            }
+        }
         RomProvenance::VaultCopy => ("SRC: VAULT COPY", MENU_LIGHT_BLUE),
-        RomProvenance::ExternalFile => ("SRC: EXTERNAL", MENU_GRAY),
+        RomProvenance::ExternalFile => {
+            if state.info.is_zip {
+                ("SRC: ZIP ARCHIVE", MENU_LIGHT_BLUE)
+            } else {
+                ("SRC: EXTERNAL", MENU_GRAY)
+            }
+        }
     };
     draw_text_8x8(fb, src_label, 3, 7, src_color);
 
@@ -4556,22 +4634,91 @@ fn link_selected_file_browser_entry(
         browser.error_timer = 120;
         return true;
     }
-    match link_single_rom_to_library(&full_path, &lib_dir) {
-        Ok(linked) => {
-            if promote_rom_reference(config, &full_path, &linked) {
-                persist_config_target(config, explicit_config_path, save_default_config);
+    match link_rom_or_pack_to_library(&full_path, &lib_dir) {
+        Ok(linked_paths) if !linked_paths.is_empty() => {
+            if let Some(first) = linked_paths.first() {
+                if promote_rom_reference(config, &full_path, first) {
+                    persist_config_target(config, explicit_config_path, save_default_config);
+                }
             }
             refresh_valid_lists(config, favorites_valid, recents_valid);
-            browser.error_message = Some("LINKED TO VAULT".to_string());
+            browser.error_message = Some(if linked_paths.len() > 1 {
+                format!("+{} ZIP ROMS LINKED", linked_paths.len())
+            } else {
+                "LINKED TO VAULT".to_string()
+            });
             browser.error_timer = 120;
             true
         }
-        Err(_) => {
-            browser.error_message = Some("INVALID NES ROM".to_string());
+        Ok(_) | Err(_) => {
+            browser.error_message = Some(if is_zip_path(&full_path) {
+                "NO NES ROM IN ZIP".to_string()
+            } else {
+                "INVALID NES ROM".to_string()
+            });
             browser.error_timer = 120;
             false
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn confirm_file_browser_file_entry(
+    browser: &mut FileBrowser,
+    entry_path: PathBuf,
+    config: &mut EmulatorConfig,
+    explicit_config_path: Option<&Path>,
+    save_default_config: bool,
+    favorites_valid: &mut Vec<bool>,
+    recents_valid: &mut Vec<bool>,
+    romdb: &RomDatabase,
+    saves_dir: &Path,
+) -> SubMenuStepResult {
+    let lib_dir = default_rom_library_dir();
+    if is_zip_path(&entry_path) {
+        if should_auto_ingest_roms(config) {
+            match auto_ingest_rom_or_pack_for_open(&entry_path, config, &lib_dir) {
+                Ok(linked) if linked.len() > 1 => {
+                    persist_config_target(config, explicit_config_path, save_default_config);
+                    refresh_valid_lists(config, favorites_valid, recents_valid);
+                    let mut shelf = RomShelfState::open(config, romdb, saves_dir);
+                    shelf.set_status(format!("+{} ZIP ROMS LINKED", linked.len()));
+                    return SubMenuStepResult::ToSubMenu(SubMenu::RomShelf(shelf));
+                }
+                Ok(linked) if linked.len() == 1 => {
+                    persist_config_target(config, explicit_config_path, save_default_config);
+                    refresh_valid_lists(config, favorites_valid, recents_valid);
+                    return SubMenuStepResult::Action(MenuAction::LoadRom {
+                        path: linked[0].to_string_lossy().to_string(),
+                        resume_slot: None,
+                    });
+                }
+                _ => {
+                    browser.error_message = Some("NO NES ROM IN ZIP".to_string());
+                    browser.error_timer = 150;
+                    return SubMenuStepResult::Stay;
+                }
+            }
+        } else if oxidenes::zip_rom::list_zip_nes_members(&entry_path)
+            .ok()
+            .is_none_or(|m| m.is_empty())
+        {
+            browser.error_message = Some("NO NES ROM IN ZIP".to_string());
+            browser.error_timer = 150;
+            return SubMenuStepResult::Stay;
+        }
+    }
+    let effective = if let Some(linked) = auto_ingest_rom_for_open(&entry_path, config, &lib_dir) {
+        persist_config_target(config, explicit_config_path, save_default_config);
+        refresh_valid_lists(config, favorites_valid, recents_valid);
+        linked
+    } else {
+        entry_path
+    };
+    SubMenuStepResult::Action(MenuAction::LoadRom {
+        path: effective.to_string_lossy().to_string(),
+        resume_slot: None,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4611,6 +4758,24 @@ fn resolve_picked_or_dropped_path(
             &path.to_string_lossy(),
         ))))
     } else {
+        if is_zip_path(&path) && should_auto_ingest_roms(config) {
+            match auto_ingest_rom_or_pack_for_open(&path, config, &lib_dir) {
+                Ok(linked) if linked.len() > 1 => {
+                    persist_config_target(config, explicit_config_path, save_default_config);
+                    let mut shelf = RomShelfState::open(config, romdb, saves_dir);
+                    shelf.set_status(format!("+{} ZIP ROMS LINKED", linked.len()));
+                    return SubMenuStepResult::ToSubMenu(SubMenu::RomShelf(shelf));
+                }
+                Ok(linked) if linked.len() == 1 => {
+                    persist_config_target(config, explicit_config_path, save_default_config);
+                    return SubMenuStepResult::Action(MenuAction::LoadRom {
+                        path: linked[0].to_string_lossy().to_string(),
+                        resume_slot: None,
+                    });
+                }
+                _ => {}
+            }
+        }
         let effective = if let Some(linked) = auto_ingest_rom_for_open(&path, config, &lib_dir) {
             persist_config_target(config, explicit_config_path, save_default_config);
             linked
@@ -4811,6 +4976,30 @@ fn step_home_menu_input(
                     selected: 0,
                     value_flash: 0,
                 });
+            }
+            Some(HomeActionKind::ScanAndLinkRoms) => {
+                if let Some(worker) = discovery_worker {
+                    let started = worker.trigger_manual_scan(config);
+                    menu.is_scanning = worker.is_scanning();
+                    let mut shelf = RomShelfState::open(config, romdb, saves_dir);
+                    shelf.set_status(if started {
+                        "SCANNING .NES & .ZIP...".to_string()
+                    } else {
+                        "SCAN IN PROGRESS...".to_string()
+                    });
+                    return SubMenuStepResult::ToSubMenu(SubMenu::RomShelf(shelf));
+                } else {
+                    let roots = effective_manual_discovery_roots(config);
+                    let summary = run_discovery_scan(&roots, &default_rom_library_dir(), romdb);
+                    refresh_valid_lists(config, favorites_valid, recents_valid);
+                    menu.refresh_vault_count(config);
+                    let mut shelf = RomShelfState::open(config, romdb, saves_dir);
+                    shelf.set_status(format!(
+                        "+{} LINKED ({} HEALED)",
+                        summary.newly_linked, summary.healed_links
+                    ));
+                    return SubMenuStepResult::ToSubMenu(SubMenu::RomShelf(shelf));
+                }
             }
             None => {}
         }
@@ -5039,16 +5228,20 @@ fn step_cartridge_inspector_input(
             Some(InspectorAction::ToggleFavorite) => do_toggle_fav = true,
             Some(InspectorAction::LinkToLibrary) => {
                 let lib_dir = default_rom_library_dir();
-                match link_single_rom_to_library(Path::new(&state.info.path), &lib_dir) {
-                    Ok(link_path) => {
-                        let new_str = link_path.to_string_lossy().to_string();
+                match link_rom_or_pack_to_library(Path::new(&state.info.path), &lib_dir) {
+                    Ok(link_paths) if !link_paths.is_empty() => {
+                        let new_str = link_paths[0].to_string_lossy().to_string();
                         let _ = state.reload_from_path(&new_str, config, romdb, saves_dir);
-                        state.status_message = Some("LINKED TO VAULT".to_string());
+                        state.status_message = Some(if link_paths.len() > 1 {
+                            format!("+{} LINKED TO VAULT", link_paths.len())
+                        } else {
+                            "LINKED TO VAULT".to_string()
+                        });
                         if let Some(ref mut shelf) = state.return_to_shelf {
                             shelf.refresh_entries(config, romdb, saves_dir);
                         }
                     }
-                    Err(_) => state.status_message = Some("LINK FAILED".to_string()),
+                    Ok(_) | Err(_) => state.status_message = Some("LINK FAILED".to_string()),
                 }
             }
             Some(InspectorAction::ConsolidateCopy) => {
@@ -5107,7 +5300,7 @@ fn step_cartridge_inspector_input(
             }
             Some(InspectorAction::HealBrokenLinks) => {
                 let lib_dir = default_rom_library_dir();
-                let roots = effective_discovery_roots(config);
+                let roots = effective_manual_discovery_roots(config);
                 let _ = run_discovery_scan(&roots, &lib_dir, romdb);
                 let path = state.info.path.clone();
                 let _ = state.reload_from_path(&path, config, romdb, saves_dir);
@@ -5230,11 +5423,11 @@ fn step_rom_library_input(
             }
             Some(RomLibraryAction::ScanNow) => {
                 let msg = if let Some(worker) = discovery_worker {
-                    worker.trigger_scan(config);
+                    worker.trigger_manual_scan(config);
                     "SCANNING FOLDERS...".to_string()
                 } else {
                     let summary = run_discovery_scan(
-                        &effective_discovery_roots(config),
+                        &effective_manual_discovery_roots(config),
                         &default_rom_library_dir(),
                         romdb,
                     );
@@ -5878,7 +6071,7 @@ fn apply_menu_mouse_interaction(
                 current_row += 1;
             }
 
-            for _ in 0..5 {
+            for _ in 0..6 {
                 if current_row >= 24 {
                     break;
                 }
@@ -6275,6 +6468,8 @@ fn step_headless_menu_frame(
             if input.select {
                 cycle_file_browser_bookmark(browser, config);
             }
+            let mut pending_submenu: Option<SubMenu> = None;
+            let mut vault_dirty = false;
             let count = browser.entries.len();
             if count > 0 {
                 if input.up && browser.selected > 0 {
@@ -6307,20 +6502,22 @@ fn step_headless_menu_frame(
                     if entry_is_dir {
                         browser.navigate_to(&entry_path);
                     } else {
-                        let lib_dir = default_rom_library_dir();
-                        let effective = if let Some(linked) =
-                            auto_ingest_rom_for_open(&entry_path, config, &lib_dir)
-                        {
-                            persist_headless_config(config, config_save_path);
-                            refresh_valid_lists(config, favorites_valid, recents_valid);
-                            linked
-                        } else {
-                            entry_path
-                        };
-                        action = Some(MenuAction::LoadRom {
-                            path: effective.to_string_lossy().to_string(),
-                            resume_slot: None,
-                        });
+                        match confirm_file_browser_file_entry(
+                            browser,
+                            entry_path,
+                            config,
+                            config_save_path,
+                            false,
+                            favorites_valid,
+                            recents_valid,
+                            romdb,
+                            &saves_dir,
+                        ) {
+                            SubMenuStepResult::Action(act) => action = Some(act),
+                            SubMenuStepResult::ToSubMenu(sub) => pending_submenu = Some(sub),
+                            SubMenuStepResult::ToHome | SubMenuStepResult::Stay => {}
+                        }
+                        vault_dirty = true;
                     }
                 }
                 if input.favorite {
@@ -6333,8 +6530,8 @@ fn step_headless_menu_frame(
                         }
                     }
                 }
-                if input.link_rom {
-                    link_selected_file_browser_entry(
+                if input.link_rom
+                    && link_selected_file_browser_entry(
                         browser,
                         config,
                         config_save_path,
@@ -6342,7 +6539,9 @@ fn step_headless_menu_frame(
                         favorites_valid,
                         recents_valid,
                         romdb,
-                    );
+                    )
+                {
+                    vault_dirty = true;
                 }
             }
             if input.back {
@@ -6361,6 +6560,13 @@ fn step_headless_menu_frame(
                     menu.submenu = None;
                     menu.transition_timer = 6;
                 }
+            }
+            if let Some(sub) = pending_submenu {
+                menu.submenu = Some(sub);
+                menu.transition_timer = 6;
+            }
+            if vault_dirty {
+                menu.vault_rom_count = count_user_library_roms(config);
             }
         }
         Some(SubMenu::RomLibrary(ref mut state)) => {
@@ -6688,7 +6894,9 @@ fn eject_game_to_metaos(
     current_rom_name.clear();
     current_rom_path.clear();
     refresh_valid_lists(config, favorites_valid, recents_valid);
-    MenuState::new()
+    let mut m = MenuState::new();
+    m.refresh_vault_count(config);
+    m
 }
 
 fn draw_modal_box(
@@ -8571,7 +8779,9 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
     let mut audio_volume = config.audio_volume;
     let mut glass_intensity = config.glass_intensity;
 
-    let mut emulator_state = EmulatorState::Menu(MenuState::new());
+    let mut initial_menu = MenuState::new();
+    initial_menu.refresh_vault_count(&config);
+    let mut emulator_state = EmulatorState::Menu(initial_menu);
 
     let mut game_bus: Option<Bus> = None;
     let mut game_cpu: Option<Cpu> = None;
@@ -9362,7 +9572,9 @@ fn main() {
     let mut menu_framebuffer = vec![0u32; 256 * 240];
 
     // State machine
-    let mut emulator_state = EmulatorState::Menu(MenuState::new());
+    let mut initial_menu = MenuState::new();
+    initial_menu.refresh_vault_count(&config);
+    let mut emulator_state = EmulatorState::Menu(initial_menu);
     let mut pending_menu_load: Option<MenuAction> = None;
     let mut game_bus: Option<Bus> = None;
     let mut game_cpu: Option<Cpu> = None;
@@ -9443,7 +9655,9 @@ fn main() {
         } else {
             let lib_dir = default_rom_library_dir();
             let mut effective_path =
-                auto_ingest_rom_for_open(Path::new(rom_path), &mut config, &lib_dir)
+                auto_ingest_rom_or_pack_for_open(Path::new(rom_path), &mut config, &lib_dir)
+                    .ok()
+                    .and_then(|paths| paths.into_iter().next())
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_else(|| rom_path.clone());
             match read_rom_bytes(Path::new(&effective_path)) {
@@ -9780,6 +9994,8 @@ fn main() {
                     menu.cursor_timer = 0;
                     menu.cursor_visible = !menu.cursor_visible;
                 }
+                menu.tick_home_status();
+                menu.is_scanning = discovery_worker.is_scanning();
 
                 let saves_dir = save_state_dir();
                 if discovery_worker.poll_watched_changes(&config) {
@@ -9789,9 +10005,12 @@ fn main() {
                     }
                     if config.auto_discover_roms {
                         discovery_worker.trigger_scan(&config);
+                        menu.is_scanning = discovery_worker.is_scanning();
                     }
                 }
                 if let Some(summary) = discovery_worker.poll_completed() {
+                    menu.is_scanning = false;
+                    menu.refresh_vault_count(&config);
                     refresh_valid_lists(&config, &mut favorites_valid, &mut recents_valid);
                     if let Some(SubMenu::RomShelf(ref mut shelf)) = menu.submenu {
                         shelf.refresh_entries(&config, &romdb, &saves_dir);
@@ -9805,6 +10024,21 @@ fn main() {
                             summary.newly_linked, summary.broken_links
                         ));
                         lib_state.status_timer = 300;
+                    } else if menu.submenu.is_none()
+                        && (summary.newly_linked > 0
+                            || summary.healed_links > 0
+                            || menu
+                                .home_status
+                                .as_deref()
+                                .is_some_and(|s| s.starts_with("SCANNING")))
+                    {
+                        menu.set_home_status(
+                            format!(
+                                "+{} LINKED ({} HEALED)",
+                                summary.newly_linked, summary.healed_links
+                            ),
+                            240,
+                        );
                     }
                 }
                 let mut action: Option<MenuAction> = None;
@@ -9954,14 +10188,21 @@ fn main() {
                             let _ = save_screenshot(&menu_framebuffer);
                         }
                         DesktopMenuAction::ScanRomLibrary => {
-                            if discovery_worker.trigger_scan(&config) {
+                            if discovery_worker.trigger_manual_scan(&config) {
+                                menu.is_scanning = true;
                                 match menu.submenu {
                                     Some(SubMenu::RomShelf(ref mut shelf)) => {
-                                        shelf.set_status("SCANNING ROMS...".to_string());
+                                        shelf.set_status("SCANNING .NES & .ZIP...".to_string());
                                     }
                                     Some(SubMenu::RomLibrary(ref mut st)) => {
                                         st.status_message = Some("SCANNING...".to_string());
                                         st.status_timer = 180;
+                                    }
+                                    None => {
+                                        menu.set_home_status(
+                                            "SCANNING .NES & .ZIP...".to_string(),
+                                            180,
+                                        );
                                     }
                                     _ => {}
                                 }
@@ -10384,6 +10625,7 @@ fn main() {
                             );
                         }
 
+                        let mut pending_submenu: Option<SubMenu> = None;
                         let count = browser.entries.len();
                         if count > 0 {
                             if input.up && browser.selected > 0 {
@@ -10466,30 +10708,45 @@ fn main() {
                                     menu.cursor_timer = 0;
                                     menu.cursor_visible = true;
                                 } else {
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Confirm,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                    let lib_dir = default_rom_library_dir();
-                                    let effective = if let Some(linked) =
-                                        auto_ingest_rom_for_open(&entry_path, &mut config, &lib_dir)
-                                    {
-                                        save_config(&config);
-                                        refresh_valid_lists(
-                                            &config,
-                                            &mut favorites_valid,
-                                            &mut recents_valid,
-                                        );
-                                        linked
-                                    } else {
-                                        entry_path
-                                    };
-                                    action = Some(MenuAction::LoadRom {
-                                        path: effective.to_string_lossy().to_string(),
-                                        resume_slot: None,
-                                    });
+                                    match confirm_file_browser_file_entry(
+                                        browser,
+                                        entry_path,
+                                        &mut config,
+                                        None,
+                                        true,
+                                        &mut favorites_valid,
+                                        &mut recents_valid,
+                                        &romdb,
+                                        &saves_dir,
+                                    ) {
+                                        SubMenuStepResult::Action(act) => {
+                                            play_menu_sound(
+                                                &mut producer,
+                                                MenuSound::Confirm,
+                                                actual_sample_rate,
+                                                audio_volume as f32 / 100.0,
+                                            );
+                                            action = Some(act);
+                                        }
+                                        SubMenuStepResult::ToSubMenu(sub) => {
+                                            play_menu_sound(
+                                                &mut producer,
+                                                MenuSound::Confirm,
+                                                actual_sample_rate,
+                                                audio_volume as f32 / 100.0,
+                                            );
+                                            pending_submenu = Some(sub);
+                                        }
+                                        SubMenuStepResult::ToHome | SubMenuStepResult::Stay => {
+                                            play_menu_sound(
+                                                &mut producer,
+                                                MenuSound::Error,
+                                                actual_sample_rate,
+                                                audio_volume as f32 / 100.0,
+                                            );
+                                        }
+                                    }
+                                    menu.vault_rom_count = count_user_library_roms(&config);
                                 }
                             }
                             if input.favorite {
@@ -10583,6 +10840,13 @@ fn main() {
                                 menu.transition_timer = 6;
                                 menu.transition_out = false;
                             }
+                        }
+                        if let Some(sub) = pending_submenu {
+                            menu.submenu = Some(sub);
+                            menu.cursor_timer = 0;
+                            menu.cursor_visible = true;
+                            menu.transition_timer = 6;
+                            menu.transition_out = false;
                         }
                     }
                     Some(SubMenu::InputSettings(ref mut state)) => {
@@ -11836,8 +12100,8 @@ fn main() {
                                 break;
                             }
                             DesktopMenuAction::ScanRomLibrary => {
-                                if discovery_worker.trigger_scan(&config) {
-                                    overlay_message = Some("SCANNING ROMS...".to_string());
+                                if discovery_worker.trigger_manual_scan(&config) {
+                                    overlay_message = Some("SCANNING .NES & .ZIP...".to_string());
                                 } else {
                                     overlay_message = Some("SCAN IN PROGRESS".to_string());
                                 }
@@ -11873,7 +12137,7 @@ fn main() {
                     }
                 }
 
-                if let Some(menu_state) = exit_game_for_menu {
+                if let Some(mut menu_state) = exit_game_for_menu {
                     let _ = eject_game_to_metaos(
                         &mut game_bus,
                         &mut game_cpu,
@@ -11891,6 +12155,7 @@ fn main() {
                         &mut current_rom_path,
                         true,
                     );
+                    menu_state.refresh_vault_count(&config);
                     emulator_state = EmulatorState::Menu(menu_state);
                     window_title = version_banner();
                     window.set_title(&window_title);
@@ -13705,7 +13970,9 @@ fn main() {
                         .update_with_buffer(&composite_buffer, WINDOW_WIDTH, WINDOW_HEIGHT)
                         .expect("Failed to update window");
                 } else {
-                    next_state = Some(EmulatorState::Menu(MenuState::new()));
+                    let mut m = MenuState::new();
+                    m.refresh_vault_count(&config);
+                    next_state = Some(EmulatorState::Menu(m));
                     window_title = version_banner();
                     window.set_title(&window_title);
                 }
@@ -15784,6 +16051,7 @@ mod tests {
                     broken,
                 },
                 is_broken_link: broken,
+                is_zip: false,
                 existing_slots: vec![1, 2],
                 mapper: Some(4),
                 mirroring: Some("HORIZONTAL".to_string()),
@@ -16139,7 +16407,7 @@ mod tests {
             let empty_cfg = EmulatorConfig::default();
             let mut menu = MenuState::new();
             let mut home_fbs = Vec::new();
-            for idx in 0..5 {
+            for idx in 0..6 {
                 menu.selected = idx;
                 render_home_screen(&mut fb, &menu, &empty_cfg, true, &[], &[]);
                 assert_fullscreen_frame_intact(&fb, &format!("HomeEmpty[{idx}]"));
@@ -16150,6 +16418,11 @@ mod tests {
                     assert_ne!(home_fbs[i], home_fbs[j], "HomeEmpty {i} vs {j} identical");
                 }
             }
+            menu.is_scanning = true;
+            render_home_screen(&mut fb, &menu, &empty_cfg, true, &[], &[]);
+            assert_fullscreen_frame_intact(&fb, "HomeScanning");
+            menu.is_scanning = false;
+
             let pop_cfg = EmulatorConfig {
                 favorite_games: vec![
                     "/tmp/SYNTHETIC_VERY_LONG_FAVORITE_CARTRIDGE_TITLE_0123456789ABCDEF.nes"
@@ -16165,12 +16438,14 @@ mod tests {
             assert_fullscreen_frame_intact(&fb, "HomePopulated");
 
             // ROM Shelf
+            let mut zip_entry = make_synthetic_shelf_entry(
+                "SYNTHETIC_LONG_SHELF_CARTRIDGE_ALPHA_FOR_MARQUEE_TEST",
+                "/tmp/cart_alpha.zip",
+                false,
+            );
+            zip_entry.is_zip = true;
             let shelf_entries = vec![
-                make_synthetic_shelf_entry(
-                    "SYNTHETIC_LONG_SHELF_CARTRIDGE_ALPHA_FOR_MARQUEE_TEST",
-                    "/tmp/cart_alpha.nes",
-                    false,
-                ),
+                zip_entry,
                 make_synthetic_shelf_entry(
                     "SYNTHETIC_BROKEN_SYMLINK_CARTRIDGE_ENTRY",
                     "/tmp/cart_broken.nes",
@@ -16233,6 +16508,7 @@ mod tests {
                         is_favorite: true,
                         provenance: prov,
                         is_broken_link: broken,
+                        is_zip: false,
                         mapper: Some(4),
                         mirroring: "FOUR-SCREEN".to_string(),
                         prg_kb: 512,

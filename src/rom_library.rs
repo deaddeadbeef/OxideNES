@@ -174,7 +174,7 @@ fn collect_import_roms_recursive(
             if !should_skip_discovery_dir_name(&name) {
                 subdirs.push(path);
             }
-        } else if !name.starts_with('.') && is_nes_rom(&path) {
+        } else if !name.starts_with('.') && is_nes_or_zip_rom(&path) {
             files.push(path);
         } else if !name.starts_with('.') {
             *skipped_entries += 1;
@@ -262,6 +262,81 @@ pub fn import_rom_folder_to(
             skipped_entries += 1;
             continue;
         };
+        if crate::zip_rom::is_zip_path(&source_path) {
+            let Ok(extracted) = crate::zip_rom::extract_all_valid_zip_nes_roms(&source_path) else {
+                skipped_entries += 1;
+                continue;
+            };
+            if extracted.is_empty() {
+                skipped_entries += 1;
+                continue;
+            }
+            match mode {
+                RomImportMode::Copy => {
+                    for member in extracted {
+                        let target_path = target_dir.join(format!("{}.nes", member.file_stem));
+                        let pointer_path = pointer_path_for_nes_target(&target_path);
+                        if fs::symlink_metadata(&target_path).is_ok()
+                            || fs::symlink_metadata(&pointer_path).is_ok()
+                        {
+                            skipped_existing += 1;
+                            continue;
+                        }
+                        fs::write(&target_path, &member.bytes).map_err(|source| {
+                            RomImportError::Io {
+                                path: target_path.clone(),
+                                source,
+                            }
+                        })?;
+                        imported += 1;
+                    }
+                }
+                RomImportMode::Symlink => {
+                    if extracted.len() == 1 {
+                        let target_path = target_dir.join(file_name);
+                        let pointer_path = pointer_path_for_nes_target(&target_path);
+                        if fs::symlink_metadata(&target_path).is_ok()
+                            || fs::symlink_metadata(&pointer_path).is_ok()
+                        {
+                            skipped_existing += 1;
+                            continue;
+                        }
+                        create_managed_rom_link(&source_path, &target_path).map_err(|source| {
+                            RomImportError::Io {
+                                path: target_path.clone(),
+                                source,
+                            }
+                        })?;
+                        imported += 1;
+                    } else {
+                        for member in extracted {
+                            let target_nes = target_dir.join(format!("{}.nes", member.file_stem));
+                            let target_zip = target_dir.join(format!("{}.zip", member.file_stem));
+                            let pointer_path = pointer_path_for_nes_target(&target_nes);
+                            if fs::symlink_metadata(&target_nes).is_ok()
+                                || fs::symlink_metadata(&target_zip).is_ok()
+                                || fs::symlink_metadata(&pointer_path).is_ok()
+                            {
+                                skipped_existing += 1;
+                                continue;
+                            }
+                            write_pointer_link_spec(
+                                &pointer_path,
+                                &source_path,
+                                Some(&member.entry_name),
+                            )
+                            .map_err(|source| RomImportError::Io {
+                                path: pointer_path.clone(),
+                                source,
+                            })?;
+                            imported += 1;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
         let target_path = target_dir.join(file_name);
         let pointer_path = pointer_path_for_nes_target(&target_path);
         if fs::symlink_metadata(&target_path).is_ok() || fs::symlink_metadata(&pointer_path).is_ok()
@@ -306,11 +381,11 @@ fn canonicalize_path(path: &Path) -> Result<PathBuf, RomImportError> {
     })
 }
 
-fn is_nes_rom(path: &Path) -> bool {
+fn is_nes_or_zip_rom(path: &Path) -> bool {
     path.is_file()
-        && path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("nes"))
+        && path.extension().is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("nes") || extension.eq_ignore_ascii_case("zip")
+        })
 }
 
 #[cfg(windows)]
@@ -340,9 +415,17 @@ pub enum VaultLinkKind {
     PointerFile,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PointerLinkSpec {
+    pub target: PathBuf,
+    pub zip_entry: Option<String>,
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PointerLinkPayload {
     target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    zip_entry: Option<String>,
 }
 
 pub fn is_nes_link_file(path: &Path) -> bool {
@@ -358,33 +441,58 @@ pub fn is_nes_or_link_file(path: &Path) -> bool {
     is_nes_link_file(path)
         || path
             .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("nes"))
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("nes") || ext.eq_ignore_ascii_case("zip"))
 }
 
 pub fn strip_nes_suffix(name: &str) -> &str {
     let lower = name.to_ascii_lowercase();
     if lower.ends_with(NES_LINK_SUFFIX) && name.len() > NES_LINK_SUFFIX.len() {
         &name[..name.len() - NES_LINK_SUFFIX.len()]
-    } else if lower.ends_with(".nes") && name.len() > 4 {
+    } else if (lower.ends_with(".nes") || lower.ends_with(".zip")) && name.len() > 4 {
         &name[..name.len() - 4]
     } else {
         name
     }
 }
 
-pub fn pointer_path_for_nes_target(target_nes_path: &Path) -> PathBuf {
-    if is_nes_link_file(target_nes_path) {
-        return target_nes_path.to_path_buf();
+pub fn pointer_path_for_nes_target(target_path: &Path) -> PathBuf {
+    if is_nes_link_file(target_path) {
+        return target_path.to_path_buf();
     }
-    PathBuf::from(format!("{}.link", target_nes_path.display()))
+    let file_name = target_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if file_name.to_ascii_lowercase().ends_with(".nes") {
+        PathBuf::from(format!("{}.link", target_path.display()))
+    } else {
+        let stem = strip_nes_suffix(&file_name);
+        let clean = if stem.is_empty() { &file_name } else { stem };
+        match target_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => parent.join(format!("{clean}{NES_LINK_SUFFIX}")),
+            None => PathBuf::from(format!("{clean}{NES_LINK_SUFFIX}")),
+        }
+    }
 }
 
 pub fn write_pointer_link_file(pointer_path: &Path, target: &Path) -> io::Result<()> {
+    write_pointer_link_spec(pointer_path, target, None)
+}
+
+pub fn write_pointer_link_spec(
+    pointer_path: &Path,
+    target: &Path,
+    zip_entry: Option<&str>,
+) -> io::Result<()> {
     if let Some(parent) = pointer_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
     let payload = PointerLinkPayload {
         target: target.to_string_lossy().to_string(),
+        zip_entry: zip_entry
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
     };
     let json = serde_json::to_string_pretty(&payload)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -392,21 +500,35 @@ pub fn write_pointer_link_file(pointer_path: &Path, target: &Path) -> io::Result
 }
 
 pub fn read_pointer_link_target(pointer_path: &Path) -> io::Result<PathBuf> {
+    read_pointer_link_spec(pointer_path).map(|spec| spec.target)
+}
+
+pub fn read_pointer_link_spec(pointer_path: &Path) -> io::Result<PointerLinkSpec> {
     let raw = fs::read_to_string(pointer_path)?;
-    let target_str = if let Ok(payload) = serde_json::from_str::<PointerLinkPayload>(&raw) {
-        payload.target
-    } else {
-        raw.lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("empty .nes.link target in {}", pointer_path.display()),
-                )
-            })?
-            .to_string()
-    };
+    let (target_str, zip_entry) =
+        if let Ok(payload) = serde_json::from_str::<PointerLinkPayload>(&raw) {
+            (
+                payload.target,
+                payload
+                    .zip_entry
+                    .map(|z| z.trim().to_string())
+                    .filter(|z| !z.is_empty()),
+            )
+        } else {
+            (
+                raw.lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("empty .nes.link target in {}", pointer_path.display()),
+                        )
+                    })?
+                    .to_string(),
+                None,
+            )
+        };
     if target_str.trim().is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -414,12 +536,16 @@ pub fn read_pointer_link_target(pointer_path: &Path) -> io::Result<PathBuf> {
         ));
     }
     let candidate = PathBuf::from(target_str);
-    if candidate.is_relative() {
+    let target = if candidate.is_relative() {
         if let Some(parent) = pointer_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            return Ok(parent.join(candidate));
+            parent.join(candidate)
+        } else {
+            candidate
         }
-    }
-    Ok(candidate)
+    } else {
+        candidate
+    };
+    Ok(PointerLinkSpec { target, zip_entry })
 }
 
 fn force_pointer_links_enabled() -> bool {
@@ -461,12 +587,16 @@ pub fn create_managed_rom_link(
 }
 
 pub fn resolve_rom_target(path: &Path) -> Option<(PathBuf, bool)> {
+    resolve_rom_link_spec(path).map(|(target, _, broken)| (target, broken))
+}
+
+pub fn resolve_rom_link_spec(path: &Path) -> Option<(PathBuf, Option<String>, bool)> {
     if is_nes_link_file(path) {
-        if let Ok(target) = read_pointer_link_target(path) {
-            let broken = !target.is_file();
-            return Some((target, broken));
+        if let Ok(spec) = read_pointer_link_spec(path) {
+            let broken = !spec.target.is_file();
+            return Some((spec.target, spec.zip_entry, broken));
         }
-        return Some((PathBuf::new(), true));
+        return Some((PathBuf::new(), None, true));
     }
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() {
@@ -480,18 +610,32 @@ pub fn resolve_rom_target(path: &Path) -> Option<(PathBuf, bool)> {
             raw_target
         };
         let broken = !path.is_file();
-        return Some((resolved, broken));
+        return Some((resolved, None, broken));
     }
     None
 }
 
 pub fn read_rom_bytes(path: &Path) -> io::Result<Vec<u8>> {
     if is_nes_link_file(path) {
-        let target = read_pointer_link_target(path)?;
-        fs::read(target)
-    } else {
-        fs::read(path)
+        let spec = read_pointer_link_spec(path)?;
+        if spec.zip_entry.is_some() || crate::zip_rom::is_zip_path(&spec.target) {
+            return crate::zip_rom::read_zip_nes_rom(&spec.target, spec.zip_entry.as_deref())
+                .map(|r| r.bytes);
+        }
+        let bytes = fs::read(&spec.target)?;
+        if crate::zip_rom::has_zip_magic(&bytes) {
+            return crate::zip_rom::read_zip_nes_rom(&spec.target, None).map(|r| r.bytes);
+        }
+        return Ok(bytes);
     }
+    if crate::zip_rom::is_zip_path(path) {
+        return crate::zip_rom::read_zip_nes_rom(path, None).map(|r| r.bytes);
+    }
+    let bytes = fs::read(path)?;
+    if crate::zip_rom::has_zip_magic(&bytes) {
+        return crate::zip_rom::read_zip_nes_rom(path, None).map(|r| r.bytes);
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
