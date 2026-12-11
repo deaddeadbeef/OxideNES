@@ -2,7 +2,14 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "macos"))]
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+static HEADLESS_DIALOG_GUARD: AtomicBool = AtomicBool::new(false);
+
+pub fn set_headless_dialog_guard(enabled: bool) {
+    HEADLESS_DIALOG_GUARD.store(enabled, Ordering::Relaxed);
+}
 
 fn open_queue() -> &'static Mutex<VecDeque<PathBuf>> {
     static QUEUE: OnceLock<Mutex<VecDeque<PathBuf>>> = OnceLock::new();
@@ -50,6 +57,9 @@ pub fn pick_rom_file(initial_dir: Option<&Path>) -> Option<PathBuf> {
     if let Some(mock) = mock_dialog_path("OXIDENES_MOCK_DIALOG_PATH") {
         return Some(mock);
     }
+    if HEADLESS_DIALOG_GUARD.load(Ordering::Relaxed) {
+        return None;
+    }
     pick_rom_file_platform(initial_dir)
 }
 
@@ -59,6 +69,9 @@ pub fn pick_rom_folder(initial_dir: Option<&Path>) -> Option<PathBuf> {
         .or_else(|| mock_dialog_path("OXIDENES_MOCK_DIALOG_PATH"))
     {
         return Some(mock);
+    }
+    if HEADLESS_DIALOG_GUARD.load(Ordering::Relaxed) {
+        return None;
     }
     pick_rom_folder_platform(initial_dir)
 }

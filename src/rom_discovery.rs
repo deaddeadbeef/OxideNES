@@ -8,6 +8,7 @@ use crate::rom_library::{
     VaultLinkKind, NES_LINK_SUFFIX,
 };
 use crate::romdb::RomDatabase;
+use crate::test_game::is_builtin_test_game_path;
 use crate::zip_rom::{
     extract_all_valid_zip_nes_roms, has_zip_magic, is_zip_path, list_zip_nes_members,
     read_zip_nes_rom, MAX_ZIP_ARCHIVE_BYTES,
@@ -24,10 +25,12 @@ use std::time::UNIX_EPOCH;
 
 const INDEX_FILE_NAME: &str = ".library_index.json";
 const LIBRARY_INDEX_VERSION: u32 = 2;
-const MAX_DISCOVERY_DEPTH: usize = 6;
-const MAX_DISCOVERY_FILES: usize = 4000;
-const MAX_CACHE_ENTRIES: usize = 4096;
-const MAX_WATCH_DIRS_PER_POLL: usize = 256;
+const MAX_DISCOVERY_DEPTH: usize = 8;
+const MAX_DISCOVERY_DIRS: usize = 12_000;
+const MAX_DISCOVERY_NES_FILES: usize = 8_000;
+const MAX_DISCOVERY_ZIP_FILES: usize = 4_000;
+const MAX_CACHE_ENTRIES: usize = 16_384;
+const MAX_WATCH_DIRS_PER_POLL: usize = 512;
 const MIN_INES_BYTES: u64 = 32;
 const MAX_INES_BYTES: u64 = 4 * 1024 * 1024;
 const WATCH_POLL_INTERVAL_FRAMES: u32 = 180;
@@ -201,9 +204,69 @@ fn canonical_lossy(path: &Path) -> String {
         .to_string()
 }
 
-fn effective_discovery_roots_with_fallback(
+fn should_skip_volume_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    name.starts_with('.')
+        || name.eq_ignore_ascii_case("Macintosh HD")
+        || name.eq_ignore_ascii_case("Macintosh HD - Data")
+        || name.eq_ignore_ascii_case("Data")
+        || name.eq_ignore_ascii_case("Preboot")
+        || name.eq_ignore_ascii_case("Recovery")
+        || name.eq_ignore_ascii_case("VM")
+        || name.eq_ignore_ascii_case("Update")
+        || name.eq_ignore_ascii_case("System")
+        || lower.starts_with("com.apple.timemachine")
+        || lower.ends_with(".timemachine")
+}
+
+fn collect_external_volume_roots() -> Vec<PathBuf> {
+    let mut mount_bases = Vec::new();
+    if let Some(override_root) = std::env::var_os("OXIDENES_VOLUMES_ROOT") {
+        if override_root.is_empty() {
+            return Vec::new();
+        }
+        mount_bases.push(PathBuf::from(override_root));
+    } else {
+        mount_bases.push(PathBuf::from("/Volumes"));
+        if let Some(user) = std::env::var_os("USER")
+            .or_else(|| std::env::var_os("LOGNAME"))
+            .filter(|v| !v.is_empty())
+        {
+            mount_bases.push(PathBuf::from("/media").join(&user));
+            mount_bases.push(PathBuf::from("/run/media").join(&user));
+        }
+    }
+
+    let mut volumes = Vec::new();
+    for base in mount_bases {
+        let Ok(rd) = fs::read_dir(&base) else {
+            continue;
+        };
+        let mut base_vols = Vec::new();
+        for entry in rd.flatten() {
+            let vol = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if should_skip_volume_name(&name) || !vol.is_dir() {
+                continue;
+            }
+            let Ok(canon) = fs::canonicalize(&vol) else {
+                continue;
+            };
+            if canon == Path::new("/") || vol.join("Backups.backupdb").exists() {
+                continue;
+            }
+            base_vols.push(vol);
+        }
+        base_vols.sort();
+        volumes.extend(base_vols);
+    }
+    volumes
+}
+
+fn effective_discovery_roots_with_options(
     config: &EmulatorConfig,
     include_user_dirs: bool,
+    include_full_home_and_volumes: bool,
 ) -> Vec<PathBuf> {
     let library_dir = default_rom_library_dir();
     let library_canon = fs::canonicalize(&library_dir).unwrap_or_else(|_| library_dir.clone());
@@ -222,6 +285,23 @@ fn effective_discovery_roots_with_fallback(
         }
     }
 
+    for entry in config
+        .favorite_games
+        .iter()
+        .chain(config.recent_games.iter())
+    {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() || is_builtin_test_game_path(trimmed) {
+            continue;
+        }
+        let p = Path::new(trimmed);
+        if !is_path_inside_library(p, &library_dir) && p.is_file() {
+            if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
+                candidates.push(parent.to_path_buf());
+            }
+        }
+    }
+
     if let Some(env_roots) = std::env::var_os("OXIDENES_DISCOVERY_ROOTS").filter(|v| !v.is_empty())
     {
         for p in std::env::split_paths(&env_roots) {
@@ -231,19 +311,78 @@ fn effective_discovery_roots_with_fallback(
         }
     } else if include_user_dirs {
         let home = home_dir();
-        candidates.push(home.join("Downloads"));
-        candidates.push(home.join("Desktop"));
-        candidates.push(home.join("Documents"));
+        // Priority Group A: high-probability ROM, download, cloud, & sibling emulator folders
         candidates.push(home.join("ROMs"));
         candidates.push(home.join("roms"));
         candidates.push(home.join("NES"));
         candidates.push(home.join("nes"));
-        candidates.push(home.join("Documents").join("ROMs"));
-        candidates.push(home.join("Documents").join("NES"));
+        candidates.push(home.join("Famicom"));
+        candidates.push(home.join("famicom"));
         candidates.push(home.join("Games"));
         candidates.push(home.join("Games").join("NES"));
+        candidates.push(home.join("Emulation"));
+        candidates.push(home.join("Emulation").join("roms"));
         candidates.push(home.join("Emulation").join("roms").join("nes"));
+        candidates.push(home.join("Emulators"));
+        candidates.push(home.join("RetroArch"));
         candidates.push(home.join("RetroArch").join("downloads"));
+        candidates.push(home.join("Downloads"));
+        candidates.push(home.join("Desktop"));
+        candidates.push(home.join("Documents"));
+        candidates.push(home.join("Documents").join("ROMs"));
+        candidates.push(home.join("Documents").join("NES"));
+        candidates.push(home.join("Dropbox"));
+        candidates.push(home.join("Google Drive"));
+        candidates.push(home.join("OneDrive"));
+        candidates.push(home.join("Library").join("CloudStorage"));
+        candidates.push(
+            home.join("Library")
+                .join("Mobile Documents")
+                .join("com~apple~CloudDocs"),
+        );
+        candidates.push(
+            home.join("Library")
+                .join("Application Support")
+                .join("OpenEmu")
+                .join("Game Library")
+                .join("roms"),
+        );
+        candidates.push(
+            home.join("Library")
+                .join("Application Support")
+                .join("RetroArch")
+                .join("downloads"),
+        );
+        candidates.push(
+            home.join("Library")
+                .join("Application Support")
+                .join("RetroArch")
+                .join("roms"),
+        );
+        candidates.push(
+            home.join(".local")
+                .join("share")
+                .join("RetroArch")
+                .join("downloads"),
+        );
+        candidates.push(
+            home.join(".var")
+                .join("app")
+                .join("org.libretro.RetroArch")
+                .join("config")
+                .join("retroarch")
+                .join("downloads"),
+        );
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            candidates.push(PathBuf::from(appdata).join("RetroArch").join("downloads"));
+        }
+
+        if include_full_home_and_volumes {
+            // Priority Group B: full $HOME sweep
+            candidates.push(home);
+            // Priority Group C: mounted external / removable drives
+            candidates.extend(collect_external_volume_roots());
+        }
     }
 
     let mut out = Vec::new();
@@ -262,21 +401,30 @@ fn effective_discovery_roots_with_fallback(
 }
 
 pub fn effective_discovery_roots(config: &EmulatorConfig) -> Vec<PathBuf> {
-    effective_discovery_roots_with_fallback(config, config.auto_discover_roms)
+    effective_discovery_roots_with_options(
+        config,
+        config.auto_discover_roms,
+        config.auto_discover_roms,
+    )
 }
 
 pub fn effective_manual_discovery_roots(config: &EmulatorConfig) -> Vec<PathBuf> {
-    effective_discovery_roots_with_fallback(config, true)
+    effective_discovery_roots_with_options(config, true, true)
+}
+
+pub fn effective_watch_roots(config: &EmulatorConfig) -> Vec<PathBuf> {
+    effective_discovery_roots_with_options(config, config.auto_discover_roms, false)
 }
 
 pub fn count_user_library_roms(config: &EmulatorConfig) -> usize {
     let mut seen_names: HashSet<String> = HashSet::new();
     let library_dir = default_rom_library_dir();
+    let library_canon = fs::canonicalize(&library_dir).unwrap_or_else(|_| library_dir.clone());
     if let Ok(rd) = fs::read_dir(&library_dir) {
         for entry in rd.flatten() {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') || !is_nes_or_link_file(&path) {
+            if name.starts_with('.') || !is_nes_or_link_file(&path) || is_entry_broken_link(&path) {
                 continue;
             }
             seen_names.insert(strip_nes_suffix(&name).to_ascii_lowercase());
@@ -284,12 +432,21 @@ pub fn count_user_library_roms(config: &EmulatorConfig) -> usize {
     }
     if let Some(ref rom_dir) = config.rom_directory {
         let p = Path::new(rom_dir);
-        if p.is_dir() {
+        let p_canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        if p.is_dir() && p_canon != library_canon {
             if let Ok(rd) = fs::read_dir(p) {
                 for entry in rd.flatten() {
                     let path = entry.path();
                     let name = entry.file_name().to_string_lossy().to_string();
-                    if name.starts_with('.') || !is_nes_or_link_file(&path) {
+                    if name.starts_with('.')
+                        || !is_nes_or_link_file(&path)
+                        || is_entry_broken_link(&path)
+                    {
+                        continue;
+                    }
+                    if is_zip_path(&path)
+                        && !list_zip_nes_members(&path).is_ok_and(|m| !m.is_empty())
+                    {
                         continue;
                     }
                     seen_names.insert(strip_nes_suffix(&name).to_ascii_lowercase());
@@ -471,6 +628,25 @@ fn inspect_rom_cached_with_stats(
                 Ok(extracted) => extracted.bytes,
                 Err(_) => return None,
             }
+        } else if parse_ines_header(&hdr).is_none() {
+            cache.insert(
+                key,
+                CachedRomMetadata {
+                    size_bytes,
+                    modified_secs,
+                    modified_nanos,
+                    valid_ines: false,
+                    crc32_hex: None,
+                    mapper: None,
+                    mirroring: String::new(),
+                    has_battery: false,
+                    prg_kb: 0,
+                    chr_kb: 0,
+                    zip_members: Vec::new(),
+                },
+            );
+            *cache_dirty = true;
+            return None;
         } else {
             let mut bytes = Vec::with_capacity(size_bytes as usize);
             bytes.extend_from_slice(&hdr);
@@ -544,56 +720,103 @@ fn read_vault_entry_crc(path: &Path) -> Option<String> {
     Some(format!("{crc:08X}"))
 }
 
-fn collect_source_nes_recursive(
-    dir: &Path,
-    depth: usize,
-    library_canon: &Path,
-    visited_dirs: &mut HashSet<PathBuf>,
-    found: &mut Vec<PathBuf>,
-) {
-    if depth > MAX_DISCOVERY_DEPTH || found.len() >= MAX_DISCOVERY_FILES || !dir.is_dir() {
-        return;
-    }
-    let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    if canon == library_canon || !visited_dirs.insert(canon) {
-        return;
-    }
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut subdirs = Vec::new();
-    let mut files = Vec::new();
-    for entry in rd.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        if should_skip_discovery_dir_name(&name) {
+fn collect_source_candidates_bfs(roots: &[PathBuf], library_canon: &Path) -> Vec<PathBuf> {
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    visited_dirs.insert(library_canon.to_path_buf());
+
+    let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+    for root in roots {
+        if !root.is_dir() {
             continue;
         }
-        if path.is_dir() {
-            subdirs.push(path);
-        } else if path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("nes") || ext.eq_ignore_ascii_case("zip"))
-        {
-            files.push(path);
+        let canon = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        if visited_dirs.insert(canon) {
+            queue.push_back((root.clone(), 0));
         }
     }
-    files.sort();
-    subdirs.sort();
-    for file in files {
-        if found.len() >= MAX_DISCOVERY_FILES {
+
+    let mut dirs_scanned = 0usize;
+    let mut nes_files: Vec<PathBuf> = Vec::new();
+    let mut zip_files: Vec<PathBuf> = Vec::new();
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        if dirs_scanned >= MAX_DISCOVERY_DIRS
+            || (nes_files.len() >= MAX_DISCOVERY_NES_FILES
+                && zip_files.len() >= MAX_DISCOVERY_ZIP_FILES)
+        {
             break;
         }
-        found.push(file);
-    }
-    if depth < MAX_DISCOVERY_DEPTH {
-        for sub in subdirs {
-            if found.len() >= MAX_DISCOVERY_FILES {
+        if depth > MAX_DISCOVERY_DEPTH {
+            continue;
+        }
+        dirs_scanned += 1;
+
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+
+        let mut subdirs = Vec::new();
+        let mut dir_nes = Vec::new();
+        let mut dir_zips = Vec::new();
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            let (is_dir, is_file) = match entry.file_type() {
+                Ok(ft) if ft.is_symlink() => (path.is_dir(), path.is_file()),
+                Ok(ft) => (ft.is_dir(), ft.is_file()),
+                Err(_) => (path.is_dir(), path.is_file()),
+            };
+            if is_dir {
+                if !should_skip_discovery_dir_name(&name) {
+                    subdirs.push(path);
+                }
+            } else if is_file {
+                if path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("nes"))
+                {
+                    dir_nes.push(path);
+                } else if path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+                {
+                    dir_zips.push(path);
+                }
+            }
+        }
+
+        dir_nes.sort();
+        dir_zips.sort();
+        subdirs.sort();
+
+        for file in dir_nes {
+            if nes_files.len() >= MAX_DISCOVERY_NES_FILES {
                 break;
             }
-            collect_source_nes_recursive(&sub, depth + 1, library_canon, visited_dirs, found);
+            nes_files.push(file);
+        }
+        for file in dir_zips {
+            if zip_files.len() >= MAX_DISCOVERY_ZIP_FILES {
+                break;
+            }
+            zip_files.push(file);
+        }
+
+        if depth < MAX_DISCOVERY_DEPTH {
+            for sub in subdirs {
+                let canon = fs::canonicalize(&sub).unwrap_or_else(|_| sub.clone());
+                if visited_dirs.insert(canon) {
+                    queue.push_back((sub, depth + 1));
+                }
+            }
         }
     }
+
+    nes_files.extend(zip_files);
+    nes_files
 }
 
 fn target_slot_occupied(library_dir: &Path, entry_name: &str) -> bool {
@@ -1100,11 +1323,7 @@ pub fn run_discovery_scan(
     }
 
     // Phase 2: Crawl configured roots for valid iNES ROM files (.nes & .zip archives)
-    let mut visited_dirs = HashSet::new();
-    let mut candidates = Vec::new();
-    for root in roots {
-        collect_source_nes_recursive(root, 0, &library_canon, &mut visited_dirs, &mut candidates);
-    }
+    let candidates = collect_source_candidates_bfs(roots, &library_canon);
     summary.scanned_files = candidates.len();
 
     let mut by_crc: BTreeMap<String, Vec<RomSourceCandidate>> = BTreeMap::new();
@@ -2022,7 +2241,7 @@ impl DiscoveryWorker {
 
     fn build_watch_targets(config: &EmulatorConfig, library_dir: &Path) -> Vec<PathBuf> {
         let mut targets = if config.auto_discover_roms {
-            effective_discovery_roots(config)
+            effective_watch_roots(config)
         } else {
             Vec::new()
         };

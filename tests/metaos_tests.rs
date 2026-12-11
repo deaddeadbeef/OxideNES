@@ -438,7 +438,7 @@ fn metaos_mock_native_open_dialog_loads_rom_via_menu_open_and_home_item() {
     assert_eq!(open_report.final_ui_state, "game");
     assert_eq!(open_report.watched_memory.get("0x0010"), Some(&0x7E));
 
-    // 2. Trigger via Home action item "OPEN ROM FILE..." (2 downs + Enter on fresh config)
+    // 2. Trigger via Home action item "ADD EXTRA ROM..." (3 downs + Enter on fresh config)
     let fresh_config = root.join("config2.json");
     write_test_config(&fresh_config, None);
     let item_report_path = root.join("item_report.json");
@@ -451,14 +451,14 @@ fn metaos_mock_native_open_dialog_loads_rom_via_menu_open_and_home_item() {
             "--frames",
             "16",
             "--input-script",
-            "wait:2; tap:menu:down; tap:menu:down; tap:menu:enter; wait:5",
+            "wait:2; tap:menu:down; tap:menu:down; tap:menu:down; tap:menu:enter; wait:5",
             "--watch-ram",
             "0x0010",
             "--report-json",
         ])
         .arg(&item_report_path)
         .output()
-        .expect("open ROM via Home OPEN ROM FILE item");
+        .expect("open ROM via Home ADD EXTRA ROM item");
     assert!(
         item_out.status.success(),
         "Home OPEN ROM FILE failed: stderr={}",
@@ -708,8 +708,8 @@ fn headless_launches_zip_rom_and_home_scan_links_zip_into_shelf() {
     assert_eq!(direct_report.final_ui_state, "game");
     assert_eq!(direct_report.watched_memory.get("0x0010"), Some(&0x5A));
 
-    // Part B: On fresh config with auto-discovery off and empty vault, selecting the 6th Home action
-    // (`SCAN & LINK ROMS`, 5x Down + Enter) discovers `.zip` files and opens `ROM Shelf`.
+    // Part B: On fresh config with auto-discovery off and empty vault, selecting the 3rd Home action
+    // (`SCAN ALL ROMS`, 2x Down + Enter) discovers `.zip` files and opens `ROM LIBRARY`.
     let scan_vault = root.join("scan_vault");
     fs::create_dir_all(&scan_vault).unwrap();
     let cfg_path = root.join("scan_cfg.json");
@@ -731,15 +731,15 @@ fn headless_launches_zip_rom_and_home_scan_links_zip_into_shelf() {
             "--frames",
             "16",
             "--input-script",
-            "wait:2; tap:menu:down; tap:menu:down; tap:menu:down; tap:menu:down; tap:menu:down; tap:menu:enter; wait:2",
+            "wait:2; tap:menu:down; tap:menu:down; tap:menu:enter; wait:2",
             "--report-json",
         ])
         .arg(&scan_report_path)
         .output()
-        .expect("run Home SCAN & LINK ROMS action");
+        .expect("run Home SCAN ALL ROMS action");
     assert!(
         scan_out.status.success(),
-        "Home SCAN & LINK ROMS failed: stderr={}",
+        "Home SCAN ALL ROMS failed: stderr={}",
         String::from_utf8_lossy(&scan_out.stderr)
     );
     let scan_report: HeadlessRunReport =
@@ -751,13 +751,228 @@ fn headless_launches_zip_rom_and_home_scan_links_zip_into_shelf() {
         .find(|p| fs::symlink_metadata(p).is_ok())
         .unwrap_or_else(|| {
             panic!(
-                "Home SCAN & LINK ROMS should link zip_quest.zip into vault {}",
+                "Home SCAN ALL ROMS should link zip_quest.zip into vault {}",
                 scan_vault.display()
             )
         });
     assert_eq!(
         oxidenes::rom_library::read_rom_bytes(&linked_entry).unwrap(),
         single_rom
+    );
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn centralized_rom_library_auto_links_stragglers_shows_origins_filters_by_origin_and_rescans_via_f5(
+) {
+    use oxidenes::metaos::{format_shelf_origin_banner, RomProvenance, ShelfEntry};
+
+    // Part A: Unit validation of origin provenance formatting & origin-path search filtering
+    let linked_nes = ShelfEntry {
+        path: "/vault/alpha.nes".to_string(),
+        display_title: "ALPHA HERO".to_string(),
+        file_name: "alpha.nes".to_string(),
+        source_folder: "NES".to_string(),
+        origin_path: "~/Dropbox/Classic Collection/NES".to_string(),
+        is_builtin: false,
+        is_favorite: false,
+        is_recent: false,
+        provenance: RomProvenance::Symlink {
+            target: PathBuf::from("/home/user/Dropbox/Classic Collection/NES/alpha.nes"),
+            broken: false,
+        },
+        is_broken_link: false,
+        is_zip: false,
+        existing_slots: Vec::new(),
+        mapper: Some(0),
+        mirroring: Some("HORIZONTAL".to_string()),
+        prg_kb: 32,
+        chr_kb: 8,
+        has_battery: false,
+    };
+    let linked_zip = ShelfEntry {
+        path: "/vault/beta.nes.link".to_string(),
+        display_title: "BETA ORB".to_string(),
+        file_name: "beta.nes.link".to_string(),
+        source_folder: "Downloads".to_string(),
+        origin_path: "~/Downloads/retro_bundle_pack.zip".to_string(),
+        is_builtin: false,
+        is_favorite: false,
+        is_recent: false,
+        provenance: RomProvenance::Symlink {
+            target: PathBuf::from("/home/user/Downloads/retro_bundle_pack.zip"),
+            broken: false,
+        },
+        is_broken_link: false,
+        is_zip: true,
+        existing_slots: Vec::new(),
+        mapper: Some(4),
+        mirroring: Some("VERTICAL".to_string()),
+        prg_kb: 128,
+        chr_kb: 128,
+        has_battery: true,
+    };
+    let broken_entry = ShelfEntry {
+        provenance: RomProvenance::Symlink {
+            target: PathBuf::from("/Volumes/USB/alpha.nes"),
+            broken: true,
+        },
+        is_broken_link: true,
+        origin_path: "/Volumes/USB".to_string(),
+        ..linked_nes.clone()
+    };
+
+    let nes_banner = format_shelf_origin_banner(&linked_nes, 26);
+    assert!(nes_banner.starts_with("FROM: "));
+    assert!(nes_banner.chars().count() <= 26);
+    assert!(nes_banner.contains("NES"));
+
+    let zip_banner = format_shelf_origin_banner(&linked_zip, 26);
+    assert!(zip_banner.starts_with("ZIP: "));
+    assert!(zip_banner.chars().count() <= 26);
+    assert!(zip_banner.ends_with(".ZIP"));
+
+    let broken_banner = format_shelf_origin_banner(&broken_entry, 26);
+    assert!(broken_banner.starts_with("BROKEN: "));
+    assert!(broken_banner.chars().count() <= 26);
+
+    let shelf = vec![linked_nes, linked_zip];
+    assert_eq!(filter_shelf_entries(&shelf, "dropbox"), vec![0]);
+    assert_eq!(filter_shelf_entries(&shelf, "retro_bundle"), vec![1]);
+
+    // Part B: Headless E2E — non-ROM zips excluded, origin-path filtering selects vault symlink,
+    // and pressing F5 (`menu:scan`) inside ROM LIBRARY links newly discovered $HOME ROMs and plays them.
+    let root = temp_dir("central-library-f5");
+    let fake_home = root.join("home");
+    let dir_a = root.join("dir_alpha");
+    let dir_b = root.join("dir_bravo");
+    let empty_roots = root.join("empty_roots");
+    let vault = root.join("vault");
+    let saves = root.join("saves");
+    fs::create_dir_all(fake_home.join("custom_stash")).unwrap();
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::create_dir_all(&empty_roots).unwrap();
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&saves).unwrap();
+
+    let alpha_bytes = make_zero_page_marker_rom(1, 0, 0x21);
+    let orb_bytes = make_zero_page_marker_rom(2, 4, 0x32);
+    let delta_bytes = make_zero_page_marker_rom(1, 0, 0x67);
+    fs::write(dir_a.join("alpha_cart.nes"), &alpha_bytes).unwrap();
+    fs::write(
+        dir_b.join("notes_only.zip"),
+        build_test_zip(&[("readme.txt", b"notes", false)]),
+    )
+    .unwrap();
+    fs::write(
+        dir_b.join("bravo_pack.zip"),
+        build_test_zip(&[("orb_bravo.nes", &orb_bytes, true)]),
+    )
+    .unwrap();
+
+    let cfg_path = root.join("cfg.json");
+    let cfg = EmulatorConfig {
+        auto_discover_roms: true,
+        watch_directories: vec![
+            dir_a.to_string_lossy().to_string(),
+            dir_b.to_string_lossy().to_string(),
+        ],
+        ..Default::default()
+    };
+    fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+
+    // Open ROM Library, type "bravo" (origin folder name), quick-play with Right arrow -> boots orb_bravo.nes
+    let r1_path = root.join("origin_filter_play.json");
+    let out1 = Command::new(oxidenes_binary())
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .env("OXIDENES_VOLUMES_ROOT", "")
+        .env("OXIDENES_DISCOVERY_ROOTS", &empty_roots)
+        .env("OXIDENES_LIBRARY_DIR", &vault)
+        .env("OXIDENES_SAVES_DIR", &saves)
+        .args(["--headless", "--headless-menu", "--config"])
+        .arg(&cfg_path)
+        .args([
+            "--frames",
+            "20",
+            "--input-script",
+            "wait:1; tap:menu:down; tap:menu:enter; wait:2; tap:menu:type:bravo; wait:2; tap:menu:right; wait:4",
+            "--watch-ram",
+            "0x0010",
+            "--report-json",
+        ])
+        .arg(&r1_path)
+        .output()
+        .expect("run origin-filter quick-play in ROM Library");
+    assert!(
+        out1.status.success(),
+        "origin-filter quick-play failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let r1: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&r1_path).unwrap()).unwrap();
+    assert_eq!(r1.final_ui_state, "game");
+    assert_eq!(r1.watched_memory.get("0x0010"), Some(&0x32));
+    assert!(
+        !vault.join("notes_only.zip").exists() && !vault.join("notes_only.nes.link").exists(),
+        "non-ROM archive notes_only.zip must never be linked into vault"
+    );
+
+    // Now add delta_found.nes in an unconfigured custom folder under $HOME, open ROM Library,
+    // press F5 (`menu:scan`), filter for "delta", and quick-play it!
+    fs::write(fake_home.join("custom_stash/delta_found.nes"), &delta_bytes).unwrap();
+    let cfg_manual_path = root.join("cfg_manual.json");
+    let cfg_manual = EmulatorConfig {
+        auto_discover_roms: false,
+        ..Default::default()
+    };
+    fs::write(
+        &cfg_manual_path,
+        serde_json::to_string_pretty(&cfg_manual).unwrap(),
+    )
+    .unwrap();
+
+    let r2_path = root.join("f5_scan_play.json");
+    let out2 = Command::new(oxidenes_binary())
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .env("OXIDENES_VOLUMES_ROOT", "")
+        .env_remove("OXIDENES_DISCOVERY_ROOTS")
+        .env("OXIDENES_LIBRARY_DIR", &vault)
+        .env("OXIDENES_SAVES_DIR", &saves)
+        .args(["--headless", "--headless-menu", "--config"])
+        .arg(&cfg_manual_path)
+        .args([
+            "--frames",
+            "22",
+            "--input-script",
+            "wait:1; tap:menu:down; tap:menu:enter; wait:1; tap:menu:scan; wait:2; tap:menu:type:delta; wait:2; tap:menu:right; wait:4",
+            "--watch-ram",
+            "0x0010",
+            "--report-json",
+        ])
+        .arg(&r2_path)
+        .output()
+        .expect("run F5 scan inside ROM Library");
+    assert!(
+        out2.status.success(),
+        "F5 scan inside ROM Library failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let r2: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&r2_path).unwrap()).unwrap();
+    assert_eq!(r2.final_ui_state, "game");
+    assert_eq!(r2.watched_memory.get("0x0010"), Some(&0x67));
+    let delta_vault = ["delta_found.nes", "delta_found.nes.link"]
+        .into_iter()
+        .map(|n| vault.join(n))
+        .find(|p| fs::symlink_metadata(p).is_ok())
+        .expect("F5 scan inside ROM Library should symlink delta_found.nes into central vault");
+    assert_eq!(
+        oxidenes::rom_library::read_rom_bytes(&delta_vault).unwrap(),
+        delta_bytes
     );
 
     let _ = fs::remove_dir_all(root);
