@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.3.55] - 2026-12-10
+
+### Added
+- Full `.zip` ROM archive support (`src/zip_rom.rs`, Stored and Deflate decompression, CRC32 and `NES\x1A` iNES validation, and `__MACOSX`/`._*` filtering) across CLI launches, window drag-and-drop, native open dialogs, `Info.plist`, `Browse & Link`, background discovery, `.library_index.json` v2 caching, single-ROM `.zip` symlinks, multi-ROM pack `.nes.link` `zip_entry` pointers, vault consolidation, per-member unlinking/dismissal, and moved-`.zip` self-healing.
+- First-class `SCAN & LINK ROMS [ZIP]` launcher action on MetaOS Home, live `[N]` / `[SCAN]` vault badges, `[Z]` shelf archive badges, `zip` / `is:zip` / `archive` search tokens, `SRC: ZIP LINK` / `SRC: ZIP ARCHIVE` Cartridge Inspector labels, and empty-vault onboarding guidance.
+
+### Changed
+- Redesigned the procedural application icon into an anti-aliased 3D-sculpted 1990s Curved CRT TV squircle across macOS (`OxideNES.icns` in `scripts/build_macos_bundle.py`), Windows (`.ico` in `build.rs` across `[16, 32, 48, 64, 256]`), and runtime macOS Dock loading (`macos/oxidenes_macos.m`).
+- Enabled fresh-config user ROM auto-discovery (`auto_discover_default_applied`) while keeping hermetic `load_config_from_path` test behavior intact.
+
 ## [0.3.54] - 2026-12-10
 
 ### Added
