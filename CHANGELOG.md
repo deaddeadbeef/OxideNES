@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.3.56] - 2026-12-11
+
+### Added
+- **One-Scan-Covers-All Discovery**: Multi-root priority BFS crawler (`collect_source_candidates_bfs` in `src/rom_discovery.rs`) across high-priority ROM/download/cloud/sibling-emulator folders, the full `$HOME` tree, configured/watched folders, and mounted external volumes (`/Volumes`, `/media`, `/run/media`), paired with separate `.nes`/`.zip` quotas, expanded non-ROM bundle/dev/backup skip filters, and 16-byte fast-fail header checks.
+- **Centralized `ROM LIBRARY`**: Auto-symlinks discovered and unlinked straggler ROMs into `~/.nes-emulator/roms`, excludes non-ROM `.zip` archives, displays a live origin provenance banner (`FROM: ~/...`, `ZIP: ~/...`, `BROKEN: ...`) with origin-path search filtering, and adds inline `[SCAN]` (`F5`) and `[ADD]` (`Ctrl/Cmd+O`) controls.
+- Headless native dialog suppression (`set_headless_dialog_guard`), `HeadlessMenuEvent::Scan`, and combined file/folder manual picking on macOS (`macos/oxidenes_macos.m`).
+
+### Changed
+- Streamlined MetaOS Home into a 5-item library-first launcher (`ROM LIBRARY`, `SCAN ALL ROMS`, optional `ADD EXTRA ROM...`), disambiguated `Settings > VAULT & SYNC`, shortened symlink targets in Cartridge Inspector (`shorten_home_path`), kept background directory polling lightweight via `effective_watch_roots`, and always watched/scanned explicitly picked or dropped folders.
+
 ## [0.3.55] - 2026-12-10
 
 ### Added
