@@ -52,6 +52,7 @@ pub enum HeadlessMenuEvent {
     OpenDialog,
     Pause,
     Eject,
+    Scan,
     TypeText(String),
 }
 
@@ -246,6 +247,7 @@ fn parse_actions(actions_raw: &str) -> Result<HeadlessFrameInput, String> {
                 "open" | "opendialog" => HeadlessMenuEvent::OpenDialog,
                 "pause" => HeadlessMenuEvent::Pause,
                 "eject" | "close" => HeadlessMenuEvent::Eject,
+                "scan" | "f5" => HeadlessMenuEvent::Scan,
                 other => return Err(format!("unknown menu action 'menu:{other}'")),
             };
             input.menu_events.push(ev);
@@ -536,7 +538,8 @@ mod tests {
         );
 
         let pause_eject =
-            HeadlessInputScript::parse("0:menu:pause; 2:menu:eject; 4:menu:link").unwrap();
+            HeadlessInputScript::parse("0:menu:pause; 2:menu:eject; 4:menu:link; 6:menu:scan")
+                .unwrap();
         assert_eq!(
             pause_eject.frame_input(0).menu_events,
             vec![HeadlessMenuEvent::Pause]
@@ -548,6 +551,10 @@ mod tests {
         assert_eq!(
             pause_eject.frame_input(4).menu_events,
             vec![HeadlessMenuEvent::Link]
+        );
+        assert_eq!(
+            pause_eject.frame_input(6).menu_events,
+            vec![HeadlessMenuEvent::Scan]
         );
     }
 

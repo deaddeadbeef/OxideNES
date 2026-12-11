@@ -328,27 +328,28 @@ void oxidenes_macos_init_after_window(const char *version_utf8) {
         NSMenuItem *fileMenuItem = [[[NSMenuItem alloc] init] autorelease];
         NSMenu *fileMenu = [[[NSMenu alloc] initWithTitle:@"File"] autorelease];
         [fileMenu addItem:make_action_item(
-            @"Open ROM (.nes / .zip)…", @"o", NSEventModifierFlagCommand, OXIDE_ACTION_OPEN_ROM)];
+            @"ROM Library", @"l", NSEventModifierFlagCommand, OXIDE_ACTION_OPEN_ROM_SHELF)];
+        [fileMenu addItem:make_action_item(
+            @"Scan All ROMs (.nes / .zip)",
+            @"R",
+            (NSEventModifierFlagCommand | NSEventModifierFlagShift),
+            OXIDE_ACTION_SCAN_LIBRARY)];
+        [fileMenu addItem:[NSMenuItem separatorItem]];
+        [fileMenu addItem:make_action_item(
+            @"Add Extra ROM or Folder…", @"o", NSEventModifierFlagCommand, OXIDE_ACTION_OPEN_ROM)];
         [fileMenu addItem:make_action_item(
             @"Link / Watch ROM Folder…",
             @"O",
             (NSEventModifierFlagCommand | NSEventModifierFlagShift),
             OXIDE_ACTION_OPEN_FOLDER)];
-        [fileMenu addItem:[NSMenuItem separatorItem]];
         [fileMenu addItem:make_action_item(
-            @"Play OXIDE RUNNER", @"t", NSEventModifierFlagCommand, OXIDE_ACTION_PLAY_OXIDE_RUNNER)];
-        [fileMenu addItem:make_action_item(
-            @"ROM Shelf / Search", @"l", NSEventModifierFlagCommand, OXIDE_ACTION_OPEN_ROM_SHELF)];
-        [fileMenu addItem:make_action_item(
-            @"Scan & Link ROMs (.nes / .zip)",
-            @"R",
-            (NSEventModifierFlagCommand | NSEventModifierFlagShift),
-            OXIDE_ACTION_SCAN_LIBRARY)];
-        [fileMenu addItem:make_action_item(
-            @"Show ROM Library Folder",
+            @"Show ROM Vault in Finder",
             @"L",
             (NSEventModifierFlagCommand | NSEventModifierFlagShift),
             OXIDE_ACTION_REVEAL_LIBRARY)];
+        [fileMenu addItem:[NSMenuItem separatorItem]];
+        [fileMenu addItem:make_action_item(
+            @"Play OXIDE RUNNER", @"t", NSEventModifierFlagCommand, OXIDE_ACTION_PLAY_OXIDE_RUNNER)];
         [fileMenu addItem:[NSMenuItem separatorItem]];
         [fileMenu addItem:make_action_item(
             @"Close ROM to MetaOS", @"w", NSEventModifierFlagCommand, OXIDE_ACTION_CLOSE_TO_METAOS)];
@@ -472,10 +473,10 @@ bool oxidenes_macos_pick_rom_file(const char *initial_dir_utf8, char *out_buf, s
     }
     @autoreleasepool {
         NSOpenPanel *panel = [NSOpenPanel openPanel];
-        [panel setTitle:@"Open NES ROM (.nes / .zip)"];
-        [panel setPrompt:@"Open"];
+        [panel setTitle:@"Add NES ROM or Folder (.nes / .zip)"];
+        [panel setPrompt:@"Open / Link"];
         [panel setCanChooseFiles:YES];
-        [panel setCanChooseDirectories:NO];
+        [panel setCanChooseDirectories:YES];
         [panel setAllowsMultipleSelection:NO];
         [panel setAllowedFileTypes:@[ @"nes", @"NES", @"zip", @"ZIP" ]];
         if (initial_dir_utf8 && initial_dir_utf8[0] != '\0') {

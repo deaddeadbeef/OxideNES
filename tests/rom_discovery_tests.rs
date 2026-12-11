@@ -914,3 +914,150 @@ fn auto_ingest_rom_or_pack_expands_zip_and_manual_roots_respect_config_when_auto
 
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn one_scan_covers_entire_home_tree_sibling_emulators_external_volumes_and_skips_non_rom_zips() {
+    let root = temp_dir("one-scan-covers-all");
+    let fake_home = root.join("home");
+    let fake_volumes = root.join("volumes");
+    let vault = root.join("vault");
+    let cfg_path = root.join("config.json");
+    fs::create_dir_all(&vault).unwrap();
+
+    // 1. Scattered valid ROMs across $HOME, Downloads (with 50 non-ROM zips), OpenEmu, CloudStorage, & external USB
+    let custom_dir = fake_home.join("my_retro_stash").join("deep").join("tier2");
+    let downloads_dir = fake_home.join("Downloads");
+    let openemu_dir = fake_home
+        .join("Library")
+        .join("Application Support")
+        .join("OpenEmu")
+        .join("Game Library")
+        .join("roms")
+        .join("Retro 8-Bit");
+    let cloud_dir = fake_home
+        .join("Library")
+        .join("CloudStorage")
+        .join("Box-Drive")
+        .join("Games");
+    let usb_dir = fake_volumes.join("USB_STICK").join("classic_roms");
+
+    for d in [
+        &custom_dir,
+        &downloads_dir,
+        &openemu_dir,
+        &cloud_dir,
+        &usb_dir,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let rom_a = make_tagged_rom(0x11);
+    let pack_1 = make_tagged_rom(0x22);
+    let pack_2 = make_tagged_rom(0x33);
+    let rom_c = make_tagged_rom(0x44);
+    let rom_d = make_tagged_rom(0x55);
+    let rom_e = make_tagged_rom(0x66);
+
+    fs::write(custom_dir.join("cart_a.nes"), &rom_a).unwrap();
+    fs::write(
+        downloads_dir.join("pack_b.zip"),
+        build_test_zip(&[
+            ("pack_one.nes", &pack_1, true),
+            ("pack_two.nes", &pack_2, true),
+        ]),
+    )
+    .unwrap();
+    for i in 1..=50 {
+        fs::write(
+            downloads_dir.join(format!("docs_{i:02}.zip")),
+            build_test_zip(&[("readme.txt", b"documentation archive", false)]),
+        )
+        .unwrap();
+    }
+    fs::write(openemu_dir.join("cart_c.nes"), &rom_c).unwrap();
+    fs::write(cloud_dir.join("cart_d.nes"), &rom_d).unwrap();
+    fs::write(usb_dir.join("cart_e.nes"), &rom_e).unwrap();
+
+    // 2. Decoy ROMs inside skipped dirs / Time Machine drive that must NEVER be linked
+    let decoy_dirs = [
+        fake_home.join("Library").join("Caches"),
+        fake_home.join("node_modules").join("pkg"),
+        fake_home.join("MyApp.xcodeproj"),
+        fake_volumes.join("Backups_Drive").join("old"),
+    ];
+    for d in &decoy_dirs {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::create_dir_all(fake_volumes.join("Backups_Drive").join("Backups.backupdb")).unwrap();
+    fs::write(decoy_dirs[0].join("decoy_cache.nes"), make_tagged_rom(0xA1)).unwrap();
+    fs::write(decoy_dirs[1].join("decoy_node.nes"), make_tagged_rom(0xA2)).unwrap();
+    fs::write(decoy_dirs[2].join("decoy_xcode.nes"), make_tagged_rom(0xA3)).unwrap();
+    fs::write(
+        decoy_dirs[3].join("decoy_backup.nes"),
+        make_tagged_rom(0xA4),
+    )
+    .unwrap();
+
+    let cfg = EmulatorConfig::default();
+    fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+
+    let out = Command::new(oxidenes_binary())
+        .args(["--config"])
+        .arg(&cfg_path)
+        .arg("--discover-roms")
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .env("OXIDENES_VOLUMES_ROOT", &fake_volumes)
+        .env("OXIDENES_LIBRARY_DIR", &vault)
+        .env_remove("OXIDENES_DISCOVERY_ROOTS")
+        .output()
+        .expect("run one-scan --discover-roms across whole $HOME + external volume");
+    assert!(
+        out.status.success(),
+        "one-scan --discover-roms failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mut vault_entries: Vec<PathBuf> = fs::read_dir(&vault)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| !n.starts_with('.'))
+        })
+        .collect();
+    vault_entries.sort();
+    assert_eq!(
+        vault_entries.len(),
+        6,
+        "expected exactly 6 valid scattered ROMs symlinked in central vault, got {vault_entries:?}"
+    );
+
+    for (stem, expected) in [
+        ("cart_a", &rom_a),
+        ("pack_one", &pack_1),
+        ("pack_two", &pack_2),
+        ("cart_c", &rom_c),
+        ("cart_d", &rom_d),
+        ("cart_e", &rom_e),
+    ] {
+        let entry = find_vault_entry(&vault, stem);
+        assert_eq!(
+            &read_rom_bytes(&entry).expect("read linked ROM via central vault"),
+            expected,
+            "mismatch for vault entry {stem}"
+        );
+    }
+
+    for decoy in ["decoy_cache", "decoy_node", "decoy_xcode", "decoy_backup"] {
+        assert!(
+            !vault.join(format!("{decoy}.nes")).exists()
+                && !vault.join(format!("{decoy}.nes.link")).exists(),
+            "decoy {decoy} inside skipped directory must not be linked"
+        );
+    }
+
+    let _ = fs::remove_dir_all(root);
+}

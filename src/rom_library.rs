@@ -102,6 +102,7 @@ pub const IMPORT_MAX_DEPTH: usize = 6;
 pub const IMPORT_MAX_FILES: usize = 4000;
 
 pub fn should_skip_discovery_dir_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
     name.starts_with('.')
         || name.eq_ignore_ascii_case("Library")
         || name.eq_ignore_ascii_case("AppData")
@@ -119,7 +120,48 @@ pub fn should_skip_discovery_dir_name(name: &str) -> bool {
         || name.eq_ignore_ascii_case("Movies")
         || name.eq_ignore_ascii_case("Pictures")
         || name.eq_ignore_ascii_case("Photos Library.photoslibrary")
-        || name.to_ascii_lowercase().ends_with(".app")
+        || name.eq_ignore_ascii_case("Pods")
+        || name.eq_ignore_ascii_case("DerivedData")
+        || name.eq_ignore_ascii_case("Carthage")
+        || name.eq_ignore_ascii_case("bower_components")
+        || name.eq_ignore_ascii_case("site-packages")
+        || name.eq_ignore_ascii_case("anaconda3")
+        || name.eq_ignore_ascii_case("miniconda3")
+        || name.eq_ignore_ascii_case("miniforge3")
+        || name.eq_ignore_ascii_case("mambaforge")
+        || name.eq_ignore_ascii_case("VirtualBox VMs")
+        || name.eq_ignore_ascii_case("steamapps")
+        || name.eq_ignore_ascii_case("Backups.backupdb")
+        || name.eq_ignore_ascii_case("cmake-build-debug")
+        || name.eq_ignore_ascii_case("cmake-build-release")
+        || lower.ends_with(".app")
+        || lower.ends_with(".framework")
+        || lower.ends_with(".bundle")
+        || lower.ends_with(".xcodeproj")
+        || lower.ends_with(".xcworkspace")
+        || lower.ends_with(".playground")
+        || lower.ends_with(".photoslibrary")
+        || lower.ends_with(".musiclibrary")
+        || lower.ends_with(".tvlibrary")
+        || lower.ends_with(".imovielibrary")
+        || lower.ends_with(".sparsebundle")
+        || lower.ends_with(".sparseimage")
+        || lower.ends_with(".vmwarevm")
+        || lower.ends_with(".pvm")
+        || lower.ends_with(".timemachine")
+}
+
+pub fn shorten_home_path(path: &Path) -> String {
+    let home = crate::file_browser::home_dir();
+    if let Ok(rel) = path.strip_prefix(&home) {
+        if rel.as_os_str().is_empty() {
+            "~".to_string()
+        } else {
+            format!("~/{}", rel.to_string_lossy().replace('\\', "/"))
+        }
+    } else {
+        path.to_string_lossy().to_string()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -795,5 +837,36 @@ mod tests {
         fs::remove_file(&source).unwrap();
         assert_eq!(resolve_rom_target(&pointer), Some((source, true)));
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn skip_discovery_dir_rules_protect_dev_bundles_without_skipping_rom_folders() {
+        assert!(should_skip_discovery_dir_name("DerivedData"));
+        assert!(should_skip_discovery_dir_name("MyApp.xcodeproj"));
+        assert!(should_skip_discovery_dir_name("Backup.sparsebundle"));
+        assert!(should_skip_discovery_dir_name("steamapps"));
+        assert!(should_skip_discovery_dir_name("Library"));
+        assert!(should_skip_discovery_dir_name(".git"));
+
+        assert!(!should_skip_discovery_dir_name(
+            "Nintendo Entertainment System"
+        ));
+        assert!(!should_skip_discovery_dir_name(
+            "Family Computer Disk System"
+        ));
+        assert!(!should_skip_discovery_dir_name("Emulation"));
+        assert!(!should_skip_discovery_dir_name("ROMs"));
+    }
+
+    #[test]
+    fn shorten_home_path_formats_home_relative_and_external_paths() {
+        let home = crate::file_browser::home_dir();
+        assert_eq!(shorten_home_path(&home), "~");
+        assert_eq!(
+            shorten_home_path(&home.join("Downloads").join("alpha.nes")),
+            "~/Downloads/alpha.nes"
+        );
+        let outside = PathBuf::from("/opt/external_roms/beta.nes");
+        assert_eq!(shorten_home_path(&outside), "/opt/external_roms/beta.nes");
     }
 }

@@ -89,27 +89,27 @@ OxideNES maintains full feature parity across its Windows (Win32 / MSI) and macO
 
 ## First Run & MetaOS Home
 
-OxideNES boots directly to the **MetaOS Home** screen without blocking on a folder setup screen. On Home you will find your pinned **Favorites**, **Recent** cartridges, an empty-vault onboarding guide when no external ROMs are linked yet, and the 6-item launcher block:
+OxideNES boots directly to the **MetaOS Home** screen without blocking on a folder setup screen. Every `.nes` ROM and `.zip` ROM archive discovered anywhere on your system is automatically symlinked into your central **ROM Library** (`~/.nes-emulator/roms`) so one scan covers your whole collection without duplicating files. On Home you will find your pinned **Favorites**, **Recent** cartridges, an empty-library onboarding guide when no ROMs are linked yet, and a clean 5-item launcher block:
 
 - **PLAY OXIDE RUNNER** — Launches the built-in synthetic NES test game immediately (or opens Cartridge Inspector when save states exist).
-- **ROM SHELF / SEARCH** (`[N]` linked count / `[SCAN]` live badge) — Combines the central `~/.nes-emulator/roms` vault and active/watched folders using `.library_index.json` v2 metadata caching. Type letters, digits, `:`, `_`, or `/` (`Backspace` edits) for separator-insensitive fuzzy, acronym, subsequence, and source-folder search ranked by relevance, or structured tokens like `m:4`, `mapper:4`, `mapper 2`, `is:zip`, `zip`, `is:fav`, `has:save`, `has:sram`, `link`, `copy`, or `broken`. Press `Right` to quick-play immediately (attempting instant self-heal on broken links), `Tab` to toggle favorites, and `Del` to unlink a symlinked ROM cleanly while leaving the source `.nes` or `.zip` file untouched. Entries show provenance/slot badges (`[S]` saved, `[Z]` `.zip` archive/pack, `[L]` symlink/pointer, `M#` mapper, `[!LINK]` broken link).
-- **OPEN ROM / .ZIP...** — Opens the OS-native file picker (`Ctrl+O` / `Cmd+O`), falling back to the CRT file browser if cancelled or unavailable. Opening or dropping external `.nes` or `.zip` archives (including multi-ROM packs, which expand to per-game `.nes.link` vault pointers) or folders auto-links them into the vault (deduplicating by CRC32) when Auto-Discover ROMs is active.
-- **BROWSE & LINK `[L]`** — Opens the folder navigator with `Tab` bookmark cycling across Downloads, Home, Documents, Desktop, `~/.nes-emulator/roms`, and your active ROM directory. Press `L` on a `.nes` file, `.zip` archive, or folder inside Browse & Link to link it directly into the vault (clearing any prior dismissal).
-- **SETTINGS** — Audio, video/CRT filters, input remapping, and ROM Library management.
-- **SCAN & LINK ROMS `[ZIP]`** — Triggers an immediate manual scan across configured, watched, Downloads, Desktop, Documents, and user ROM folders (`~/.nes-emulator/roms` vault targets `.nes` and `.zip` files automatically) and opens **ROM Shelf** with live status feedback.
+- **ROM LIBRARY** (`[N]` linked count / `[SCAN]` live badge) — The unified centralized library displaying all symlinked ROMs from everywhere (`~/.nes-emulator/roms` vault plus any unlinked stragglers from active/watched folders, using `.library_index.json` v2 metadata caching and filtering out non-ROM `.zip` archives). Type letters, digits, `:`, `_`, or `/` (`Backspace` edits) for separator-insensitive fuzzy, acronym, subsequence, and origin-path search (e.g., typing `downloads`, `dropbox`, or `openemu`) ranked by relevance, or structured tokens like `m:4`, `mapper:4`, `mapper 2`, `is:zip`, `zip`, `is:fav`, `has:save`, `has:sram`, `link`, `copy`, or `broken`. Press `F5` (or click `[SCAN]` in the header) to rescan all folders without leaving the library, press `Right` to quick-play immediately (attempting instant self-heal on broken links), `Tab` to toggle favorites, and `Del` to unlink a symlinked ROM cleanly while leaving the source `.nes` or `.zip` file untouched. The selected row shows an origin provenance banner (`FROM: ~/...`, `ZIP: ~/...`, `BROKEN: ...`, `VAULT: LOCAL ROM COPY`, or `BUILT-IN TEST CARTRIDGE`) alongside provenance/slot badges (`[S]` saved, `[Z]` `.zip` archive/pack, `[L]` symlink/pointer, `M#` mapper, `[!LINK]` broken link).
+- **SCAN ALL ROMS** (`[AUTO]` / `[LINK]` / `[SCAN]`) — Triggers a single full sweep across `$HOME` (prioritizing Downloads, Desktop, Documents, ROM folders, cloud drives, and sibling emulator libraries while skipping protected caches/dev trees), configured/watched folders, and mounted external volumes (`/Volumes` / `/media`) to symlink all `.nes` and `.zip` ROMs into the central library and opens **ROM Library** with live progress.
+- **ADD EXTRA ROM...** — Optional manual picker (`Ctrl+O` / `Cmd+O` or `[ADD]` in **ROM Library**) for opening or linking an extra `.nes` file, `.zip` archive, or folder (falling back to the CRT file browser if cancelled or unavailable). Opening or dropping external `.nes`/`.zip` files or folders links them straight into the vault.
+- **SETTINGS** — Audio, video/CRT filters, input remapping, and **Vault & Sync** maintenance.
 
-Selecting a `.nes` file, `.zip` archive, or virtual `.nes.link` pack entry with saved slots or choosing it from **ROM Shelf** opens the **Cartridge Inspector** (automatically attempting instant self-healing if a link target moved), displaying iNES/RomDB metadata (mapper, PRG/CHR sizes, mirroring, battery flag), link provenance (`SRC: SYMLINK`, `SRC: ZIP LINK`, `SRC: ZIP ARCHIVE`, `SRC: VAULT COPY`, or `SRC: BROKEN LINK`), a framed `64x60` thumbnail preview of the selected save slot (`.thumb`), and actions to **RESUME SAVE [SLOT N]** (cycle slots with Left/Right), **START FRESH**, **FAVORITE**, **UNLINK (KEEP ROM)** / **CONSOLIDATE COPY** (turns a symlink or `.zip` member pointer into a standalone `.nes` vault copy), **HEAL LINK** / **REMOVE BROKEN LINK** (on broken links), or **DELETE COPY** (requires confirmation).
+Selecting a `.nes` file, `.zip` archive, or virtual `.nes.link` pack entry with saved slots or choosing it from **ROM Library** opens the **Cartridge Inspector** (automatically attempting instant self-healing if a link target moved), displaying iNES/RomDB metadata (mapper, PRG/CHR sizes, mirroring, battery flag), link provenance (`SRC: SYMLINK`, `SRC: ZIP LINK`, `SRC: ZIP ARCHIVE`, `SRC: VAULT COPY`, or `SRC: BROKEN LINK`), a framed `64x60` thumbnail preview of the selected save slot (`.thumb`), and actions to **RESUME SAVE [SLOT N]** (cycle slots with Left/Right), **START FRESH**, **FAVORITE**, **UNLINK (KEEP ROM)** / **CONSOLIDATE COPY** (turns a symlink or `.zip` member pointer into a standalone `.nes` vault copy), **HEAL LINK** / **REMOVE BROKEN LINK** (on broken links), or **DELETE COPY** (requires confirmation).
 
 | Action | Keyboard | Mouse / Controller |
 | --- | --- | --- |
 | Move selection | Arrow keys or WASD | Mouse hover, TV `CH` buttons, or D-pad / Left Stick |
-| Open / Inspect / Launch | Enter or K (`Right` quick-plays in ROM Shelf) | Left-click row or South/A button / Start |
+| Open / Inspect / Launch | Enter or K (`Right` quick-plays in ROM Library) | Left-click row or South/A button / Start |
+| Rescan all ROMs | `F5` (Home / ROM Library) or `Ctrl+Shift+R` / `Cmd+Shift+R` | Click `[SCAN]` header in ROM Library or `SCAN ALL ROMS` on Home |
 | Go back | Escape (`Esc`) or J (`Backspace`/J up folder in Browsers; `Esc` cancels Setup) | Right-click, outside modal click, TV `POWER` (in submenus), or East/B |
-| Open native ROM picker | Ctrl+O / Cmd+O | OS File Menu (`Open ROM (.nes / .zip)...`) |
-| Toggle Favorite | F (Home/Inspector/Browser) / Tab (ROM Shelf) | West/X button |
-| Link file, `.zip`, or folder into vault | L (Browse & Link) | — |
-| Unlink symlink / open Delete prompt | Del (ROM Shelf) | — |
-| Cycle folder bookmarks (Browse & Link) | Tab | Select |
+| Add extra ROM or folder | Ctrl+O / Cmd+O | Click `[ADD]` in ROM Library or OS File Menu (`Add Extra ROM or Folder...`) |
+| Toggle Favorite | F (Home/Inspector/Browser) / Tab (ROM Library) | West/X button |
+| Link file, `.zip`, or folder into vault | L (CRT File Browser) | — |
+| Unlink symlink / open Delete prompt | Del (ROM Library) | — |
+| Cycle folder bookmarks (File Browser) | Tab | Select |
 
 ### Ejecting a Cartridge & Returning to MetaOS
 
@@ -128,25 +128,25 @@ oxidenes path/to/game.nes
 oxidenes path/to/game.zip
 ```
 
-To manage ROM discovery and the `~/.nes-emulator/roms` vault inside OxideNES, open **Settings > ROM Library** (or launch **SCAN & LINK ROMS** right from Home). The screen displays the vault path, active folder, watched roots, and counts of linked / copied / broken entries.
+To configure vault maintenance or background folder watching inside OxideNES, open **Settings > Vault & Sync** (or launch **SCAN ALL ROMS** right from Home / `F5`). The screen displays the vault path, active folder, and watched root count.
 
 | Action | Result |
 | --- | --- |
-| Auto-Discover ROMs | Enabled on fresh user configs; watches nested subdirectories off-thread (in Menu & Game) across watched folders, `rom_directory`, Desktop, Documents, Downloads, and user ROM folders using `.library_index.json` v2 `(size, mtime)` fingerprints to skip re-reading unchanged `.nes` and `.zip` files |
-| Scan & Link ROMs Now | Validates iNES headers (`NES\x1A`) inside `.nes` and `.zip` files with the incremental metadata cache, deduplicates by CRC32, creates symlinks for `.nes` / single-ROM `.zip` archives and virtual `.nes.link` pointers for multi-ROM `.zip` packs, and heals broken links if source files moved (`Ctrl+Shift+R` / `Cmd+Shift+R`) |
+| Auto-Discover ROMs | Enabled on fresh user configs; automatically sweeps on startup (`$HOME`, high-probability folders, sibling emulators, external volumes) and watches priority folders off-thread using `.library_index.json` v2 `(size, mtime)` fingerprints to skip re-reading unchanged `.nes` and `.zip` files |
+| Scan & Link Now | Validates iNES headers (`NES\x1A`) inside `.nes` and `.zip` files with the incremental metadata cache, deduplicates by CRC32, creates symlinks for `.nes` / single-ROM `.zip` archives and virtual `.nes.link` pointers for multi-ROM `.zip` packs, and heals broken links if source files moved (`F5` / `Ctrl+Shift+R` / `Cmd+Shift+R`) |
 | Add Watch Folder | Adds an extra source folder to watch during discovery scans (`Del` clears custom watch folders) |
 | Import Folder: Symlink | Recursively links subdirectories (up to depth 6) into the vault via OS symlinks or `.nes.link` fallback (supporting `.zip` archives) and makes the vault active |
 | Import Folder: Copy | Recursively copies `.nes` files (and extracts valid `.nes` ROMs from `.zip` archives) into the vault and makes the vault active |
-| Open Vault in OS | Reveals `~/.nes-emulator/roms` in Finder or File Explorer (`Ctrl+Shift+L` / `Cmd+Shift+L`) |
+| Open Library Folder | Reveals `~/.nes-emulator/roms` in Finder or File Explorer (`Ctrl+Shift+L` / `Cmd+Shift+L`) |
 | Clean Broken Links | Removes dangling vault symlinks whose target files no longer exist |
 | Restore Dismissed | Clears the `dismissed` flag in `.library_index.json` so previously unlinked ROMs can be discovered again |
 | Choose Active Folder | Uses the selected folder directly without copying or linking its files |
 
-Whenever you unlink a ROM via `Del` / `Unlink (Keep ROM)` or delete a managed symlink externally in Finder / File Explorer, OxideNES records its path (including virtual pack member `zip::entry` specs) and CRC32 as `dismissed` in `.library_index.json` so background scans never re-create deleted links behind your back. When Auto-Discover ROMs is active, opening or dropping external `.nes` / `.zip` files or folders automatically links them into the vault (deduplicating by CRC32) and promotes canonical vault paths in recents and favorites; pressing `L` on a `.nes`, `.zip`, or folder in Browse & Link also links it immediately and clears any prior dismissal. Broken links additionally attempt instant on-demand self-healing across watched roots whenever inspected or launched.
+Whenever you unlink a ROM via `Del` / `Unlink (Keep ROM)` or delete a managed symlink externally in Finder / File Explorer, OxideNES records its path (including virtual pack member `zip::entry` specs) and CRC32 as `dismissed` in `.library_index.json` so background scans never re-create deleted links behind your back. When Auto-Discover ROMs is active (or when picking/dropping a folder explicitly), external `.nes` / `.zip` files and folders automatically link into the vault (deduplicating by CRC32) and promote canonical vault paths in recents and favorites; pressing `L` on a `.nes`, `.zip`, or folder in the CRT File Browser also links it immediately and clears any prior dismissal. Broken links additionally attempt instant on-demand self-healing across watched roots whenever inspected or launched.
 
 In either import or folder picker, navigate with the arrow keys and Enter, use Backspace
 to move to the parent folder, and press Tab to select or import the current folder. Escape
-cancels and returns to ROM Library settings.
+cancels and returns to Vault & Sync settings.
 
 The equivalent command-line tools are:
 
@@ -185,10 +185,10 @@ Menu controls:
 | Confirm/open | Enter or K | Left-click row, South/A button, or Start |
 | Back | Escape (`Esc`) or J (`Backspace`/J up folder in Browsers; `Esc` cancels Setup) | Right-click, outside modal click, TV `POWER`, or East/B |
 | Page | Page Up / Page Down | Left/right trigger |
-| Favorite / Remove selected ROM link | F (or Tab / Del on ROM Shelf) | West/X button |
+| Favorite / Remove selected ROM link | F (or Tab / Del in ROM Library) | West/X button |
 | Select current folder in setup | Tab | Select |
 
-> **CRT TV Front-Panel Buttons:** Click `POWER` to eject an active game (or return Home from submenus), `AV` to toggle Pause / Eject in-game or open ROM Shelf in MetaOS, `VOL -/+` to step audio volume by 10%, and `CH v/^` to cycle save slots 1–5 in gameplay or step menu selection.
+> **CRT TV Front-Panel Buttons:** Click `POWER` to eject an active game (or return Home from submenus), `AV` to toggle Pause / Eject in-game or open ROM Library in MetaOS, `VOL -/+` to step audio volume by 10%, and `CH v/^` to cycle save slots 1–5 in gameplay or step menu selection.
 
 Desktop & gameplay shortcuts (Windows `Ctrl` and macOS `Cmd` / Menu Bar):
 
@@ -197,12 +197,12 @@ Desktop & gameplay shortcuts (Windows `Ctrl` and macOS `Cmd` / Menu Bar):
 | Escape | Pause menu (`Eject Cartridge` to return to MetaOS) |
 | Ctrl+E / Cmd+E | Eject cartridge to MetaOS Home (auto-saves SRAM) |
 | Ctrl+W / Cmd+W | Eject / Close ROM to MetaOS Home (auto-saves SRAM) |
-| Ctrl+O / Cmd+O | Open ROM via native picker |
-| Ctrl+Shift+O / Cmd+Shift+O | Open ROM folder via native picker |
+| Ctrl+O / Cmd+O | Add extra ROM or folder via native picker |
+| Ctrl+Shift+O / Cmd+Shift+O | Link / watch ROM folder via native picker |
 | Ctrl+T / Cmd+T | Launch `OXIDE RUNNER` |
-| Ctrl+L / Cmd+L | Open ROM Shelf / Search |
-| Ctrl+Shift+L / Cmd+Shift+L | Show ROM Library Folder in Explorer / Finder |
-| Ctrl+Shift+R / Cmd+Shift+R | Scan & Link ROMs into Library |
+| Ctrl+L / Cmd+L | Open centralized ROM Library |
+| Ctrl+Shift+L / Cmd+Shift+L | Show ROM Vault in Explorer / Finder |
+| F5 / Ctrl+Shift+R / Cmd+Shift+R | Scan & link all ROMs into centralized Library |
 | Ctrl+P / Cmd+P | Toggle Pause / Resume |
 | Ctrl+R / Cmd+R / F7 | Reset loaded game |
 | Ctrl+S / Cmd+S / F8 | Save PNG screenshot |
@@ -210,7 +210,7 @@ Desktop & gameplay shortcuts (Windows `Ctrl` and macOS `Cmd` / Menu Bar):
 | Ctrl+Q / Cmd+Q | Quit application (auto-saves SRAM) |
 | F1 | Toggle CRT filter |
 | F2/F3/F4/F6 | Select save slot 1/2/3/4 (Pause menu & TV `CH` support slots 1–5) |
-| F5 | Save state to current slot |
+| F5 (in game) | Save state to current slot |
 | F9 | Load state from current slot |
 | F10 | Cycle performance overlay |
 | F11 / Alt+Enter / Ctrl+Cmd+F | Toggle fullscreen |

@@ -6,10 +6,13 @@ use std::path::{Path, PathBuf};
 
 use crate::config::EmulatorConfig;
 use crate::file_browser::home_dir;
-use crate::rom_discovery::{inspect_rom_cached, is_path_inside_library, LibraryIndex};
+use crate::rom_discovery::{
+    inspect_rom_cached, is_path_inside_library, link_rom_or_pack_to_library,
+    should_auto_ingest_roms, LibraryIndex,
+};
 use crate::rom_library::{
     default_rom_library_dir, is_nes_link_file, is_nes_or_link_file, read_rom_bytes,
-    resolve_rom_link_spec, resolve_rom_target, strip_nes_suffix,
+    resolve_rom_link_spec, resolve_rom_target, shorten_home_path, strip_nes_suffix,
 };
 use crate::romdb::RomDatabase;
 use crate::test_game::{
@@ -44,6 +47,7 @@ pub struct ShelfEntry {
     pub display_title: String,
     pub file_name: String,
     pub source_folder: String,
+    pub origin_path: String,
     pub is_builtin: bool,
     pub is_favorite: bool,
     pub is_recent: bool,
@@ -56,6 +60,63 @@ pub struct ShelfEntry {
     pub prg_kb: usize,
     pub chr_kb: usize,
     pub has_battery: bool,
+}
+
+fn tail_truncate_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars <= 3 {
+        return chars[chars.len() - max_chars..].iter().collect();
+    }
+    let keep = max_chars - 3;
+    let tail: String = chars[chars.len() - keep..].iter().collect();
+    format!("...{tail}")
+}
+
+fn format_prefixed_origin(prefix: &str, path: &str, max_chars: usize) -> String {
+    let prefix_len = prefix.chars().count();
+    if max_chars <= prefix_len {
+        return prefix.chars().take(max_chars).collect();
+    }
+    let avail = max_chars - prefix_len;
+    let upper = path.to_ascii_uppercase();
+    format!("{prefix}{}", tail_truncate_chars(&upper, avail))
+}
+
+pub fn format_shelf_origin_banner(entry: &ShelfEntry, max_chars: usize) -> String {
+    match &entry.provenance {
+        RomProvenance::Builtin => "BUILT-IN TEST CARTRIDGE".chars().take(max_chars).collect(),
+        RomProvenance::VaultCopy => "VAULT: LOCAL ROM COPY".chars().take(max_chars).collect(),
+        RomProvenance::Symlink { broken: true, .. } => {
+            if entry.origin_path.is_empty() {
+                format_prefixed_origin("BROKEN: ", "MISSING TARGET", max_chars)
+            } else {
+                format_prefixed_origin("BROKEN: ", &entry.origin_path, max_chars)
+            }
+        }
+        RomProvenance::Symlink { broken: false, .. } => {
+            let prefix = if entry.is_zip { "ZIP: " } else { "FROM: " };
+            let raw = if entry.origin_path.is_empty() {
+                "LINKED ROM"
+            } else {
+                entry.origin_path.as_str()
+            };
+            format_prefixed_origin(prefix, raw, max_chars)
+        }
+        RomProvenance::ExternalFile => {
+            let raw = if entry.origin_path.is_empty() {
+                "EXTERNAL ROM"
+            } else {
+                entry.origin_path.as_str()
+            };
+            format_prefixed_origin("EXT: ", raw, max_chars)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -341,6 +402,7 @@ fn build_shelf_entry(
             display_title: TEST_GAME_TITLE.to_string(),
             file_name: "OXIDE RUNNER [BUILT-IN]".to_string(),
             source_folder: String::new(),
+            origin_path: String::new(),
             is_builtin: true,
             is_favorite,
             is_recent,
@@ -372,6 +434,36 @@ fn build_shelf_entry(
         .unwrap_or_default();
 
     let is_zip = is_zip_rom_reference(p);
+    let origin_path = match &provenance {
+        RomProvenance::Builtin => String::new(),
+        RomProvenance::Symlink { target, .. } => {
+            if !target.as_os_str().is_empty() {
+                if is_zip {
+                    shorten_home_path(target)
+                } else {
+                    target
+                        .parent()
+                        .filter(|d| !d.as_os_str().is_empty())
+                        .map(shorten_home_path)
+                        .unwrap_or_else(|| shorten_home_path(target))
+                }
+            } else {
+                String::new()
+            }
+        }
+        RomProvenance::VaultCopy => shorten_home_path(default_lib),
+        RomProvenance::ExternalFile => {
+            if is_zip {
+                shorten_home_path(p)
+            } else {
+                p.parent()
+                    .filter(|d| !d.as_os_str().is_empty())
+                    .map(shorten_home_path)
+                    .unwrap_or_else(|| shorten_home_path(p))
+            }
+        }
+    };
+
     let inspect_target: &Path = if is_nes_link_file(p) { p } else { &target_path };
 
     let mut display_title = rom_display_label(&raw_path);
@@ -418,6 +510,9 @@ fn build_shelf_entry(
                 }
             }
         }
+        if is_zip && summary.is_none() && db_entry.is_none() {
+            return None;
+        }
     }
 
     if let Some(entry) = db_entry {
@@ -448,6 +543,7 @@ fn build_shelf_entry(
         display_title,
         file_name,
         source_folder,
+        origin_path,
         is_builtin: false,
         is_favorite,
         is_recent,
@@ -485,30 +581,10 @@ pub fn scan_rom_shelf(
         .map(|p| canonical_dedup_key(p))
         .collect();
 
-    let mut candidates: Vec<(String, bool)> = vec![(TEST_GAME_VIRTUAL_PATH.to_string(), false)];
-
-    // Prioritize central ROM vault (~/.nes-emulator/roms), including broken links so users can clean/heal them
+    // Collect vault files and external candidates
     let mut visited_dirs = HashSet::new();
     let mut vault_files = Vec::new();
     collect_nes_files_recursive(&default_lib, 0, &mut visited_dirs, &mut vault_files);
-    let mut linked_pack_zips = HashSet::new();
-    for path in vault_files {
-        if let Some((target, Some(_), false)) = resolve_rom_link_spec(&path) {
-            let canon = fs::canonicalize(&target).unwrap_or(target);
-            linked_pack_zips.insert(canon);
-        }
-        candidates.push((path.to_string_lossy().to_string(), true));
-    }
-
-    for fav in &config.favorite_games {
-        candidates.push((fav.clone(), false));
-    }
-    for rec in &config.recent_games {
-        if library_index.is_source_dismissed(Path::new(rec), None) {
-            continue;
-        }
-        candidates.push((rec.clone(), false));
-    }
 
     let mut found_external = Vec::new();
     if let Some(ref rom_dir) = config.rom_directory {
@@ -528,6 +604,150 @@ pub fn scan_rom_shelf(
         );
     }
 
+    if should_auto_ingest_roms(config) {
+        let mut vault_targets_canon = HashSet::new();
+        let mut vault_crcs = HashSet::new();
+        let mut linked_pack_zips = HashSet::new();
+        for path in &vault_files {
+            if let Some((target, zip_entry, false)) = resolve_rom_link_spec(path) {
+                let canon = fs::canonicalize(&target).unwrap_or(target);
+                if zip_entry.is_some() {
+                    linked_pack_zips.insert(canon.clone());
+                } else {
+                    vault_targets_canon.insert(canon);
+                }
+            }
+            if let Some((crc, _)) =
+                inspect_rom_cached(path, &mut library_index.file_cache, &mut cache_dirty)
+            {
+                vault_crcs.insert(crc);
+            }
+        }
+
+        let mut stragglers = Vec::new();
+        for ext_ref in config
+            .favorite_games
+            .iter()
+            .chain(config.recent_games.iter())
+        {
+            let trimmed = ext_ref.trim();
+            if trimmed.is_empty() || is_builtin_test_game_path(trimmed) {
+                continue;
+            }
+            let p = PathBuf::from(trimmed);
+            if !is_path_inside_library(&p, &default_lib) && p.is_file() {
+                stragglers.push(p);
+            }
+        }
+        stragglers.extend(
+            found_external
+                .iter()
+                .filter(|p| !is_path_inside_library(p, &default_lib))
+                .cloned(),
+        );
+
+        let mut did_auto_link = false;
+        let mut seen_stragglers = HashSet::new();
+        for ext_path in stragglers {
+            let canon = fs::canonicalize(&ext_path).unwrap_or_else(|_| ext_path.clone());
+            if !seen_stragglers.insert(canon.clone()) {
+                continue;
+            }
+            if library_index.is_source_dismissed(&ext_path, None)
+                || vault_targets_canon.contains(&canon)
+            {
+                continue;
+            }
+            if is_zip_path(&ext_path) {
+                let Ok(members) = crate::zip_rom::list_zip_nes_members(&ext_path) else {
+                    continue;
+                };
+                if members.is_empty() || linked_pack_zips.contains(&canon) {
+                    continue;
+                }
+                let canon_str = canon.to_string_lossy();
+                if members.iter().any(|m| {
+                    let virtual_src = format!("{canon_str}::{}", m.entry_name);
+                    library_index.dismissed_paths.contains(&virtual_src)
+                }) {
+                    continue;
+                }
+                if members.len() == 1 {
+                    if let Some((crc, _)) =
+                        inspect_rom_cached(&canon, &mut library_index.file_cache, &mut cache_dirty)
+                    {
+                        if library_index.is_source_dismissed(&ext_path, Some(&crc))
+                            || vault_crcs.contains(&crc)
+                        {
+                            continue;
+                        }
+                    }
+                }
+            } else {
+                let Some((crc, _)) =
+                    inspect_rom_cached(&canon, &mut library_index.file_cache, &mut cache_dirty)
+                else {
+                    continue;
+                };
+                if library_index.is_source_dismissed(&ext_path, Some(&crc))
+                    || vault_crcs.contains(&crc)
+                {
+                    continue;
+                }
+            }
+
+            if cache_dirty && default_lib.is_dir() {
+                let _ = library_index.save(&default_lib);
+                cache_dirty = false;
+            }
+            if let Ok(linked) = link_rom_or_pack_to_library(&ext_path, &default_lib) {
+                if !linked.is_empty() {
+                    did_auto_link = true;
+                    vault_targets_canon.insert(canon);
+                    for link_path in linked {
+                        if let Some((crc, _)) = inspect_rom_cached(
+                            &link_path,
+                            &mut library_index.file_cache,
+                            &mut cache_dirty,
+                        ) {
+                            vault_crcs.insert(crc);
+                        }
+                    }
+                }
+            }
+        }
+
+        if did_auto_link {
+            library_index = LibraryIndex::load(&default_lib);
+            cache_dirty = false;
+            let mut vault_visited = HashSet::new();
+            vault_files.clear();
+            collect_nes_files_recursive(&default_lib, 0, &mut vault_visited, &mut vault_files);
+        }
+    }
+
+    let mut candidates: Vec<(String, bool)> = vec![(TEST_GAME_VIRTUAL_PATH.to_string(), false)];
+
+    // Prioritize central ROM vault (~/.nes-emulator/roms), including broken links so users can clean/heal them
+    let mut linked_pack_zips = HashSet::new();
+    for path in vault_files {
+        if let Some((target, Some(_), false)) = resolve_rom_link_spec(&path) {
+            let canon = fs::canonicalize(&target).unwrap_or(target);
+            linked_pack_zips.insert(canon);
+        }
+        candidates.push((path.to_string_lossy().to_string(), true));
+    }
+
+    for fav in &config.favorite_games {
+        candidates.push((fav.clone(), false));
+    }
+    for rec in &config.recent_games {
+        if library_index.is_source_dismissed(Path::new(rec), None) {
+            continue;
+        }
+        candidates.push((rec.clone(), false));
+    }
+
     for path in found_external {
         if library_index.is_source_dismissed(&path, None) {
             continue;
@@ -537,16 +757,18 @@ pub fn scan_rom_shelf(
             if linked_pack_zips.contains(&canon) {
                 continue;
             }
+            let Ok(members) = crate::zip_rom::list_zip_nes_members(&path) else {
+                continue;
+            };
+            if members.is_empty() {
+                continue;
+            }
             let canon_str = canon.to_string_lossy();
-            if let Ok(members) = crate::zip_rom::list_zip_nes_members(&path) {
-                if !members.is_empty()
-                    && members.iter().all(|m| {
-                        let virtual_src = format!("{canon_str}::{}", m.entry_name);
-                        library_index.dismissed_paths.contains(&virtual_src)
-                    })
-                {
-                    continue;
-                }
+            if members.iter().all(|m| {
+                let virtual_src = format!("{canon_str}::{}", m.entry_name);
+                library_index.dismissed_paths.contains(&virtual_src)
+            }) {
+                continue;
             }
         }
         candidates.push((path.to_string_lossy().to_string(), false));
@@ -827,6 +1049,22 @@ fn score_text_for_entry(token: &str, entry: &ShelfEntry) -> u32 {
             &folder_acronym,
         );
         if folder_raw >= 480 {
+            return 360;
+        }
+    }
+
+    let (origin_words, origin_norm, origin_compact, origin_acronym) =
+        normalize_words_and_compact(&entry.origin_path);
+    if !origin_compact.is_empty() {
+        let origin_raw = score_text_field(
+            &tok_norm,
+            &tok_compact,
+            &origin_words,
+            &origin_norm,
+            &origin_compact,
+            &origin_acronym,
+        );
+        if origin_raw >= 480 {
             return 360;
         }
     }
@@ -1250,11 +1488,27 @@ mod tests {
             &provenance,
             RomProvenance::Symlink { target, .. } if is_zip_path(target)
         ) || file_name.to_ascii_lowercase().ends_with(".zip");
+        let origin_path = match &provenance {
+            RomProvenance::Builtin => String::new(),
+            RomProvenance::VaultCopy => "/vault".to_string(),
+            RomProvenance::Symlink { target, .. } => {
+                if is_zip {
+                    target.to_string_lossy().to_string()
+                } else {
+                    target
+                        .parent()
+                        .map(|d| d.to_string_lossy().to_string())
+                        .unwrap_or_else(|| target.to_string_lossy().to_string())
+                }
+            }
+            RomProvenance::ExternalFile => format!("/external/{folder}"),
+        };
         ShelfEntry {
             path: format!("/vault/{file_name}"),
             display_title: title.to_string(),
             file_name: file_name.to_string(),
             source_folder: folder.to_string(),
+            origin_path,
             is_builtin: matches!(provenance, RomProvenance::Builtin),
             is_favorite: fav,
             is_recent: false,
