@@ -44,7 +44,14 @@ pub struct KeyboardBindings {
     pub turbo_b: String,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControllerLayoutPreset {
+    DirectAb,
+    AltBy,
+    Custom,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub struct ControllerBindings {
     pub a: String,
     pub b: String,
@@ -53,6 +60,63 @@ pub struct ControllerBindings {
     pub start: String,
     pub select: String,
     pub deadzone: f32,
+}
+
+impl ControllerBindings {
+    pub fn direct_ab() -> Self {
+        Self {
+            a: "East".to_string(),
+            b: "South".to_string(),
+            turbo_a: "North".to_string(),
+            turbo_b: "West".to_string(),
+            start: "Start".to_string(),
+            select: "Select".to_string(),
+            deadzone: 0.3,
+        }
+    }
+
+    pub fn alt_by() -> Self {
+        Self {
+            a: "South".to_string(),
+            b: "West".to_string(),
+            turbo_a: "East".to_string(),
+            turbo_b: "North".to_string(),
+            start: "Start".to_string(),
+            select: "Select".to_string(),
+            deadzone: 0.3,
+        }
+    }
+
+    pub fn layout_preset(&self) -> ControllerLayoutPreset {
+        match (
+            self.a.as_str(),
+            self.b.as_str(),
+            self.turbo_a.as_str(),
+            self.turbo_b.as_str(),
+        ) {
+            ("East", "South", "North", "West") => ControllerLayoutPreset::DirectAb,
+            ("South", "West", "East", "North") => ControllerLayoutPreset::AltBy,
+            _ => ControllerLayoutPreset::Custom,
+        }
+    }
+
+    pub fn apply_layout_preset(&mut self, preset: ControllerLayoutPreset) {
+        let template = match preset {
+            ControllerLayoutPreset::DirectAb => Self::direct_ab(),
+            ControllerLayoutPreset::AltBy => Self::alt_by(),
+            ControllerLayoutPreset::Custom => return,
+        };
+        self.a = template.a;
+        self.b = template.b;
+        self.turbo_a = template.turbo_a;
+        self.turbo_b = template.turbo_b;
+        if self.start.trim().is_empty() {
+            self.start = template.start;
+        }
+        if self.select.trim().is_empty() {
+            self.select = template.select;
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -95,6 +159,8 @@ pub struct EmulatorConfig {
     pub watch_directories: Vec<String>,
     #[serde(default)]
     pub tv_curved_default_applied: bool,
+    #[serde(default)]
+    pub controller_ab_default_applied: bool,
 }
 
 impl Default for KeyBindings {
@@ -133,15 +199,7 @@ impl Default for KeyboardBindings {
 
 impl Default for ControllerBindings {
     fn default() -> Self {
-        Self {
-            a: "South".to_string(),
-            b: "West".to_string(),
-            turbo_a: "East".to_string(),
-            turbo_b: "North".to_string(),
-            start: "Start".to_string(),
-            select: "Select".to_string(),
-            deadzone: 0.3,
-        }
+        Self::direct_ab()
     }
 }
 
@@ -187,6 +245,7 @@ impl Default for EmulatorConfig {
             auto_discover_default_applied: true,
             watch_directories: Vec::new(),
             tv_curved_default_applied: true,
+            controller_ab_default_applied: true,
         }
     }
 }
@@ -276,6 +335,21 @@ fn migrate_config(mut cfg: EmulatorConfig) -> (EmulatorConfig, bool) {
             cfg.crt_config.curvature_strength = 28;
         }
         cfg.tv_curved_default_applied = true;
+        migrated = true;
+    }
+
+    if !cfg.controller_ab_default_applied {
+        if cfg.input_bindings.controller_p1.layout_preset() == ControllerLayoutPreset::AltBy {
+            cfg.input_bindings
+                .controller_p1
+                .apply_layout_preset(ControllerLayoutPreset::DirectAb);
+        }
+        if cfg.input_bindings.controller_p2.layout_preset() == ControllerLayoutPreset::AltBy {
+            cfg.input_bindings
+                .controller_p2
+                .apply_layout_preset(ControllerLayoutPreset::DirectAb);
+        }
+        cfg.controller_ab_default_applied = true;
         migrated = true;
     }
 
@@ -601,6 +675,98 @@ mod tests {
         assert!(!apply_user_auto_discover_default(&mut reloaded));
         assert!(!reloaded.auto_discover_roms);
         assert!(reloaded.auto_discover_default_applied);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn controller_presets_default_to_direct_ab_and_support_alt_by() {
+        let def = ControllerBindings::default();
+        assert_eq!(def.layout_preset(), ControllerLayoutPreset::DirectAb);
+        assert_eq!(def.a, "East");
+        assert_eq!(def.b, "South");
+        assert_eq!(def.turbo_a, "North");
+        assert_eq!(def.turbo_b, "West");
+
+        let alt = ControllerBindings::alt_by();
+        assert_eq!(alt.layout_preset(), ControllerLayoutPreset::AltBy);
+        assert_eq!(alt.a, "South");
+        assert_eq!(alt.b, "West");
+        assert_eq!(alt.turbo_a, "East");
+        assert_eq!(alt.turbo_b, "North");
+
+        let mut custom = def.clone();
+        custom.deadzone = 0.45;
+        custom.start = "Mode".to_string();
+        custom.apply_layout_preset(ControllerLayoutPreset::AltBy);
+        assert_eq!(custom.layout_preset(), ControllerLayoutPreset::AltBy);
+        assert!((custom.deadzone - 0.45).abs() < f32::EPSILON);
+        assert_eq!(custom.start, "Mode");
+
+        let mut hand_edited = def;
+        hand_edited.a = "RightTrigger".to_string();
+        assert_eq!(hand_edited.layout_preset(), ControllerLayoutPreset::Custom);
+    }
+
+    #[test]
+    fn legacy_v3_alt_by_controller_migrates_once_and_respects_manual_choice() {
+        let path = temp_config_path("controller_ab_migration");
+        let dir = path.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&dir).unwrap();
+
+        let legacy_json = r#"{
+            "recent_games": [],
+            "crt_enabled": true,
+            "barrel_distortion": true,
+            "audio_volume": 100,
+            "config_version": 3,
+            "tv_curved_default_applied": true,
+            "auto_discover_default_applied": true,
+            "input_bindings": {
+                "keyboard_p1": {
+                    "up": "W", "down": "S", "left": "A", "right": "D",
+                    "a": "K", "b": "J", "start": "Enter", "select": "RightShift",
+                    "turbo_a": "Z", "turbo_b": "X"
+                },
+                "keyboard_p2": {
+                    "up": "Up", "down": "Down", "left": "Left", "right": "Right",
+                    "a": "Period", "b": "Comma", "start": "Slash", "select": "RightCtrl",
+                    "turbo_a": "Semicolon", "turbo_b": "Apostrophe"
+                },
+                "controller_p1": {
+                    "a": "South", "b": "West", "turbo_a": "East", "turbo_b": "North",
+                    "start": "Start", "select": "Select", "deadzone": 0.3
+                },
+                "controller_p2": {
+                    "a": "RightTrigger", "b": "West", "turbo_a": "East", "turbo_b": "North",
+                    "start": "Start", "select": "Select", "deadzone": 0.35
+                }
+            }
+        }"#;
+        fs::write(&path, legacy_json).unwrap();
+
+        let mut migrated = load_config_from_path(&path);
+        assert!(migrated.controller_ab_default_applied);
+        assert_eq!(
+            migrated.input_bindings.controller_p1.layout_preset(),
+            ControllerLayoutPreset::DirectAb
+        );
+        // Custom P2 mapping must remain untouched.
+        assert_eq!(migrated.input_bindings.controller_p2.a, "RightTrigger");
+
+        // Switching manually to AltBy stays persisted across reloads.
+        migrated
+            .input_bindings
+            .controller_p1
+            .apply_layout_preset(ControllerLayoutPreset::AltBy);
+        save_config_to_path(&migrated, &path);
+
+        let reloaded = load_config_from_path(&path);
+        assert_eq!(
+            reloaded.input_bindings.controller_p1.layout_preset(),
+            ControllerLayoutPreset::AltBy
+        );
+        assert!(reloaded.controller_ab_default_applied);
 
         let _ = fs::remove_dir_all(dir);
     }
