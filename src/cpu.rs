@@ -1797,8 +1797,7 @@ impl Cpu {
     }
 
     // ── Save state support ──────────────────────────────────────────
-    pub fn save_state(&self) -> Vec<u8> {
-        let mut data = Vec::new();
+    pub fn save_state_into(&self, data: &mut Vec<u8>) {
         data.extend_from_slice(&self.pc.to_le_bytes());
         data.push(self.sp);
         data.push(self.a);
@@ -1809,6 +1808,11 @@ impl Cpu {
         data.extend_from_slice(&self.total_cycles.to_le_bytes());
         data.push(if self.nmi_pending { 1 } else { 0 });
         data.push(if self.irq_pending { 1 } else { 0 });
+    }
+
+    pub fn save_state(&self) -> Vec<u8> {
+        let mut data = Vec::with_capacity(20);
+        self.save_state_into(&mut data);
         data
     }
 

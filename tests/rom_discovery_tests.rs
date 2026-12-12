@@ -1061,3 +1061,64 @@ fn one_scan_covers_entire_home_tree_sibling_emulators_external_volumes_and_skips
 
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn interruptible_discovery_scan_pauses_while_gameplay_active_and_resumes_when_cleared() {
+    use oxidenes::rom_discovery::run_discovery_scan_interruptible;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use std::thread;
+    use std::time::Duration;
+
+    let root = temp_dir("interruptible-pause");
+    let src_dir = root.join("sources");
+    let vault = root.join("vault");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&vault).unwrap();
+
+    // Populate >32 subdirectories so the BFS loop reaches its cooperative pause checkpoint.
+    for i in 0..40 {
+        fs::create_dir_all(src_dir.join(format!("dir_{i:02}"))).unwrap();
+    }
+    let rom_a = make_ines_rom(1, 1, 0, 0);
+    let mut rom_b = make_ines_rom(1, 1, 0, 0);
+    rom_b[16] ^= 0x5A;
+    fs::write(src_dir.join("dir_05/cart_alpha.nes"), &rom_a).unwrap();
+    fs::write(src_dir.join("dir_39/cart_beta.nes"), &rom_b).unwrap();
+
+    let pause_flag = Arc::new(AtomicBool::new(true));
+    let completed = Arc::new(AtomicBool::new(false));
+    let pause_worker = Arc::clone(&pause_flag);
+    let completed_worker = Arc::clone(&completed);
+    let src_worker = src_dir.clone();
+    let vault_worker = vault.clone();
+
+    let handle = thread::spawn(move || {
+        let romdb = RomDatabase::new();
+        let summary = run_discovery_scan_interruptible(
+            &[src_worker],
+            &vault_worker,
+            &romdb,
+            Some(&pause_worker),
+        );
+        completed_worker.store(true, Ordering::Release);
+        summary
+    });
+
+    thread::sleep(Duration::from_millis(120));
+    assert!(
+        !completed.load(Ordering::Acquire),
+        "interruptible discovery scan must remain paused while gameplay flag is true"
+    );
+
+    pause_flag.store(false, Ordering::Release);
+    let summary = handle.join().expect("join discovery scan thread");
+    assert!(completed.load(Ordering::Acquire));
+    assert_eq!(summary.newly_linked, 2);
+    assert!(read_rom_bytes(&find_vault_entry(&vault, "cart_alpha")).is_ok());
+    assert!(read_rom_bytes(&find_vault_entry(&vault, "cart_beta")).is_ok());
+
+    let _ = fs::remove_dir_all(root);
+}

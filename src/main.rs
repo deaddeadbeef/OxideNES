@@ -35,8 +35,9 @@ use oxidenes::input_mapping::{
 };
 use oxidenes::joypad::JoypadButton;
 use oxidenes::macos_app::{
-    attach_window_file_drop, init_platform_app, open_external_url, poll_platform_events,
-    primary_screen_size, reveal_local_folder, DesktopMenuAction,
+    attach_window_file_drop, configure_window_presenter, init_platform_app, open_external_url,
+    poll_platform_events, present_platform_frame, primary_screen_size, reveal_local_folder,
+    DesktopMenuAction,
 };
 use oxidenes::metaos::{
     discover_folder_bookmarks, discover_save_slots, filter_shelf_entries,
@@ -424,6 +425,7 @@ fn load_state_from_bytes(bus: &mut Bus, cpu: &mut Cpu, data: &[u8]) -> bool {
 
 struct RewindBuffer {
     snapshots: VecDeque<Vec<u8>>,
+    recycle_pool: Vec<Vec<u8>>,
     max_snapshots: usize,
     max_bytes: usize,
     total_bytes: usize,
@@ -435,11 +437,29 @@ impl RewindBuffer {
     fn new() -> Self {
         RewindBuffer {
             snapshots: VecDeque::new(),
+            recycle_pool: Vec::with_capacity(8),
             max_snapshots: 300,
             max_bytes: 64 * 1024 * 1024, // 64MB cap (includes PPU frame data for smooth rewind)
             total_bytes: 0,
             frame_skip: 4, // save every 4th frame (~15 snapshots/sec)
             frame_counter: 0,
+        }
+    }
+
+    #[inline]
+    fn write_len_prefixed(snapshot: &mut Vec<u8>, write_body: impl FnOnce(&mut Vec<u8>)) {
+        let len_pos = snapshot.len();
+        snapshot.extend_from_slice(&0u32.to_le_bytes());
+        let body_start = snapshot.len();
+        write_body(snapshot);
+        let body_len = (snapshot.len() - body_start) as u32;
+        snapshot[len_pos..len_pos + 4].copy_from_slice(&body_len.to_le_bytes());
+    }
+
+    #[inline]
+    fn recycle_buf(&mut self, buf: Vec<u8>) {
+        if self.recycle_pool.len() < 8 {
+            self.recycle_pool.push(buf);
         }
     }
 
@@ -449,14 +469,16 @@ impl RewindBuffer {
             return;
         }
 
-        let estimated_size = 512 + bus.ppu.frame_data.len() * 4; // CPU state + bus state + frame data
-        let mut snapshot = Vec::with_capacity(estimated_size);
-        let cpu_state = cpu.save_state();
-        snapshot.extend_from_slice(&(cpu_state.len() as u32).to_le_bytes());
-        snapshot.extend(cpu_state);
-        let bus_state = bus.save_state();
-        snapshot.extend_from_slice(&(bus_state.len() as u32).to_le_bytes());
-        snapshot.extend(bus_state);
+        let estimated_size = 16 * 1024 + bus.ppu.frame_data.len() * 4;
+        let mut snapshot = match self.recycle_pool.pop() {
+            Some(mut reused) => {
+                reused.clear();
+                reused
+            }
+            None => Vec::with_capacity(estimated_size),
+        };
+        Self::write_len_prefixed(&mut snapshot, |buf| cpu.save_state_into(buf));
+        Self::write_len_prefixed(&mut snapshot, |buf| bus.save_state_into(buf));
         // Store PPU frame buffer for smooth rewind playback
         let frame = &bus.ppu.frame_data;
         snapshot.extend_from_slice(&(frame.len() as u32).to_le_bytes());
@@ -472,56 +494,69 @@ impl RewindBuffer {
         while self.snapshots.len() > self.max_snapshots || self.total_bytes > self.max_bytes {
             if let Some(old) = self.snapshots.pop_front() {
                 self.total_bytes = self.total_bytes.saturating_sub(old.len());
+                self.recycle_buf(old);
             } else {
                 break;
             }
         }
     }
 
-    fn pop_frame(&mut self, bus: &mut Bus, cpu: &mut Cpu) -> bool {
-        if let Some(snapshot) = self.snapshots.pop_back() {
-            self.total_bytes = self.total_bytes.saturating_sub(snapshot.len());
-            let mut reader = StateReader::new(&snapshot);
-            let Some(cpu_state) = reader.read_len_prefixed_u32() else {
-                return false;
-            };
+    fn restore_snapshot(snapshot: &[u8], bus: &mut Bus, cpu: &mut Cpu) -> bool {
+        let mut reader = StateReader::new(snapshot);
+        let Some(cpu_state) = reader.read_len_prefixed_u32() else {
+            return false;
+        };
 
-            let Some(bus_state) = reader.read_len_prefixed_u32() else {
-                return false;
-            };
+        let Some(bus_state) = reader.read_len_prefixed_u32() else {
+            return false;
+        };
 
-            let mut cpu_next = Cpu::new();
-            if !cpu_next.load_state(cpu_state) {
-                return false;
-            }
-            if !bus.load_state(bus_state) {
-                return false;
-            }
-            *cpu = cpu_next;
-
-            // Restore PPU frame buffer for smooth rewind playback
-            if reader.remaining() > 0 {
-                let Some(frame_len) = reader.read_u32_le().map(|len| len as usize) else {
-                    return false;
-                };
-                let Some(frame_byte_len) = frame_len.checked_mul(4) else {
-                    return false;
-                };
-                let Some(src) = reader.read_bytes(frame_byte_len) else {
-                    return false;
-                };
-                bus.ppu.frame_data.resize(frame_len, 0);
-                for (pixel, &chunk) in bus.ppu.frame_data.iter_mut().zip(src.as_chunks::<4>().0) {
-                    *pixel = u32::from_ne_bytes(chunk);
-                }
-            }
-            true
-        } else {
-            false
+        let mut cpu_next = Cpu::new();
+        if !cpu_next.load_state(cpu_state) {
+            return false;
         }
+        if !bus.load_state(bus_state) {
+            return false;
+        }
+        *cpu = cpu_next;
+
+        // Restore PPU frame buffer for smooth rewind playback
+        if reader.remaining() > 0 {
+            let Some(frame_len) = reader.read_u32_le().map(|len| len as usize) else {
+                return false;
+            };
+            let Some(frame_byte_len) = frame_len.checked_mul(4) else {
+                return false;
+            };
+            let Some(src) = reader.read_bytes(frame_byte_len) else {
+                return false;
+            };
+            bus.ppu.frame_data.resize(frame_len, 0);
+            for (pixel, &chunk) in bus.ppu.frame_data.iter_mut().zip(src.as_chunks::<4>().0) {
+                *pixel = u32::from_ne_bytes(chunk);
+            }
+        }
+        true
+    }
+
+    fn pop_frame(&mut self, bus: &mut Bus, cpu: &mut Cpu) -> bool {
+        let Some(snapshot) = self.snapshots.pop_back() else {
+            return false;
+        };
+        self.total_bytes = self.total_bytes.saturating_sub(snapshot.len());
+        let restored = Self::restore_snapshot(&snapshot, bus, cpu);
+        self.recycle_buf(snapshot);
+        restored
     }
 
     fn clear(&mut self) {
+        while let Some(buf) = self.snapshots.pop_front() {
+            if self.recycle_pool.len() < 8 {
+                self.recycle_pool.push(buf);
+            } else {
+                break;
+            }
+        }
         self.snapshots.clear();
         self.total_bytes = 0;
         self.frame_counter = 0;
@@ -1220,24 +1255,29 @@ struct CrtTableRefs<'a> {
     vignette_table: &'a mut Vec<u16>,
     sv_table: &'a mut Vec<u8>,
     distortion_table: &'a mut Vec<(u32, u32)>,
+    packed_distortion_table: &'a mut PackedDistortionTable,
     mask_table: &'a mut Vec<(u16, u16, u16)>,
+    mask_tile: &'a mut Vec<(u16, u16, u16)>,
     ca_table: &'a mut CaTable,
     ghost_alpha_table: &'a mut Vec<u8>,
 }
 
 struct CabinetCompositor {
     crt_buffer: Vec<u32>,
+    padded_crt_input: Vec<u32>,
     ca_temp: Vec<u32>,
     tv_frame_bg: Vec<u32>,
     composite_buffer: Vec<u32>,
     vignette_table: Vec<u16>,
     sv_table: Vec<u8>,
     distortion_table: Vec<(u32, u32)>,
-    flat_distortion_table: Vec<(u32, u32)>,
+    packed_distortion_table: PackedDistortionTable,
+    flat_packed_distortion_table: PackedDistortionTable,
+    #[cfg_attr(not(test), allow(dead_code))]
     screen_curve_table: Vec<u32>,
-    glare_table: Vec<u8>,
-    glass_thickness_table: Vec<u16>,
+    composite_table: ScreenCompositeTable,
     mask_table: Vec<(u16, u16, u16)>,
+    mask_tile: Vec<(u16, u16, u16)>,
     ca_table: CaTable,
     ghost_alpha_table: Vec<u8>,
 }
@@ -1253,11 +1293,21 @@ impl CabinetCompositor {
         let sv_table = build_sv_table(&vignette_table, config.crt_config.scanline_intensity);
         let distortion_table =
             build_distortion_table_with_curvature(config.crt_config.curvature_strength);
+        let packed_distortion_table =
+            PackedDistortionTable::from_distortion_table(&distortion_table);
         let flat_distortion_table = build_flat_distortion_table();
+        let flat_packed_distortion_table =
+            PackedDistortionTable::from_distortion_table(&flat_distortion_table);
         let screen_curve_table = build_screen_curve_table();
         let glare_table = build_glare_table();
         let glass_thickness_table = build_glass_thickness_table();
+        let composite_table =
+            build_screen_composite_table(&screen_curve_table, &glass_thickness_table, &glare_table);
         let mask_table = build_mask_table(
+            &config.crt_config.mask_mode,
+            config.crt_config.mask_intensity,
+        );
+        let mask_tile = build_mask_tile(
             &config.crt_config.mask_mode,
             config.crt_config.mask_intensity,
         );
@@ -1266,17 +1316,19 @@ impl CabinetCompositor {
 
         Self {
             crt_buffer: vec![0; SCREEN_W * SCREEN_H],
+            padded_crt_input: vec![0; 256 * 241 + 1],
             ca_temp: vec![0; SCREEN_W * SCREEN_H],
             tv_frame_bg,
             composite_buffer,
             vignette_table,
             sv_table,
             distortion_table,
-            flat_distortion_table,
+            packed_distortion_table,
+            flat_packed_distortion_table,
             screen_curve_table,
-            glare_table,
-            glass_thickness_table,
+            composite_table,
             mask_table,
+            mask_tile,
             ca_table,
             ghost_alpha_table,
         }
@@ -1291,12 +1343,15 @@ impl CabinetCompositor {
     #[allow(dead_code)]
     fn refresh_mask(&mut self, crt_cfg: &CrtConfig) {
         self.mask_table = build_mask_table(&crt_cfg.mask_mode, crt_cfg.mask_intensity);
+        self.mask_tile = build_mask_tile(&crt_cfg.mask_mode, crt_cfg.mask_intensity);
     }
 
     #[allow(dead_code)]
     fn refresh_crt_tables(&mut self, crt_cfg: &CrtConfig) {
         self.vignette_table = build_vignette_table_with_strength(crt_cfg.vignette_strength);
         self.distortion_table = build_distortion_table_with_curvature(crt_cfg.curvature_strength);
+        self.packed_distortion_table =
+            PackedDistortionTable::from_distortion_table(&self.distortion_table);
         self.sv_table = build_sv_table(&self.vignette_table, crt_cfg.scanline_intensity);
     }
 
@@ -1305,7 +1360,9 @@ impl CabinetCompositor {
             vignette_table: &mut self.vignette_table,
             sv_table: &mut self.sv_table,
             distortion_table: &mut self.distortion_table,
+            packed_distortion_table: &mut self.packed_distortion_table,
             mask_table: &mut self.mask_table,
+            mask_tile: &mut self.mask_tile,
             ca_table: &mut self.ca_table,
             ghost_alpha_table: &mut self.ghost_alpha_table,
         }
@@ -1320,19 +1377,20 @@ impl CabinetCompositor {
         glass_intensity: u8,
         is_menu: bool,
     ) {
-        let dt = if barrel_distortion {
-            &self.distortion_table
+        let pdt = if barrel_distortion {
+            &self.packed_distortion_table
         } else {
-            &self.flat_distortion_table
+            &self.flat_packed_distortion_table
         };
         if crt_enabled {
-            crt_filter(
+            crt_filter_packed(
                 source_256x240,
+                &mut self.padded_crt_input,
                 &mut self.crt_buffer,
                 &self.sv_table,
-                dt,
+                pdt,
                 &config.crt_config,
-                &self.mask_table,
+                &self.mask_tile,
                 config.crt_config.brightness as i32,
                 config.crt_config.contrast as i32,
             );
@@ -1348,7 +1406,7 @@ impl CabinetCompositor {
                 SCREEN_H,
                 config.crt_config.phosphor_warmth as u32,
             );
-            if !is_menu && glass_intensity > 30 {
+            if !is_menu && glass_intensity > 30 && self.ca_table.has_shifts {
                 apply_chromatic_aberration(
                     &mut self.ca_temp,
                     &self.crt_buffer,
@@ -1380,31 +1438,20 @@ impl CabinetCompositor {
             glass_intensity,
             is_menu,
         );
-        composite_screen_fast(
-            &mut self.composite_buffer,
-            &self.tv_frame_bg,
-            &self.crt_buffer,
-            &self.screen_curve_table,
-            WINDOW_WIDTH,
-        );
         let effective_glass = if is_menu {
             glass_intensity.min(MENU_GLASS_INTENSITY_CAP)
         } else {
             glass_intensity
         };
-        if crt_enabled && effective_glass > 0 {
-            apply_glass_effects(
-                &mut self.composite_buffer,
-                &self.crt_buffer,
-                &self.glare_table,
-                &self.glass_thickness_table,
-                &self.ghost_alpha_table,
-                WINDOW_WIDTH,
-                effective_glass,
-                false,
-                SCREEN_W,
-            );
-        }
+        composite_screen_with_glass(
+            &mut self.composite_buffer,
+            &self.tv_frame_bg,
+            &self.crt_buffer,
+            &self.composite_table,
+            WINDOW_WIDTH,
+            effective_glass,
+            crt_enabled && effective_glass > 0,
+        );
     }
 }
 
@@ -3593,6 +3640,72 @@ fn build_mask_table(mode: &CrtMaskMode, mask_intensity: u8) -> Vec<(u16, u16, u1
     table
 }
 
+fn build_mask_tile(mode: &CrtMaskMode, mask_intensity: u8) -> Vec<(u16, u16, u16)> {
+    let intensity = mask_intensity as u32;
+    let inv = 100 - intensity;
+    let bake = |mask_val: u8| -> u16 {
+        ((255u32 * inv + mask_val as u32 * intensity) / 100).min(256) as u16
+    };
+
+    let mut tile = vec![(256u16, 256u16, 256u16); SCREEN_W * MASK_TILE_ROWS];
+    match mode {
+        CrtMaskMode::Off => {}
+        CrtMaskMode::ShadowMask => {
+            for y in 0..MASK_TILE_ROWS {
+                let row_in_cell = y % 2;
+                let col_offset = if (y / 2) % 2 == 0 { 0 } else { 1 };
+                for x in 0..SCREEN_W {
+                    let col_in_cell = (x + col_offset) % 3;
+                    let (r, g, b) = match (row_in_cell, col_in_cell) {
+                        (0, 0) => (255, 180, 180),
+                        (0, 1) => (180, 255, 180),
+                        (0, 2) => (180, 180, 255),
+                        (1, 0) => (220, 160, 160),
+                        (1, 1) => (160, 220, 160),
+                        (1, 2) => (160, 160, 220),
+                        _ => (200, 200, 200),
+                    };
+                    tile[y * SCREEN_W + x] = (bake(r), bake(g), bake(b));
+                }
+            }
+        }
+        CrtMaskMode::ApertureGrille => {
+            for y in 0..MASK_TILE_ROWS {
+                for x in 0..SCREEN_W {
+                    let (r, g, b) = match x % 3 {
+                        0 => (255, 180, 180),
+                        1 => (180, 255, 180),
+                        2 => (180, 180, 255),
+                        _ => unreachable!(),
+                    };
+                    tile[y * SCREEN_W + x] = (bake(r), bake(g), bake(b));
+                }
+            }
+        }
+        CrtMaskMode::SlotMask => {
+            for y in 0..MASK_TILE_ROWS {
+                let row_in_cell = y % 3;
+                let col_offset = if (y / 3) % 2 == 0 { 0 } else { 2 };
+                for x in 0..SCREEN_W {
+                    let col_in_cell = (x + col_offset) % 6;
+                    let (r, g, b) = match row_in_cell {
+                        0 | 1 => match col_in_cell {
+                            0 | 1 => (255, 180, 180),
+                            2 | 3 => (180, 255, 180),
+                            4 | 5 => (180, 180, 255),
+                            _ => unreachable!(),
+                        },
+                        2 => (160, 160, 160),
+                        _ => unreachable!(),
+                    };
+                    tile[y * SCREEN_W + x] = (bake(r), bake(g), bake(b));
+                }
+            }
+        }
+    }
+    tile
+}
+
 struct RepeatTracker {
     up_held: u32,
     down_held: u32,
@@ -4182,6 +4295,31 @@ fn get_screen_resolution() -> (usize, usize) {
     primary_screen_size().unwrap_or((1920, 1080))
 }
 
+fn init_window_presenter(window: &mut Window) {
+    window.set_target_fps(0); // Disabled: custom hybrid pacer handles timing
+    attach_window_file_drop(window.get_window_handle());
+    window.update();
+    configure_window_presenter(window.get_window_handle());
+}
+
+#[inline]
+fn present_window_buffer(window: &mut Window, buffer: &[u32]) -> Result<(), minifb::Error> {
+    let res = window.update_with_buffer(buffer, WINDOW_WIDTH, WINDOW_HEIGHT);
+    if res.is_ok() {
+        present_platform_frame(window.get_window_handle());
+    }
+    res
+}
+
+fn prime_audio_cushion<P: Producer<Item = f32> + Observer>(producer: &mut P, target_fill: usize) {
+    let current = producer.occupied_len();
+    for _ in current..target_fill {
+        if producer.try_push(0.0).is_err() {
+            break;
+        }
+    }
+}
+
 fn toggle_fullscreen_window(window: &mut Window, is_fullscreen: &mut bool, title: &str) {
     *is_fullscreen = !*is_fullscreen;
     if *is_fullscreen {
@@ -4211,8 +4349,7 @@ fn toggle_fullscreen_window(window: &mut Window, is_fullscreen: &mut bool, title
         )
         .expect("Failed to create window");
     }
-    window.set_target_fps(0); // Disabled: custom hybrid pacer handles timing
-    attach_window_file_drop(window.get_window_handle());
+    init_window_presenter(window);
 }
 
 fn oxidenes_version() -> &'static str {
@@ -5848,12 +5985,20 @@ fn step_crt_settings_input(
                     &config.crt_config.mask_mode,
                     config.crt_config.mask_intensity,
                 );
+                *crt_tables.mask_tile = build_mask_tile(
+                    &config.crt_config.mask_mode,
+                    config.crt_config.mask_intensity,
+                );
                 *tables_dirty = true;
             }
             7 => {
                 config.crt_config.mask_intensity =
                     (config.crt_config.mask_intensity as i16 + delta).clamp(0, 100) as u8;
                 *crt_tables.mask_table = build_mask_table(
+                    &config.crt_config.mask_mode,
+                    config.crt_config.mask_intensity,
+                );
+                *crt_tables.mask_tile = build_mask_tile(
                     &config.crt_config.mask_mode,
                     config.crt_config.mask_intensity,
                 );
@@ -5882,6 +6027,8 @@ fn step_crt_settings_input(
                 build_vignette_table_with_strength(config.crt_config.vignette_strength);
             *crt_tables.distortion_table =
                 build_distortion_table_with_curvature(config.crt_config.curvature_strength);
+            *crt_tables.packed_distortion_table =
+                PackedDistortionTable::from_distortion_table(crt_tables.distortion_table);
             *crt_tables.sv_table = build_sv_table(
                 crt_tables.vignette_table,
                 config.crt_config.scanline_intensity,
@@ -9564,11 +9711,10 @@ fn main() {
     .expect("Failed to create window");
 
     init_platform_app(oxidenes_version());
-    attach_window_file_drop(window.get_window_handle());
+    init_window_presenter(&mut window);
 
     let target_fps = if config.region == "pal" { 50 } else { 60 };
     let frame_duration_ns: u64 = 1_000_000_000 / target_fps as u64;
-    window.set_target_fps(0); // Disabled: custom hybrid pacer handles timing
 
     // Initialize gamepad support
     let mut gilrs = Gilrs::new().ok();
@@ -9647,12 +9793,12 @@ fn main() {
         }
     };
 
-    // Pre-fill ring buffer to absorb timing jitter
-    for _ in 0..800 {
-        let _ = producer.try_push(0.0);
-    }
+    // Maintain a ~40ms audio cushion to eliminate macOS CoreAudio underruns
+    let target_audio_fill: usize = ((actual_sample_rate as usize) * 40 / 1000).clamp(1024, 3072);
+    prime_audio_cushion(&mut producer, target_audio_fill);
 
     let mut crt_buffer: Vec<u32> = vec![0; SCREEN_W * SCREEN_H];
+    let mut padded_crt_input: Vec<u32> = vec![0; 256 * 241 + 1];
     let mut ca_temp: Vec<u32> = vec![0; SCREEN_W * SCREEN_H];
 
     // Build static TV frame once at startup (zero per-frame cost)
@@ -9668,11 +9814,21 @@ fn main() {
     // Pre-compute barrel distortion lookup table (configurable curvature)
     let mut distortion_table =
         build_distortion_table_with_curvature(config.crt_config.curvature_strength);
+    let mut packed_distortion_table =
+        PackedDistortionTable::from_distortion_table(&distortion_table);
     let flat_distortion_table = build_flat_distortion_table();
+    let flat_packed_distortion_table =
+        PackedDistortionTable::from_distortion_table(&flat_distortion_table);
     let screen_curve_table = build_screen_curve_table();
     let glare_table = build_glare_table();
     let glass_thickness_table = build_glass_thickness_table();
+    let composite_table =
+        build_screen_composite_table(&screen_curve_table, &glass_thickness_table, &glare_table);
     let mut mask_table = build_mask_table(
+        &config.crt_config.mask_mode,
+        config.crt_config.mask_intensity,
+    );
+    let mut mask_tile = build_mask_tile(
         &config.crt_config.mask_mode,
         config.crt_config.mask_intensity,
     );
@@ -9682,6 +9838,8 @@ fn main() {
     let mut glass_intensity = config.glass_intensity;
     let mut ca_table = build_ca_table(SCREEN_W, SCREEN_H, glass_intensity);
     let mut ghost_alpha_table = build_ghost_alpha_table(glass_intensity);
+    let mut config_save_debounce: u8 = 0;
+    let mut was_active_gameplay = false;
     let mut audio_swap_buf: Vec<f32> = Vec::with_capacity(2048);
     // Menu framebuffer (256x240, same as NES PPU output)
     let mut menu_framebuffer = vec![0u32; 256 * 240];
@@ -9890,6 +10048,13 @@ fn main() {
         let mut next_state: Option<EmulatorState> = None;
         let mut should_quit = false;
 
+        if config_save_debounce > 0 {
+            config_save_debounce -= 1;
+            if config_save_debounce == 0 {
+                save_config(&config);
+            }
+        }
+
         sound_cooldown = sound_cooldown.saturating_sub(1);
 
         let ctrl_held = window.is_key_down(Key::LeftCtrl) || window.is_key_down(Key::RightCtrl);
@@ -10024,7 +10189,7 @@ fn main() {
                         };
                         audio_volume = (audio_volume as i32 + delta).clamp(0, 100) as u32;
                         config.audio_volume = audio_volume;
-                        save_config(&config);
+                        config_save_debounce = 30;
                         play_menu_sound(
                             &mut producer,
                             MenuSound::Cursor,
@@ -10076,6 +10241,10 @@ fn main() {
         for &act in &frame_actions {
             match act {
                 DesktopMenuAction::QuitApp => {
+                    if config_save_debounce > 0 {
+                        save_config(&config);
+                        config_save_debounce = 0;
+                    }
                     if let Some(ref bus) = game_bus {
                         auto_save_sram(bus, &config);
                     }
@@ -10100,6 +10269,16 @@ fn main() {
         }
 
         let queued_paths = drain_open_paths();
+
+        let is_active_gameplay = matches!(emulator_state, EmulatorState::Game)
+            && !game_ui.paused
+            && !game_ui.quick_overlay;
+        discovery_worker.set_gameplay_active(is_active_gameplay);
+        if is_active_gameplay && !was_active_gameplay {
+            frame_start = std::time::Instant::now();
+            prime_audio_cushion(&mut producer, target_audio_fill);
+        }
+        was_active_gameplay = is_active_gameplay;
 
         match emulator_state {
             EmulatorState::Menu(ref mut menu) => {
@@ -10586,7 +10765,9 @@ fn main() {
                             vignette_table: &mut vignette_table,
                             sv_table: &mut sv_table,
                             distortion_table: &mut distortion_table,
+                            packed_distortion_table: &mut packed_distortion_table,
                             mask_table: &mut mask_table,
+                            mask_tile: &mut mask_tile,
                             ca_table: &mut ca_table,
                             ghost_alpha_table: &mut ghost_alpha_table,
                         };
@@ -10669,7 +10850,9 @@ fn main() {
                             vignette_table: &mut vignette_table,
                             sv_table: &mut sv_table,
                             distortion_table: &mut distortion_table,
+                            packed_distortion_table: &mut packed_distortion_table,
                             mask_table: &mut mask_table,
+                            mask_tile: &mut mask_tile,
                             ca_table: &mut ca_table,
                             ghost_alpha_table: &mut ghost_alpha_table,
                         };
@@ -11743,19 +11926,20 @@ fn main() {
                                     15,
                                     0xF8D878,
                                 );
-                                let dt = if barrel_distortion {
-                                    &distortion_table
+                                let pdt = if barrel_distortion {
+                                    &packed_distortion_table
                                 } else {
-                                    &flat_distortion_table
+                                    &flat_packed_distortion_table
                                 };
                                 if crt_enabled {
-                                    crt_filter(
+                                    crt_filter_packed(
                                         &menu_framebuffer,
+                                        &mut padded_crt_input,
                                         &mut crt_buffer,
                                         &sv_table,
-                                        dt,
+                                        pdt,
                                         &config.crt_config,
-                                        &mask_table,
+                                        &mask_tile,
                                         config.crt_config.brightness as i32,
                                         config.crt_config.contrast as i32,
                                     );
@@ -11775,18 +11959,16 @@ fn main() {
                                 } else {
                                     scale_simple(&menu_framebuffer, &mut crt_buffer);
                                 }
-                                composite_screen_fast(
+                                composite_screen_with_glass(
                                     &mut composite_buffer,
                                     &tv_frame_bg,
                                     &crt_buffer,
-                                    &screen_curve_table,
+                                    &composite_table,
                                     WINDOW_WIDTH,
+                                    0,
+                                    false,
                                 );
-                                let _ = window.update_with_buffer(
-                                    &composite_buffer,
-                                    WINDOW_WIDTH,
-                                    WINDOW_HEIGHT,
-                                );
+                                let _ = present_window_buffer(&mut window, &composite_buffer);
 
                                 match Cartridge::new_with_romdb(&rom_data, Some(&romdb)) {
                                     Ok(cart) => {
@@ -12041,19 +12223,20 @@ fn main() {
                 }
 
                 // Keep menu text crisp while retaining the cabinet's CRT character.
-                let dt = if barrel_distortion {
-                    &distortion_table
+                let pdt = if barrel_distortion {
+                    &packed_distortion_table
                 } else {
-                    &flat_distortion_table
+                    &flat_packed_distortion_table
                 };
                 if crt_enabled {
-                    crt_filter(
+                    crt_filter_packed(
                         &menu_framebuffer,
+                        &mut padded_crt_input,
                         &mut crt_buffer,
                         &sv_table,
-                        dt,
+                        pdt,
                         &config.crt_config,
-                        &mask_table,
+                        &mask_tile,
                         config.crt_config.brightness as i32,
                         config.crt_config.contrast as i32,
                     );
@@ -12073,30 +12256,18 @@ fn main() {
                 } else {
                     scale_simple(&menu_framebuffer, &mut crt_buffer);
                 }
-                composite_screen_fast(
+                let menu_glass_intensity = glass_intensity.min(MENU_GLASS_INTENSITY_CAP);
+                composite_screen_with_glass(
                     &mut composite_buffer,
                     &tv_frame_bg,
                     &crt_buffer,
-                    &screen_curve_table,
+                    &composite_table,
                     WINDOW_WIDTH,
+                    menu_glass_intensity,
+                    crt_enabled && menu_glass_intensity > 0,
                 );
-                let menu_glass_intensity = glass_intensity.min(MENU_GLASS_INTENSITY_CAP);
-                if crt_enabled && menu_glass_intensity > 0 {
-                    apply_glass_effects(
-                        &mut composite_buffer,
-                        &crt_buffer,
-                        &glare_table,
-                        &glass_thickness_table,
-                        &ghost_alpha_table,
-                        WINDOW_WIDTH,
-                        menu_glass_intensity,
-                        false,
-                        SCREEN_W,
-                    );
-                }
 
-                window
-                    .update_with_buffer(&composite_buffer, WINDOW_WIDTH, WINDOW_HEIGHT)
+                present_window_buffer(&mut window, &composite_buffer)
                     .expect("Failed to update window");
             }
 
@@ -12104,13 +12275,7 @@ fn main() {
                 let mut exit_game_for_menu: Option<MenuState> = None;
                 let saves_dir = save_state_dir();
 
-                if discovery_worker.poll_watched_changes(&config) {
-                    refresh_valid_lists(&config, &mut favorites_valid, &mut recents_valid);
-                    if config.auto_discover_roms {
-                        discovery_worker.trigger_scan(&config);
-                    }
-                }
-                if discovery_worker.poll_completed().is_some() {
+                if game_ui.paused && discovery_worker.poll_completed().is_some() {
                     refresh_valid_lists(&config, &mut favorites_valid, &mut recents_valid);
                 }
 
@@ -12164,6 +12329,9 @@ fn main() {
                                     m.is_scanning = discovery_worker.is_scanning();
                                     exit_game_for_menu = Some(m);
                                     break;
+                                } else {
+                                    frame_start = std::time::Instant::now();
+                                    prime_audio_cushion(&mut producer, target_audio_fill);
                                 }
                             }
                             DesktopMenuAction::OpenRomFolder => {
@@ -12196,6 +12364,9 @@ fn main() {
                                     m.submenu = Some(SubMenu::RomShelf(shelf));
                                     exit_game_for_menu = Some(m);
                                     break;
+                                } else {
+                                    frame_start = std::time::Instant::now();
+                                    prime_audio_cushion(&mut producer, target_audio_fill);
                                 }
                             }
                             DesktopMenuAction::PlayOxideRunner => {
@@ -12273,6 +12444,10 @@ fn main() {
                 }
 
                 if let Some(mut menu_state) = exit_game_for_menu {
+                    if config_save_debounce > 0 {
+                        save_config(&config);
+                        config_save_debounce = 0;
+                    }
                     let _ = eject_game_to_metaos(
                         &mut game_bus,
                         &mut game_cpu,
@@ -12433,6 +12608,10 @@ fn main() {
                             }
                         }
                         if step_res.eject_to_metaos {
+                            if config_save_debounce > 0 {
+                                save_config(&config);
+                                config_save_debounce = 0;
+                            }
                             let menu = eject_game_to_metaos(
                                 &mut game_bus,
                                 &mut game_cpu,
@@ -12489,6 +12668,29 @@ fn main() {
                             } else {
                                 let fast_forward = window.is_key_down(Key::Tab);
                                 let frame_count = if fast_forward { 4 } else { 1 };
+                                let base_clock = if config.region == "pal" {
+                                    1_662_607.0
+                                } else {
+                                    1_789_773.0
+                                };
+                                if fast_forward {
+                                    bus.set_apu_clock_and_sample_rate(
+                                        base_clock,
+                                        actual_sample_rate,
+                                    );
+                                } else {
+                                    let occupied = producer.occupied_len();
+                                    if occupied == 0 {
+                                        prime_audio_cushion(&mut producer, target_audio_fill / 2);
+                                    }
+                                    let error = (occupied as f64 - target_audio_fill as f64)
+                                        / (target_audio_fill as f64);
+                                    let adj = (error * 0.004).clamp(-0.005, 0.005);
+                                    bus.set_apu_clock_and_sample_rate(
+                                        base_clock * (1.0 + adj),
+                                        actual_sample_rate,
+                                    );
+                                }
 
                                 for ff in 0..frame_count {
                                     // Run one frame of emulation
@@ -12536,9 +12738,8 @@ fn main() {
 
                                 // Lua scripting: run per-frame callback
                                 if let Some(ref mut script) = script_engine {
-                                    let ram_snapshot = bus.ram_snapshot();
                                     if let Err(e) =
-                                        script.on_frame(&ram_snapshot, frame_counter as u64)
+                                        script.on_frame(bus.cpu_ram(), frame_counter as u64)
                                     {
                                         eprintln!("[scripting] {}", e);
                                     }
@@ -12557,8 +12758,7 @@ fn main() {
 
                                 // Achievement system: check RAM conditions each frame
                                 {
-                                    let ram_snapshot = bus.ram_snapshot();
-                                    achievement_engine.check_frame(&ram_snapshot);
+                                    achievement_engine.check_frame(bus.cpu_ram());
                                     achievement_engine.tick_notifications();
                                 }
                             }
@@ -12710,6 +12910,10 @@ fn main() {
                         if start_held && select_held {
                             game_ui.quit_hold_frames += 1;
                             if game_ui.quit_hold_frames >= 60 {
+                                if config_save_debounce > 0 {
+                                    save_config(&config);
+                                    config_save_debounce = 0;
+                                }
                                 let menu = eject_game_to_metaos(
                                     &mut game_bus,
                                     &mut game_cpu,
@@ -12844,7 +13048,7 @@ fn main() {
                         if window.is_key_pressed(Key::M, KeyRepeat::No) {
                             if audio_volume > 0 {
                                 config.audio_volume = audio_volume;
-                                save_config(&config);
+                                config_save_debounce = 30;
                                 audio_volume = 0;
                                 overlay_message = Some("VOLUME: [..........] MUTED".to_string());
                             } else {
@@ -12863,7 +13067,7 @@ fn main() {
                         if window.is_key_pressed(Key::F1, KeyRepeat::No) {
                             crt_enabled = !crt_enabled;
                             config.crt_enabled = crt_enabled;
-                            save_config(&config);
+                            config_save_debounce = 30;
                             overlay_message = Some(if crt_enabled {
                                 "CRT FILTER: ON".to_string()
                             } else {
@@ -12876,7 +13080,7 @@ fn main() {
                         if window.is_key_pressed(Key::Minus, KeyRepeat::Yes) {
                             config.crt_config.brightness =
                                 (config.crt_config.brightness as i16 - 5).clamp(-50, 50) as i8;
-                            save_config(&config);
+                            config_save_debounce = 30;
                             osd_type = OsdType::Brightness;
                             osd_value = config.crt_config.brightness as i32;
                             osd_timer = 120;
@@ -12884,7 +13088,7 @@ fn main() {
                         if window.is_key_pressed(Key::Equal, KeyRepeat::Yes) {
                             config.crt_config.brightness =
                                 (config.crt_config.brightness as i16 + 5).clamp(-50, 50) as i8;
-                            save_config(&config);
+                            config_save_debounce = 30;
                             osd_type = OsdType::Brightness;
                             osd_value = config.crt_config.brightness as i32;
                             osd_timer = 120;
@@ -12892,7 +13096,7 @@ fn main() {
                         if window.is_key_pressed(Key::LeftBracket, KeyRepeat::Yes) {
                             config.crt_config.contrast =
                                 (config.crt_config.contrast as i16 - 5).clamp(-50, 50) as i8;
-                            save_config(&config);
+                            config_save_debounce = 30;
                             osd_type = OsdType::Contrast;
                             osd_value = config.crt_config.contrast as i32;
                             osd_timer = 120;
@@ -12900,7 +13104,7 @@ fn main() {
                         if window.is_key_pressed(Key::RightBracket, KeyRepeat::Yes) {
                             config.crt_config.contrast =
                                 (config.crt_config.contrast as i16 + 5).clamp(-50, 50) as i8;
-                            save_config(&config);
+                            config_save_debounce = 30;
                             osd_type = OsdType::Contrast;
                             osd_value = config.crt_config.contrast as i32;
                             osd_timer = 120;
@@ -13031,6 +13235,10 @@ fn main() {
                                 }
                             }
                             if step_res.eject_to_metaos {
+                                if config_save_debounce > 0 {
+                                    save_config(&config);
+                                    config_save_debounce = 0;
+                                }
                                 let menu = eject_game_to_metaos(
                                     &mut game_bus,
                                     &mut game_cpu,
@@ -13079,10 +13287,10 @@ fn main() {
                     };
                     // Render game frame (skip when paused or overlay active — they have own rendering)
                     if !game_ui.paused && !game_ui.quick_overlay {
-                        let dt = if barrel_distortion {
-                            &distortion_table
+                        let pdt = if barrel_distortion {
+                            &packed_distortion_table
                         } else {
-                            &flat_distortion_table
+                            &flat_packed_distortion_table
                         };
 
                         // Stage 1: CRT filter (or passthrough scale)
@@ -13092,13 +13300,14 @@ fn main() {
                             None
                         };
                         if crt_enabled {
-                            crt_filter(
+                            crt_filter_packed(
                                 &bus.ppu.frame_data,
+                                &mut padded_crt_input,
                                 &mut crt_buffer,
                                 &sv_table,
-                                dt,
+                                pdt,
                                 &config.crt_config,
-                                &mask_table,
+                                &mask_tile,
                                 config.crt_config.brightness as i32,
                                 config.crt_config.contrast as i32,
                             );
@@ -13130,7 +13339,7 @@ fn main() {
                                 config.crt_config.phosphor_warmth as u32,
                             );
                             // Apply chromatic aberration to crt_buffer (screen area only)
-                            if glass_intensity > 30 {
+                            if glass_intensity > 30 && ca_table.has_shifts {
                                 apply_chromatic_aberration(
                                     &mut ca_temp,
                                     &crt_buffer,
@@ -13145,44 +13354,24 @@ fn main() {
                             perf_snapshot.bloom_us = t.elapsed().as_micros() as u32;
                         }
 
-                        // Stage 3: Composite game output into TV frame
+                        // Stage 3 + Stage 4: Composite game output into TV frame with CRT glass effects
                         let t_composite = if do_detail_sample {
                             Some(std::time::Instant::now())
                         } else {
                             None
                         };
-                        composite_screen_fast(
+                        composite_screen_with_glass(
                             &mut composite_buffer,
                             &tv_frame_bg,
                             &crt_buffer,
-                            &screen_curve_table,
+                            &composite_table,
                             WINDOW_WIDTH,
+                            glass_intensity,
+                            crt_enabled && glass_intensity > 0,
                         );
                         if let Some(t) = t_composite {
                             perf_snapshot.composite_us = t.elapsed().as_micros() as u32;
-                        }
-
-                        // Stage 4: Glass / bezel effects
-                        let t_glass = if do_detail_sample {
-                            Some(std::time::Instant::now())
-                        } else {
-                            None
-                        };
-                        if crt_enabled && glass_intensity > 0 {
-                            apply_glass_effects(
-                                &mut composite_buffer,
-                                &crt_buffer,
-                                &glare_table,
-                                &glass_thickness_table,
-                                &ghost_alpha_table,
-                                WINDOW_WIDTH,
-                                glass_intensity,
-                                false,
-                                SCREEN_W,
-                            );
-                        }
-                        if let Some(t) = t_glass {
-                            perf_snapshot.glass_us = t.elapsed().as_micros() as u32;
+                            perf_snapshot.glass_us = 0;
                         }
                     } // end if !paused && !quick_overlay
 
@@ -13982,19 +14171,20 @@ fn main() {
                             &current_rom_name,
                             &current_rom_path,
                         );
-                        let dt = if barrel_distortion {
-                            &distortion_table
+                        let pdt = if barrel_distortion {
+                            &packed_distortion_table
                         } else {
-                            &flat_distortion_table
+                            &flat_packed_distortion_table
                         };
                         if crt_enabled {
-                            crt_filter(
+                            crt_filter_packed(
                                 &menu_framebuffer,
+                                &mut padded_crt_input,
                                 &mut crt_buffer,
                                 &sv_table,
-                                dt,
+                                pdt,
                                 &config.crt_config,
-                                &mask_table,
+                                &mask_tile,
                                 config.crt_config.brightness as i32,
                                 config.crt_config.contrast as i32,
                             );
@@ -14013,27 +14203,16 @@ fn main() {
                         } else {
                             scale_simple(&menu_framebuffer, &mut crt_buffer);
                         }
-                        composite_screen_fast(
+                        let effective_glass = glass_intensity.min(MENU_GLASS_INTENSITY_CAP);
+                        composite_screen_with_glass(
                             &mut composite_buffer,
                             &tv_frame_bg,
                             &crt_buffer,
-                            &screen_curve_table,
+                            &composite_table,
                             WINDOW_WIDTH,
+                            effective_glass,
+                            crt_enabled && effective_glass > 0,
                         );
-                        let effective_glass = glass_intensity.min(MENU_GLASS_INTENSITY_CAP);
-                        if crt_enabled && effective_glass > 0 {
-                            apply_glass_effects(
-                                &mut composite_buffer,
-                                &crt_buffer,
-                                &glare_table,
-                                &glass_thickness_table,
-                                &ghost_alpha_table,
-                                WINDOW_WIDTH,
-                                effective_glass,
-                                false,
-                                SCREEN_W,
-                            );
-                        }
                     } else if game_ui.quick_overlay {
                         game_ui.pause_cursor_timer += 1;
                         if game_ui.pause_cursor_timer >= 30 {
@@ -14047,19 +14226,20 @@ fn main() {
                             &config,
                             &current_rom_path,
                         );
-                        let dt = if barrel_distortion {
-                            &distortion_table
+                        let pdt = if barrel_distortion {
+                            &packed_distortion_table
                         } else {
-                            &flat_distortion_table
+                            &flat_packed_distortion_table
                         };
                         if crt_enabled {
-                            crt_filter(
+                            crt_filter_packed(
                                 &menu_framebuffer,
+                                &mut padded_crt_input,
                                 &mut crt_buffer,
                                 &sv_table,
-                                dt,
+                                pdt,
                                 &config.crt_config,
-                                &mask_table,
+                                &mask_tile,
                                 config.crt_config.brightness as i32,
                                 config.crt_config.contrast as i32,
                             );
@@ -14078,31 +14258,19 @@ fn main() {
                         } else {
                             scale_simple(&menu_framebuffer, &mut crt_buffer);
                         }
-                        composite_screen_fast(
+                        let effective_glass = glass_intensity.min(MENU_GLASS_INTENSITY_CAP);
+                        composite_screen_with_glass(
                             &mut composite_buffer,
                             &tv_frame_bg,
                             &crt_buffer,
-                            &screen_curve_table,
+                            &composite_table,
                             WINDOW_WIDTH,
+                            effective_glass,
+                            crt_enabled && effective_glass > 0,
                         );
-                        let effective_glass = glass_intensity.min(MENU_GLASS_INTENSITY_CAP);
-                        if crt_enabled && effective_glass > 0 {
-                            apply_glass_effects(
-                                &mut composite_buffer,
-                                &crt_buffer,
-                                &glare_table,
-                                &glass_thickness_table,
-                                &ghost_alpha_table,
-                                WINDOW_WIDTH,
-                                effective_glass,
-                                false,
-                                SCREEN_W,
-                            );
-                        }
                     }
 
-                    window
-                        .update_with_buffer(&composite_buffer, WINDOW_WIDTH, WINDOW_HEIGHT)
+                    present_window_buffer(&mut window, &composite_buffer)
                         .expect("Failed to update window");
                 } else {
                     let mut m = MenuState::new();
@@ -14124,13 +14292,18 @@ fn main() {
 
         // === Hybrid frame pacer: sleep coarse + spin-wait precise ===
         {
+            #[cfg(target_os = "windows")]
+            const SPIN_MARGIN: std::time::Duration = std::time::Duration::from_micros(1500);
+            #[cfg(not(target_os = "windows"))]
+            const SPIN_MARGIN: std::time::Duration = std::time::Duration::from_micros(500);
+
             let elapsed = frame_start.elapsed();
             let target = std::time::Duration::from_nanos(frame_duration_ns);
             if elapsed < target {
                 let remaining = target - elapsed;
-                // Sleep for most of the remaining time (leave 2ms for spin-wait)
-                if remaining > std::time::Duration::from_millis(2) {
-                    std::thread::sleep(remaining - std::time::Duration::from_millis(2));
+                // Sleep for most of the remaining time, leaving a short spin margin
+                if remaining > SPIN_MARGIN {
+                    std::thread::sleep(remaining - SPIN_MARGIN);
                 }
                 // Spin-wait for precise timing
                 while frame_start.elapsed() < target {
@@ -14138,12 +14311,10 @@ fn main() {
                 }
             }
             let now = std::time::Instant::now();
-            let next = frame_start + std::time::Duration::from_nanos(frame_duration_ns);
+            let next = frame_start + target;
             frame_start = match now.checked_duration_since(next) {
-                // More than 3 frames behind: reset to prevent burst catch-up
-                Some(behind) if behind > std::time::Duration::from_nanos(frame_duration_ns * 3) => {
-                    now
-                }
+                // More than 1 frame behind: reset to prevent burst catch-up
+                Some(behind) if behind > target => now,
                 // Normal case: advance to ideal next frame time (additive timing)
                 _ => next,
             };
@@ -14275,11 +14446,10 @@ fn handle_input(
     stick_state_p1: &mut AnalogStickState,
     stick_state_p2: &mut AnalogStickState,
 ) -> (bool, bool, bool, bool) {
-    let keys = window.get_keys();
     let turbo_active = (frame_counter / 2).is_multiple_of(2); // ~15Hz: ON 2 frames, OFF 2 frames
 
     let mut input_pair =
-        keyboard_pair_from_minifb_keys(input_bindings, |key| keys.contains(&key), turbo_active);
+        keyboard_pair_from_minifb_keys(input_bindings, |key| window.is_key_down(key), turbo_active);
     let mut l_trigger = false;
     let mut r_trigger = false;
 
@@ -15030,6 +15200,7 @@ fn blend_rgb_256(bg: u32, fg: u32, fg_cov: u32) -> u32 {
     rb | ((g & 0xFF) << 8)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn composite_screen_fast(
     result: &mut [u32],
     tv_frame_bg: &[u32],
@@ -15067,6 +15238,190 @@ fn composite_screen_fast(
                 let bg = unsafe { *tv_frame_bg.get_unchecked(dst_idx) };
                 blend_rgb_256(bg, shaded, coverage)
             };
+            unsafe {
+                *result.get_unchecked_mut(dst_idx) = out;
+            }
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ScreenCompositeCell {
+    coverage: u16,
+    shade: u16,
+    thickness: u16,
+    glare_base: u8,
+    _pad: u8,
+}
+
+struct ScreenCompositeTable {
+    cells: Vec<ScreenCompositeCell>,
+    row_spans: Vec<(u16, u16)>,
+}
+
+fn build_screen_composite_table(
+    screen_curve_table: &[u32],
+    thickness_table: &[u16],
+    glare_table: &[u8],
+) -> ScreenCompositeTable {
+    const CORNER_R: usize = SCREEN_CURVE_CORNER_R;
+    const CORNER_R_SQ: usize = CORNER_R * CORNER_R;
+    let corner_x_max = SCREEN_W - CORNER_R;
+    let corner_y_max = SCREEN_H - CORNER_R;
+    let total = SCREEN_W * SCREEN_H;
+    let mut cells = Vec::with_capacity(total);
+    let mut row_spans = Vec::with_capacity(SCREEN_H);
+
+    for y in 0..SCREEN_H {
+        let in_top = y < CORNER_R;
+        let in_bottom = y >= corner_y_max;
+        let mut first_active = usize::MAX;
+        let mut last_active = 0usize;
+
+        for x in 0..SCREEN_W {
+            let idx = y * SCREEN_W + x;
+            let sample = screen_curve_table[idx];
+            let coverage = (sample >> SCREEN_CURVE_COV_SHIFT) as u16;
+            let shade = (sample & SCREEN_CURVE_SHADE_MASK) as u16;
+
+            let in_corner_skip = if (in_top || in_bottom) && (x < CORNER_R || x >= corner_x_max) {
+                let cx = if x < CORNER_R {
+                    CORNER_R
+                } else {
+                    SCREEN_W - 1 - CORNER_R
+                };
+                let cy = if in_top {
+                    CORNER_R
+                } else {
+                    SCREEN_H - 1 - CORNER_R
+                };
+                sq_dist(x, y, cx, cy) > CORNER_R_SQ
+            } else {
+                false
+            };
+
+            let thickness = if in_corner_skip {
+                u16::MAX
+            } else {
+                thickness_table[idx]
+            };
+
+            if coverage > 0 || thickness != u16::MAX {
+                if first_active == usize::MAX {
+                    first_active = x;
+                }
+                last_active = x;
+            }
+
+            cells.push(ScreenCompositeCell {
+                coverage,
+                shade,
+                thickness,
+                glare_base: glare_table[idx],
+                _pad: 0,
+            });
+        }
+
+        if first_active == usize::MAX {
+            row_spans.push((0, 0));
+        } else {
+            row_spans.push((first_active as u16, (last_active + 1) as u16));
+        }
+    }
+
+    ScreenCompositeTable { cells, row_spans }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn composite_screen_with_glass(
+    result: &mut [u32],
+    tv_frame_bg: &[u32],
+    game_output: &[u32],
+    comp_table: &ScreenCompositeTable,
+    window_width: usize,
+    glass_intensity: u8,
+    apply_glass: bool,
+) {
+    debug_assert!(comp_table.cells.len() >= SCREEN_W * SCREEN_H);
+    debug_assert!(tv_frame_bg.len() >= (SCREEN_Y + SCREEN_H) * window_width);
+
+    let intensity_factor = glass_intensity as u32;
+    let tint_strength = intensity_factor * 10 / 100;
+    let do_glass = apply_glass && intensity_factor > 0;
+    let apply_tint = tint_strength > 1;
+
+    for dst_y in 0..SCREEN_H {
+        let dst_row_start = (dst_y + SCREEN_Y) * window_width + SCREEN_X;
+        let table_row_start = dst_y * SCREEN_W;
+        let (span_start, span_end) = unsafe { *comp_table.row_spans.get_unchecked(dst_y) };
+        let x_start = span_start as usize;
+        let x_end = span_end as usize;
+
+        if x_start >= x_end {
+            result[dst_row_start..dst_row_start + SCREEN_W]
+                .copy_from_slice(&tv_frame_bg[dst_row_start..dst_row_start + SCREEN_W]);
+            continue;
+        }
+        if x_start > 0 {
+            result[dst_row_start..dst_row_start + x_start]
+                .copy_from_slice(&tv_frame_bg[dst_row_start..dst_row_start + x_start]);
+        }
+        if x_end < SCREEN_W {
+            result[dst_row_start + x_end..dst_row_start + SCREEN_W]
+                .copy_from_slice(&tv_frame_bg[dst_row_start + x_end..dst_row_start + SCREEN_W]);
+        }
+
+        for dst_x in x_start..x_end {
+            let src_idx = table_row_start + dst_x;
+            let dst_idx = dst_row_start + dst_x;
+            let cell = unsafe { *comp_table.cells.get_unchecked(src_idx) };
+            let coverage = cell.coverage as u32;
+
+            let mut out = if coverage == 0 {
+                unsafe { *tv_frame_bg.get_unchecked(dst_idx) }
+            } else {
+                let shade = cell.shade as u32;
+                let pixel = unsafe { *game_output.get_unchecked(src_idx) };
+                let shaded = if shade == 256 {
+                    pixel
+                } else {
+                    scale_pixel(pixel, shade)
+                };
+                if coverage >= 256 {
+                    shaded
+                } else {
+                    let bg = unsafe { *tv_frame_bg.get_unchecked(dst_idx) };
+                    blend_rgb_256(bg, shaded, coverage)
+                }
+            };
+
+            if do_glass && cell.thickness != u16::MAX {
+                let mut r = (out >> 16) & 0xFF;
+                let mut g = (out >> 8) & 0xFF;
+                let mut b = out & 0xFF;
+
+                let grey = ((r + g + b) * 171) >> 9;
+
+                if apply_tint {
+                    let thickness = 256 + cell.thickness as u32;
+                    let tint = (tint_strength * thickness) >> 8;
+
+                    r += (grey.saturating_sub(r) * tint * 205) >> 13;
+                    g += (grey.saturating_sub(g) * tint * 182) >> 13;
+                    b = b.saturating_sub((tint * 171) >> 9);
+                }
+
+                let glare_base = cell.glare_base as u32;
+                let glare =
+                    (glare_base * intensity_factor * (200_u32.saturating_sub(grey)) * 29) >> 19;
+                r = (r + glare).min(255);
+                g = (g + glare + ((glare * 9) >> 7)).min(255);
+                b = (b + glare + ((glare * 29) >> 7)).min(255);
+
+                out = (r << 16) | (g << 8) | b;
+            }
+
             unsafe {
                 *result.get_unchecked_mut(dst_idx) = out;
             }
@@ -15176,6 +15531,7 @@ fn build_ghost_alpha_table(glass_intensity: u8) -> Vec<u8> {
 
 /// Combined glass effects: tint + specular glare + internal ghost reflection.
 /// Single pass over the screen area — eliminates one full buffer traversal.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn apply_glass_effects(
     buffer: &mut [u32],
@@ -15250,6 +15606,8 @@ fn apply_glass_effects(
 struct CaTable {
     /// For each pixel index (y * width + x): (shift_x, shift_y) in pixels (i16).
     shifts: Vec<(i16, i16)>,
+    row_spans: Vec<(u16, u16)>,
+    has_shifts: bool,
 }
 
 fn build_ca_table(width: usize, height: usize, glass_intensity: u8) -> CaTable {
@@ -15258,8 +15616,12 @@ fn build_ca_table(width: usize, height: usize, glass_intensity: u8) -> CaTable {
     let cy = height as f64 / 2.0;
     let max_shift = 1.5; // max pixel shift at full intensity at edges
     let mut shifts = vec![(0i16, 0i16); width * height];
+    let mut row_spans = Vec::with_capacity(height);
+    let mut has_shifts = false;
 
     for y in 0..height {
+        let mut first_x = usize::MAX;
+        let mut last_x = 0usize;
         for x in 0..width {
             let dx = (x as f64 - cx) / cx; // normalized -1..1
             let dy = (y as f64 - cy) / cy;
@@ -15272,12 +15634,26 @@ fn build_ca_table(width: usize, height: usize, glass_intensity: u8) -> CaTable {
                 let sy = (dy * edge_factor * max_shift * strength) as i16;
                 if sx != 0 || sy != 0 {
                     shifts[y * width + x] = (sx, sy);
+                    has_shifts = true;
+                    if first_x == usize::MAX {
+                        first_x = x;
+                    }
+                    last_x = x;
                 }
             }
         }
+        if first_x == usize::MAX {
+            row_spans.push((0, 0));
+        } else {
+            row_spans.push((first_x as u16, (last_x + 1) as u16));
+        }
     }
 
-    CaTable { shifts }
+    CaTable {
+        shifts,
+        row_spans,
+        has_shifts,
+    }
 }
 
 // Optimized: Use unsafe for bounds-checked accesses, inline function
@@ -15289,12 +15665,33 @@ fn apply_chromatic_aberration(
     width: usize,
     height: usize,
 ) {
+    if !ca_table.has_shifts {
+        let total = width * height;
+        buffer[..total].copy_from_slice(&source[..total]);
+        return;
+    }
+
     let w = width as i32;
     let h = height as i32;
 
     for y in 0..height {
         let row = y * width;
-        for x in 0..width {
+        let (span_start, span_end) = unsafe { *ca_table.row_spans.get_unchecked(y) };
+        let x_start = span_start as usize;
+        let x_end = span_end as usize;
+
+        if x_start >= x_end {
+            buffer[row..row + width].copy_from_slice(&source[row..row + width]);
+            continue;
+        }
+        if x_start > 0 {
+            buffer[row..row + x_start].copy_from_slice(&source[row..row + x_start]);
+        }
+        if x_end < width {
+            buffer[row + x_end..row + width].copy_from_slice(&source[row + x_end..row + width]);
+        }
+
+        for x in x_start..x_end {
             let (sx, sy) = unsafe { *ca_table.shifts.get_unchecked(row + x) };
             if sx == 0 && sy == 0 {
                 unsafe {
@@ -17350,6 +17747,127 @@ mod tests {
             assert!(outside_back.back);
 
             let _ = fs::remove_dir_all(root);
+        }
+
+        #[test]
+        fn composite_screen_with_glass_matches_two_pass_reference() {
+            let mut tv_frame_bg = Vec::new();
+            build_tv_frame(&mut tv_frame_bg);
+            let curve = build_screen_curve_table();
+            let glare = build_glare_table();
+            let thickness = build_glass_thickness_table();
+            let comp_table = build_screen_composite_table(&curve, &thickness, &glare);
+            let ghost_alpha = build_ghost_alpha_table(60);
+
+            let game_output: Vec<u32> = (0..SCREEN_W * SCREEN_H)
+                .map(|i| {
+                    (((i * 17) & 0xFF) << 16 | ((i * 31) & 0xFF) << 8 | ((i * 7) & 0xFF)) as u32
+                })
+                .collect();
+
+            let mut ref_buf = tv_frame_bg.clone();
+            let mut fused_buf = tv_frame_bg.clone();
+
+            for intensity in [0u8, 35, 60, 100] {
+                composite_screen_fast(
+                    &mut ref_buf,
+                    &tv_frame_bg,
+                    &game_output,
+                    &curve,
+                    WINDOW_WIDTH,
+                );
+                if intensity > 0 {
+                    apply_glass_effects(
+                        &mut ref_buf,
+                        &game_output,
+                        &glare,
+                        &thickness,
+                        &ghost_alpha,
+                        WINDOW_WIDTH,
+                        intensity,
+                        false,
+                        SCREEN_W,
+                    );
+                }
+
+                composite_screen_with_glass(
+                    &mut fused_buf,
+                    &tv_frame_bg,
+                    &game_output,
+                    &comp_table,
+                    WINDOW_WIDTH,
+                    intensity,
+                    intensity > 0,
+                );
+
+                assert_eq!(
+                    fused_buf, ref_buf,
+                    "fused compositor diverged at glass_intensity={intensity}"
+                );
+            }
+        }
+
+        #[test]
+        fn ca_table_gates_zero_shift_default_and_recovers_high_intensity() {
+            let ca_default = build_ca_table(SCREEN_W, SCREEN_H, 60);
+            assert!(
+                !ca_default.has_shifts,
+                "default glass_intensity=60 should have zero integer CA shifts"
+            );
+
+            let ca_high = build_ca_table(SCREEN_W, SCREEN_H, 85);
+            assert!(ca_high.has_shifts);
+
+            let src: Vec<u32> = (0..SCREEN_W * SCREEN_H)
+                .map(|i| {
+                    ((((i * 13) & 0xFF) << 16) | (((i * 29) & 0xFF) << 8) | ((i * 41) & 0xFF))
+                        as u32
+                })
+                .collect();
+            let mut out = vec![0u32; SCREEN_W * SCREEN_H];
+            apply_chromatic_aberration(&mut out, &src, &ca_high, SCREEN_W, SCREEN_H);
+
+            for y in 0..SCREEN_H {
+                for x in 0..SCREEN_W {
+                    let (sx, sy) = ca_high.shifts[y * SCREEN_W + x];
+                    if sx == 0 && sy == 0 {
+                        assert_eq!(out[y * SCREEN_W + x], src[y * SCREEN_W + x]);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn rewind_buffer_recycling_preserves_cpu_bus_and_ppu_frame_state() {
+            let rom = oxidenes::test_game::build_test_game_rom();
+            let cart = Cartridge::new(&rom).unwrap();
+            let mut bus = Bus::new(cart);
+            let mut cpu = Cpu::new();
+            cpu.reset(&mut bus);
+
+            let mut rewind = RewindBuffer::new();
+            rewind.max_snapshots = 3;
+            rewind.frame_skip = 1;
+
+            for step in 0..6u32 {
+                bus.ppu.frame_data[0] = 0x1122_0000 + step;
+                cpu.pc = 0x8000 + step as u16;
+                rewind.push_frame(&bus, &cpu);
+            }
+            assert_eq!(rewind.snapshots.len(), 3);
+            assert!(
+                !rewind.recycle_pool.is_empty(),
+                "evicted snapshots should populate recycle_pool"
+            );
+
+            bus.ppu.frame_data[0] = 0xDEAD_BEEF;
+            cpu.pc = 0xFFFF;
+            assert!(rewind.pop_frame(&mut bus, &mut cpu));
+            assert_eq!(cpu.pc, 0x8005);
+            assert_eq!(bus.ppu.frame_data[0], 0x1122_0005);
+            assert!(rewind.pop_frame(&mut bus, &mut cpu));
+            assert_eq!(cpu.pc, 0x8004);
+            assert_eq!(bus.ppu.frame_data[0], 0x1122_0004);
         }
     }
 }

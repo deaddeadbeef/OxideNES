@@ -2,10 +2,13 @@
 
 #import <Cocoa/Cocoa.h>
 #import <CoreServices/CoreServices.h>
+#import <MetalKit/MetalKit.h>
+#import <QuartzCore/QuartzCore.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
 #include <objc/runtime.h>
 #include <pthread.h>
+#include <pthread/qos.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -230,6 +233,8 @@ static NSMenuItem *make_action_item(
 void oxidenes_macos_init_after_window(const char *version_utf8) {
     (void)version_utf8;
     @autoreleasepool {
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+
         if (g_initialized) {
             return;
         }
@@ -601,4 +606,68 @@ bool oxidenes_macos_reveal_folder(const char *path_utf8) {
         }
         return [[NSWorkspace sharedWorkspace] openURL:url] ? true : false;
     }
+}
+
+static MTKView *find_mtk_view(NSWindow *win) {
+    if (!win) {
+        return nil;
+    }
+    NSView *content = [win contentView];
+    if (!content) {
+        return nil;
+    }
+    if ([content isKindOfClass:[MTKView class]]) {
+        return (MTKView *)content;
+    }
+    for (NSView *subview in [content subviews]) {
+        if ([subview isKindOfClass:[MTKView class]]) {
+            return (MTKView *)subview;
+        }
+    }
+    return nil;
+}
+
+void oxidenes_macos_configure_window_presenter(void *ns_window_ptr) {
+    if (!ns_window_ptr) {
+        return;
+    }
+    @autoreleasepool {
+        MTKView *mtk = find_mtk_view((NSWindow *)ns_window_ptr);
+        if (!mtk) {
+            return;
+        }
+        // Switch MTKView off its independent 60 Hz CADisplayLink/timer so only
+        // OxideNES's paced loop triggers GPU presents once per completed buffer.
+        [mtk setPaused:YES];
+        [mtk setEnableSetNeedsDisplay:NO];
+
+        CALayer *layer = [mtk layer];
+        if ([layer isKindOfClass:[CAMetalLayer class]]) {
+            CAMetalLayer *metalLayer = (CAMetalLayer *)layer;
+            [metalLayer setPresentsWithTransaction:NO];
+            if ([metalLayer respondsToSelector:@selector(setMaximumDrawableCount:)]) {
+                [metalLayer setMaximumDrawableCount:2];
+            }
+        }
+    }
+}
+
+void oxidenes_macos_present_window_frame(void *ns_window_ptr) {
+    if (!ns_window_ptr) {
+        return;
+    }
+    @autoreleasepool {
+        NSWindow *win = (NSWindow *)ns_window_ptr;
+        if ([win isMiniaturized]) {
+            return;
+        }
+        MTKView *mtk = find_mtk_view(win);
+        if (mtk) {
+            [mtk draw];
+        }
+    }
+}
+
+void oxidenes_macos_set_background_thread_qos(void) {
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
 }
