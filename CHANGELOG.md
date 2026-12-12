@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.3.58] - 2026-12-12
+
+### Added
+- **Controller A/B Mapping Presets**: Default gamepad mapping binds East (`A`) to menu confirm and NES `A` and South (`B`) to menu cancel and NES `B` (`North` = Turbo `A`, `West` = Turbo `B`), with an alternate `B->A / Y->B` preset (`A` = Turbo `A`, `X` = Turbo `B`) switchable in **Settings** (`INPUT`) and **Input Settings** while keeping menu `A=Confirm / B=Cancel`.
+- **1980s MetaOS Virtual Keyboard**: Controller-first sculpted-keycap virtual keyboard (`src/virtual_keyboard.rs`) with `[ABC]`/`[QWE]` layout switching, D-Pad wrap navigation, command bar (`SPC`/`RUB`/`CLR`/`QWE`/`END`), blinking cursor, and pointer hover/click support for `ROM LIBRARY` live search (`FIND:`) plus Pause **Cheats** and **Netplay** entry dialogs.
+- **1990s CRT TV OSD & Setting Meters**: Electric lime-green (`#28FF3C`) TV on-screen display (`render_90s_tv_osd`) with 2px black blanking outlines, 32 discrete phosphor-pipe bars, red-orange mute callout, top-right `VIDEO 1` / `SLOT` indicator, and matching phosphor tick meters across **Settings** and **CRT Settings**.
+- **Two-Stage CRT Phosphor & Bezel Glow**: Tunable `CRT GLOW` (`CrtConfig::glow_intensity`, default `45%`) combining soft-knee halation bloom (`apply_crt_halation_glow`) with 16-zone ambient bezel bounce illumination (`apply_bezel_ambient_glow`).
+
 ## [0.3.57] - 2026-12-12
 
 ### Changed
