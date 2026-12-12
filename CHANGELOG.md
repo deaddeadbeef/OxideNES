@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.3.57] - 2026-12-12
+
+### Changed
+- **Native macOS `MTKView` Presentation & Apple Silicon Thread QoS**: Configured AppKit's backing `MTKView` for manual on-demand presentation (`setPaused:YES`, `setEnableSetNeedsDisplay:NO`, `setPresentsWithTransaction:NO`, `maximumDrawableCount:2`) with explicit `[mtk draw]` calls from the frame loop to eliminate `60.00 Hz` vs `60.0988 Hz` dual-clock beat-frequency stutter, promoted the main thread to `QOS_CLASS_USER_INTERACTIVE`, marked background discovery/watcher threads `QOS_CLASS_UTILITY`, and linked `MetalKit`/`QuartzCore` in `build.rs`.
+- **Audio Ringbuffer Cushion & Dynamic Clock Sync**: Primed a 40 ms CoreAudio startup/resume cushion, added proportional `blip_buf` clock-rate drift compensation (`set_clock_and_sample_rate` with 64 Hz hysteresis), reset frame pacing across menu/pause/dialog transitions, and reduced the non-Windows spin-wait margin to 500 µs.
+- **Gameplay-Isolated Discovery & Debounced Config Saves**: Added cooperative gameplay pause checks in background ROM scanning and candidate inspection (`DiscoveryWorker::set_gameplay_active`), offloaded root canonicalization to background threads, suspended background watcher polling during active gameplay, polled keyboard keys directly in `handle_input`, and debounced hotkey config writes (flushed on eject and exit).
+- **Accelerated Software CRT, Compositing & Core Hot Paths**: Routed runtime CRT + cabinet + glass compositing through 20-bit packed phosphor LUTs (`crt_filter_packed`), `PackedDistortionTable`, tiled phosphor masks (`MASK_TILE_ROWS = 12`), fast-skip `apply_phosphor_bloom`, zero-shift chromatic aberration gating (`CaTable`), and single-pass `ScreenCompositeTable` compositing (`composite_screen_with_glass`); added zero-allocation `RewindBuffer` pool recycling, direct `save_state_into` serialization across `Bus`/`Cpu`/`Ppu`/`Apu`/mappers, lazy `AchievementEngine::check_frame` checks, and cached PRG/CHR bank offsets in `Mapper001`, `Mapper003`, and `Mapper004`.
+
 ## [0.3.56] - 2026-12-11
 
 ### Added
