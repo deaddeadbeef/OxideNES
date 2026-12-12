@@ -19,8 +19,8 @@ use oxidenes::bus::Bus;
 use oxidenes::cartridge::Cartridge;
 use oxidenes::config::{
     add_recent_game, config_dir, is_favorite, load_config, load_config_from_path,
-    promote_rom_reference, save_config, save_config_to_path, toggle_favorite, EmulatorConfig,
-    InputBindings,
+    promote_rom_reference, save_config, save_config_to_path, toggle_favorite, ControllerBindings,
+    ControllerLayoutPreset, EmulatorConfig, InputBindings,
 };
 use oxidenes::cpu::Cpu;
 use oxidenes::file_browser::FileBrowser;
@@ -30,8 +30,9 @@ use oxidenes::headless::{
     HeadlessRenderMode, HeadlessRunReport, HeadlessScreenshotRecord,
 };
 use oxidenes::input_mapping::{
-    analog_stick_to_dpad, controller_state_from_gilrs_poll, gilrs_button_from_binding_name,
-    keyboard_pair_from_minifb_keys, minifb_key_from_binding_name, AnalogStickState,
+    analog_stick_to_dpad, controller_state_from_gilrs_poll, format_controller_button_label,
+    gilrs_button_from_binding_name, keyboard_pair_from_minifb_keys, minifb_key_from_binding_name,
+    AnalogStickState,
 };
 use oxidenes::joypad::JoypadButton;
 use oxidenes::macos_app::{
@@ -70,6 +71,9 @@ use oxidenes::test_game::{
     build_test_game_rom, is_builtin_test_game_path, TEST_GAME_TITLE, TEST_GAME_VIRTUAL_PATH,
 };
 use oxidenes::updater::Updater;
+use oxidenes::virtual_keyboard::{
+    font_glyph_8x8, VirtualKeyboardState, VkbInput, VkbMode, VkbOutcome,
+};
 use oxidenes::zip_rom::is_zip_path;
 
 // Single source of truth for all screen/window dimensions
@@ -234,11 +238,18 @@ fn gilrs_button_to_string(button: gilrs::Button) -> String {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OsdType {
     None,
+    Volume { muted: bool },
     Brightness,
     Contrast,
+    CrtGlow,
+    Scanlines,
+    Phosphor,
+    Curvature,
+    Glass,
+    ChannelSlot { slot: u8 },
 }
 
 // =====================================================================
@@ -740,6 +751,8 @@ struct RomShelfState {
     entries: Vec<ShelfEntry>,
     filtered: Vec<usize>,
     query: String,
+    search_focused: bool,
+    vkb: VirtualKeyboardState,
     selected: usize,
     scroll_offset: usize,
     status_message: Option<String>,
@@ -754,6 +767,8 @@ impl RomShelfState {
             entries,
             filtered,
             query: String::new(),
+            search_focused: false,
+            vkb: VirtualKeyboardState::default(),
             selected: 0,
             scroll_offset: 0,
             status_message: None,
@@ -1158,6 +1173,7 @@ struct GameUiState {
     pause_cursor_timer: u32,
     pause_cursor_visible: bool,
     submenu: PauseSubMenu,
+    pause_vkb: VirtualKeyboardState,
     quick_overlay: bool,
     quick_overlay_selected: usize,
     quick_overlay_lr_frames: u8,
@@ -1175,6 +1191,7 @@ impl GameUiState {
             pause_cursor_timer: 0,
             pause_cursor_visible: true,
             submenu: PauseSubMenu::None,
+            pause_vkb: VirtualKeyboardState::default(),
             quick_overlay: false,
             quick_overlay_selected: 0,
             quick_overlay_lr_frames: 0,
@@ -1191,6 +1208,7 @@ impl GameUiState {
         self.pause_cursor_timer = 0;
         self.pause_cursor_visible = true;
         self.submenu = PauseSubMenu::None;
+        self.pause_vkb.close();
         self.quick_overlay = false;
         self.quick_overlay_selected = 0;
         self.quick_overlay_lr_frames = 0;
@@ -1218,6 +1236,7 @@ impl GameUiState {
         self.pause_cursor_timer = 0;
         self.pause_cursor_visible = true;
         self.submenu = PauseSubMenu::None;
+        self.pause_vkb.close();
         self.reload_thumbnails(config, saves_dir, rom_path);
     }
 
@@ -1262,12 +1281,212 @@ struct CrtTableRefs<'a> {
     ghost_alpha_table: &'a mut Vec<u8>,
 }
 
+const BEZEL_GLOW_ZONES: usize = 16;
+
+struct BezelGlowCell {
+    dst_idx: u32,
+    zone0: u8,
+    zone1: u8,
+    lerp: u8,
+    weight: u8,
+}
+
+struct BezelGlowSample {
+    src_idx: u32,
+    zone: u8,
+}
+
+struct BezelGlowTable {
+    cells: Vec<BezelGlowCell>,
+    samples: Vec<BezelGlowSample>,
+}
+
+fn bezel_zone_and_lerp(win_x: f32, win_y: f32) -> (u8, u8, u8) {
+    let cx = SCREEN_X as f32 + SCREEN_W as f32 * 0.5;
+    let cy = SCREEN_Y as f32 + SCREEN_H as f32 * 0.5;
+    let nx = (win_x - cx) / (SCREEN_W as f32 * 0.5);
+    let ny = (win_y - cy) / (SCREEN_H as f32 * 0.5);
+    let mut angle = ny.atan2(nx);
+    if angle < 0.0 {
+        angle += std::f32::consts::TAU;
+    }
+    let scaled = angle * (BEZEL_GLOW_ZONES as f32 / std::f32::consts::TAU);
+    let z0 = (scaled.floor() as usize) % BEZEL_GLOW_ZONES;
+    let z1 = (z0 + 1) % BEZEL_GLOW_ZONES;
+    let lerp = ((scaled - scaled.floor()) * 255.0)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    (z0 as u8, z1 as u8, lerp)
+}
+
+fn build_bezel_glow_table() -> BezelGlowTable {
+    let mut samples = Vec::new();
+    for y in (8..SCREEN_H.saturating_sub(8)).step_by(8) {
+        let win_y = SCREEN_Y as f32 + y as f32 + 0.5;
+        for x in (8..SCREEN_W.saturating_sub(8)).step_by(8) {
+            let win_x = SCREEN_X as f32 + x as f32 + 0.5;
+            let d = crt_tube_sdf_px(win_x, win_y);
+            if (-46.0..=-2.0).contains(&d) {
+                let (zone, _, _) = bezel_zone_and_lerp(win_x, win_y);
+                samples.push(BezelGlowSample {
+                    src_idx: (y * SCREEN_W + x) as u32,
+                    zone,
+                });
+            }
+        }
+    }
+
+    let y_start = SCREEN_Y.saturating_sub(32);
+    let y_end = (SCREEN_Y + SCREEN_H + 32).min(WINDOW_HEIGHT);
+    let x_start = SCREEN_X.saturating_sub(32);
+    let x_end = (SCREEN_X + SCREEN_W + 32).min(WINDOW_WIDTH);
+    let mut cells = Vec::new();
+
+    for y in y_start..y_end {
+        let win_y = y as f32 + 0.5;
+        for x in x_start..x_end {
+            let win_x = x as f32 + 0.5;
+            let tube_d = crt_tube_sdf_px(win_x, win_y);
+            if !(1.2..27.2).contains(&tube_d) {
+                continue;
+            }
+            let profile = if tube_d < 3.6 {
+                let gt = (tube_d - 1.2) / 2.4;
+                0.16 + 0.14 * gt
+            } else if tube_d < 5.2 {
+                let ramp = (tube_d - 3.6) / 1.6;
+                0.30 + 0.70 * ramp
+            } else {
+                let falloff = (1.0 - (tube_d - 5.2) / 22.0).clamp(0.0, 1.0);
+                falloff.powf(1.5)
+            };
+            let weight = (profile * 255.0).round().clamp(1.0, 255.0) as u8;
+            let (zone0, zone1, lerp) = bezel_zone_and_lerp(win_x, win_y);
+            cells.push(BezelGlowCell {
+                dst_idx: (y * WINDOW_WIDTH + x) as u32,
+                zone0,
+                zone1,
+                lerp,
+                weight,
+            });
+        }
+    }
+
+    BezelGlowTable { cells, samples }
+}
+
+fn apply_bezel_ambient_glow(
+    composite_buffer: &mut [u32],
+    tv_frame_bg: &[u32],
+    crt_buffer: &[u32],
+    table: &BezelGlowTable,
+    state: &mut [[u16; 3]; BEZEL_GLOW_ZONES],
+    glow_intensity: u8,
+) {
+    if table.cells.is_empty()
+        || crt_buffer.len() < SCREEN_W * SCREEN_H
+        || tv_frame_bg.len() < WINDOW_WIDTH * WINDOW_HEIGHT
+        || composite_buffer.len() < WINDOW_WIDTH * WINDOW_HEIGHT
+    {
+        return;
+    }
+
+    let had_prior = state.iter().any(|rgb| (rgb[0] | rgb[1] | rgb[2]) != 0);
+    if glow_intensity == 0 || table.samples.is_empty() {
+        if had_prior {
+            for cell in &table.cells {
+                let idx = cell.dst_idx as usize;
+                unsafe {
+                    *composite_buffer.get_unchecked_mut(idx) = *tv_frame_bg.get_unchecked(idx);
+                }
+            }
+            *state = [[0u16; 3]; BEZEL_GLOW_ZONES];
+        }
+        return;
+    }
+
+    let mut sum_r = [0u32; BEZEL_GLOW_ZONES];
+    let mut sum_g = [0u32; BEZEL_GLOW_ZONES];
+    let mut sum_b = [0u32; BEZEL_GLOW_ZONES];
+    let mut counts = [0u32; BEZEL_GLOW_ZONES];
+
+    for sample in &table.samples {
+        let p = unsafe { *crt_buffer.get_unchecked(sample.src_idx as usize) };
+        let z = sample.zone as usize;
+        sum_r[z] += (p >> 16) & 0xFF;
+        sum_g[z] += (p >> 8) & 0xFF;
+        sum_b[z] += p & 0xFF;
+        counts[z] += 1;
+    }
+
+    let mut raw = [[0u16; 3]; BEZEL_GLOW_ZONES];
+    for z in 0..BEZEL_GLOW_ZONES {
+        let c = counts[z].max(1);
+        raw[z][0] = (sum_r[z] / c) as u16;
+        raw[z][1] = (sum_g[z] / c) as u16;
+        raw[z][2] = (sum_b[z] / c) as u16;
+    }
+
+    let mut smoothed = [[0u16; 3]; BEZEL_GLOW_ZONES];
+    for z in 0..BEZEL_GLOW_ZONES {
+        let zp = (z + BEZEL_GLOW_ZONES - 1) % BEZEL_GLOW_ZONES;
+        let zn = (z + 1) % BEZEL_GLOW_ZONES;
+        for ch in 0..3 {
+            smoothed[z][ch] =
+                ((raw[zp][ch] as u32 + raw[z][ch] as u32 * 2 + raw[zn][ch] as u32) >> 2) as u16;
+        }
+    }
+
+    for z in 0..BEZEL_GLOW_ZONES {
+        for ch in 0..3 {
+            state[z][ch] = if !had_prior {
+                smoothed[z][ch]
+            } else {
+                ((state[z][ch] as u32 * 3 + smoothed[z][ch] as u32 * 5) >> 3) as u16
+            };
+        }
+    }
+
+    let eff_i = ((glow_intensity.min(100) as u32) * 230) / 100;
+    for cell in &table.cells {
+        let s0 = unsafe { *state.get_unchecked(cell.zone0 as usize) };
+        let s1 = unsafe { *state.get_unchecked(cell.zone1 as usize) };
+        let t = cell.lerp as u32;
+        let inv_t = 255 - t;
+        let zr = (s0[0] as u32 * inv_t + s1[0] as u32 * t) >> 8;
+        let zg = (s0[1] as u32 * inv_t + s1[1] as u32 * t) >> 8;
+        let zb = (s0[2] as u32 * inv_t + s1[2] as u32 * t) >> 8;
+
+        let w = (cell.weight as u32 * eff_i) >> 8;
+        let idx = cell.dst_idx as usize;
+        let base = unsafe { *tv_frame_bg.get_unchecked(idx) };
+        let br = (base >> 16) & 0xFF;
+        let bg = (base >> 8) & 0xFF;
+        let bb = base & 0xFF;
+
+        let ar = (zr * w) >> 10;
+        let ag = (zg * w) >> 10;
+        let ab = (zb * w) >> 10;
+
+        let nr = (br + ((ar * (255 - br)) >> 8)).min(255);
+        let ng = (bg + ((ag * (255 - bg)) >> 8)).min(255);
+        let nb = (bb + ((ab * (255 - bb)) >> 8)).min(255);
+
+        unsafe {
+            *composite_buffer.get_unchecked_mut(idx) = (nr << 16) | (ng << 8) | nb;
+        }
+    }
+}
+
 struct CabinetCompositor {
     crt_buffer: Vec<u32>,
     padded_crt_input: Vec<u32>,
     ca_temp: Vec<u32>,
+    crt_glow_scratch: CrtGlowScratch,
     tv_frame_bg: Vec<u32>,
     composite_buffer: Vec<u32>,
+    bezel_glow_table: BezelGlowTable,
+    bezel_glow_state: [[u16; 3]; BEZEL_GLOW_ZONES],
     vignette_table: Vec<u16>,
     sv_table: Vec<u8>,
     distortion_table: Vec<(u32, u32)>,
@@ -1280,6 +1499,9 @@ struct CabinetCompositor {
     mask_tile: Vec<(u16, u16, u16)>,
     ca_table: CaTable,
     ghost_alpha_table: Vec<u8>,
+    osd_type: OsdType,
+    osd_value: i32,
+    osd_timer: u32,
 }
 
 impl CabinetCompositor {
@@ -1287,7 +1509,7 @@ impl CabinetCompositor {
         let mut tv_frame_bg = Vec::new();
         build_tv_frame(&mut tv_frame_bg);
         let composite_buffer = tv_frame_bg.clone();
-
+        let bezel_glow_table = build_bezel_glow_table();
         let vignette_table =
             build_vignette_table_with_strength(config.crt_config.vignette_strength);
         let sv_table = build_sv_table(&vignette_table, config.crt_config.scanline_intensity);
@@ -1318,8 +1540,11 @@ impl CabinetCompositor {
             crt_buffer: vec![0; SCREEN_W * SCREEN_H],
             padded_crt_input: vec![0; 256 * 241 + 1],
             ca_temp: vec![0; SCREEN_W * SCREEN_H],
+            crt_glow_scratch: CrtGlowScratch::new(),
             tv_frame_bg,
             composite_buffer,
+            bezel_glow_table,
+            bezel_glow_state: [[0u16; 3]; BEZEL_GLOW_ZONES],
             vignette_table,
             sv_table,
             distortion_table,
@@ -1331,6 +1556,9 @@ impl CabinetCompositor {
             mask_tile,
             ca_table,
             ghost_alpha_table,
+            osd_type: OsdType::None,
+            osd_value: 0,
+            osd_timer: 0,
         }
     }
 
@@ -1406,6 +1634,16 @@ impl CabinetCompositor {
                 SCREEN_H,
                 config.crt_config.phosphor_warmth as u32,
             );
+            let effective_glow = if is_menu {
+                ((config.crt_config.glow_intensity as u16) * 3 / 4) as u8
+            } else {
+                config.crt_config.glow_intensity
+            };
+            apply_crt_halation_glow(
+                &mut self.crt_buffer,
+                &mut self.crt_glow_scratch,
+                effective_glow,
+            );
             if !is_menu && glass_intensity > 30 && self.ca_table.has_shifts {
                 apply_chromatic_aberration(
                     &mut self.ca_temp,
@@ -1452,6 +1690,29 @@ impl CabinetCompositor {
             effective_glass,
             crt_enabled && effective_glass > 0,
         );
+        if crt_enabled {
+            let effective_glow = if is_menu {
+                ((config.crt_config.glow_intensity as u16) * 3 / 4) as u8
+            } else {
+                config.crt_config.glow_intensity
+            };
+            apply_bezel_ambient_glow(
+                &mut self.composite_buffer,
+                &self.tv_frame_bg,
+                &self.crt_buffer,
+                &self.bezel_glow_table,
+                &mut self.bezel_glow_state,
+                effective_glow,
+            );
+        }
+        if self.osd_timer > 0 {
+            render_90s_tv_osd(
+                &mut self.composite_buffer,
+                self.osd_type,
+                self.osd_value,
+                &mut self.osd_timer,
+            );
+        }
     }
 }
 
@@ -1460,81 +1721,357 @@ impl CabinetCompositor {
 // =====================================================================
 
 fn get_font_glyph(ch: char) -> [u8; 8] {
-    let ch = if ch.is_ascii_lowercase() {
-        ch.to_ascii_uppercase()
-    } else {
-        ch
-    };
-    match ch {
-        'A' => [0x18, 0x3C, 0x66, 0x66, 0x7E, 0x66, 0x66, 0x00],
-        'B' => [0x7C, 0x66, 0x66, 0x7C, 0x66, 0x66, 0x7C, 0x00],
-        'C' => [0x3C, 0x66, 0x60, 0x60, 0x60, 0x66, 0x3C, 0x00],
-        'D' => [0x78, 0x6C, 0x66, 0x66, 0x66, 0x6C, 0x78, 0x00],
-        'E' => [0x7E, 0x60, 0x60, 0x7C, 0x60, 0x60, 0x7E, 0x00],
-        'F' => [0x7E, 0x60, 0x60, 0x7C, 0x60, 0x60, 0x60, 0x00],
-        'G' => [0x3C, 0x66, 0x60, 0x6E, 0x66, 0x66, 0x3E, 0x00],
-        'H' => [0x66, 0x66, 0x66, 0x7E, 0x66, 0x66, 0x66, 0x00],
-        'I' => [0x3C, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3C, 0x00],
-        'J' => [0x1E, 0x0C, 0x0C, 0x0C, 0x0C, 0x6C, 0x38, 0x00],
-        'K' => [0x66, 0x6C, 0x78, 0x70, 0x78, 0x6C, 0x66, 0x00],
-        'L' => [0x60, 0x60, 0x60, 0x60, 0x60, 0x60, 0x7E, 0x00],
-        'M' => [0x63, 0x77, 0x7F, 0x6B, 0x63, 0x63, 0x63, 0x00],
-        'N' => [0x66, 0x76, 0x7E, 0x7E, 0x6E, 0x66, 0x66, 0x00],
-        'O' => [0x3C, 0x66, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x00],
-        'P' => [0x7C, 0x66, 0x66, 0x7C, 0x60, 0x60, 0x60, 0x00],
-        'Q' => [0x3C, 0x66, 0x66, 0x66, 0x6A, 0x6C, 0x36, 0x00],
-        'R' => [0x7C, 0x66, 0x66, 0x7C, 0x6C, 0x66, 0x66, 0x00],
-        'S' => [0x3C, 0x66, 0x60, 0x3C, 0x06, 0x66, 0x3C, 0x00],
-        'T' => [0x7E, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x00],
-        'U' => [0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x00],
-        'V' => [0x66, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x18, 0x00],
-        'W' => [0x63, 0x63, 0x63, 0x6B, 0x7F, 0x77, 0x63, 0x00],
-        'X' => [0x66, 0x66, 0x3C, 0x18, 0x3C, 0x66, 0x66, 0x00],
-        'Y' => [0x66, 0x66, 0x66, 0x3C, 0x18, 0x18, 0x18, 0x00],
-        'Z' => [0x7E, 0x06, 0x0C, 0x18, 0x30, 0x60, 0x7E, 0x00],
-        '0' => [0x3C, 0x66, 0x6E, 0x76, 0x66, 0x66, 0x3C, 0x00],
-        '1' => [0x18, 0x38, 0x18, 0x18, 0x18, 0x18, 0x7E, 0x00],
-        '2' => [0x3C, 0x66, 0x06, 0x0C, 0x18, 0x30, 0x7E, 0x00],
-        '3' => [0x3C, 0x66, 0x06, 0x1C, 0x06, 0x66, 0x3C, 0x00],
-        '4' => [0x0C, 0x1C, 0x3C, 0x6C, 0x7E, 0x0C, 0x0C, 0x00],
-        '5' => [0x7E, 0x60, 0x7C, 0x06, 0x06, 0x66, 0x3C, 0x00],
-        '6' => [0x3C, 0x60, 0x60, 0x7C, 0x66, 0x66, 0x3C, 0x00],
-        '7' => [0x7E, 0x06, 0x0C, 0x18, 0x18, 0x18, 0x18, 0x00],
-        '8' => [0x3C, 0x66, 0x66, 0x3C, 0x66, 0x66, 0x3C, 0x00],
-        '9' => [0x3C, 0x66, 0x66, 0x3E, 0x06, 0x06, 0x3C, 0x00],
-        ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x00],
-        ':' => [0x00, 0x18, 0x18, 0x00, 0x00, 0x18, 0x18, 0x00],
-        '/' => [0x02, 0x06, 0x0C, 0x18, 0x30, 0x60, 0x40, 0x00],
-        '\\' => [0x40, 0x60, 0x30, 0x18, 0x0C, 0x06, 0x02, 0x00],
-        '-' => [0x00, 0x00, 0x00, 0x7E, 0x00, 0x00, 0x00, 0x00],
-        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x7E, 0x00],
-        '(' => [0x0C, 0x18, 0x30, 0x30, 0x30, 0x18, 0x0C, 0x00],
-        ')' => [0x30, 0x18, 0x0C, 0x0C, 0x0C, 0x18, 0x30, 0x00],
-        '%' => [0x62, 0x64, 0x08, 0x10, 0x20, 0x4C, 0x8C, 0x00],
-        '=' => [0x00, 0x00, 0x7E, 0x00, 0x7E, 0x00, 0x00, 0x00],
-        '!' => [0x18, 0x18, 0x18, 0x18, 0x18, 0x00, 0x18, 0x00],
-        ',' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x30],
-        '#' => [0x24, 0x24, 0x7E, 0x24, 0x7E, 0x24, 0x24, 0x00],
-        '+' => [0x00, 0x18, 0x18, 0x7E, 0x18, 0x18, 0x00, 0x00],
-        '[' => [0x3C, 0x30, 0x30, 0x30, 0x30, 0x30, 0x3C, 0x00],
-        ']' => [0x3C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x3C, 0x00],
-        '>' => [0x00, 0x30, 0x18, 0x0C, 0x18, 0x30, 0x00, 0x00],
-        '<' => [0x00, 0x0C, 0x18, 0x30, 0x18, 0x0C, 0x00, 0x00],
-        '\'' => [0x18, 0x18, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00],
-        '?' => [0x3C, 0x66, 0x06, 0x0C, 0x18, 0x00, 0x18, 0x00],
-        '*' => [0x00, 0x66, 0x3C, 0x7E, 0x3C, 0x66, 0x00, 0x00],
-        '&' => [0x38, 0x6C, 0x38, 0x76, 0xDC, 0xCC, 0x76, 0x00],
-        '@' => [0x3C, 0x66, 0x6E, 0x6A, 0x6E, 0x60, 0x3C, 0x00],
-        '~' => [0x00, 0x00, 0x32, 0x7E, 0x4C, 0x00, 0x00, 0x00],
-        '|' => [0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x00],
-        '$' => [0x18, 0x3E, 0x58, 0x3C, 0x1A, 0x7C, 0x18, 0x00],
-        // Arrow (right-pointing triangle)
-        '\x10' => [0x00, 0x10, 0x18, 0x1C, 0x1E, 0x1C, 0x18, 0x10],
-        // Star
-        '\x11' => [0x10, 0x10, 0x38, 0xFE, 0x38, 0x10, 0x10, 0x00],
-        _ => [0x00; 8],
+    font_glyph_8x8(ch)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_90s_osd_meter_8x8(
+    fb: &mut [u32],
+    tile_x: usize,
+    tile_y: usize,
+    value: i32,
+    min_val: i32,
+    max_val: i32,
+    ticks: usize,
+    highlight: bool,
+) {
+    if fb.len() < 256 * 240 || ticks == 0 || max_val <= min_val {
+        return;
     }
+    let span = (max_val - min_val) as i64;
+    let clamped = (value.clamp(min_val, max_val) - min_val) as i64;
+    let filled = (((clamped * ticks as i64) + span / 2) / span) as usize;
+    let is_bipolar = min_val < 0 && max_val > 0;
+    let center_tick = ticks / 2;
+
+    let base_x = tile_x * 8;
+    let base_y = tile_y * 8;
+    let bright_col = if highlight { MENU_GOLD } else { 0x28FF3C };
+    let dim_col = 0x165E22u32;
+    let blank_col = 0x030804u32;
+
+    for i in 0..ticks {
+        let sx = base_x + i * 6;
+        let detent = is_bipolar && i == center_tick;
+        let (fill_top, fill_bot, fill_col) = if i < filled {
+            (
+                if detent { 0 } else { 1 },
+                if detent { 8 } else { 7 },
+                bright_col,
+            )
+        } else {
+            (
+                if detent { 2 } else { 3 },
+                if detent { 6 } else { 5 },
+                dim_col,
+            )
+        };
+        let box_x0 = sx.saturating_sub(1);
+        let box_x1 = (sx + 4).min(256);
+        let box_y0 = (base_y + fill_top).saturating_sub(1);
+        let box_y1 = (base_y + fill_bot + 1).min(240);
+        for y in box_y0..box_y1 {
+            for x in box_x0..box_x1 {
+                fb[y * 256 + x] = blank_col;
+            }
+        }
+        let fy0 = (base_y + fill_top).min(240);
+        let fy1 = (base_y + fill_bot).min(240);
+        let fx1 = (sx + 3).min(256);
+        for y in fy0..fy1 {
+            for x in sx..fx1 {
+                fb[y * 256 + x] = fill_col;
+            }
+        }
+    }
+
+    let val_tile_x = tile_x + (ticks * 6).div_ceil(8) + 1;
+    let val_str = if is_bipolar {
+        format!("{:+}", value)
+    } else {
+        format!("{:>3}%", value.clamp(0, 100))
+    };
+    draw_text_8x8(fb, &val_str, val_tile_x, tile_y, bright_col);
+}
+
+#[inline]
+fn blend_osd_pixel(bg: u32, fg: u32, alpha: u32) -> u32 {
+    if alpha >= 255 {
+        return fg;
+    }
+    let inv = 255 - alpha;
+    let r = ((((fg >> 16) & 0xFF) * alpha) + (((bg >> 16) & 0xFF) * inv)) >> 8;
+    let g = ((((fg >> 8) & 0xFF) * alpha) + (((bg >> 8) & 0xFF) * inv)) >> 8;
+    let b = (((fg & 0xFF) * alpha) + ((bg & 0xFF) * inv)) >> 8;
+    (r << 16) | (g << 8) | b
+}
+
+fn fill_osd_rect_alpha(
+    buf: &mut [u32],
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+    color: u32,
+    alpha: u32,
+) {
+    let x1 = (x0 + w).min(WINDOW_WIDTH);
+    let y1 = (y0 + h).min(WINDOW_HEIGHT);
+    for y in y0..y1 {
+        let row_off = y * WINDOW_WIDTH;
+        for x in x0..x1 {
+            let idx = row_off + x;
+            if idx < buf.len() {
+                buf[idx] = blend_osd_pixel(buf[idx], color, alpha);
+            }
+        }
+    }
+}
+
+fn draw_osd_90s_text(
+    buf: &mut [u32],
+    text: &str,
+    start_x: usize,
+    start_y: usize,
+    scale: usize,
+    fg_color: u32,
+    alpha: u32,
+) {
+    const BLANK_COLOR: u32 = 0x020402;
+    let outline = 2usize;
+
+    // Pass 1: black 2px phosphor character-blanking cutout for crisp legibility on any video
+    for (ci, ch) in text.chars().enumerate() {
+        let glyph = get_font_glyph(ch);
+        let gx0 = start_x + ci * 8 * scale;
+        for (row, &bits) in glyph.iter().enumerate() {
+            if bits == 0 {
+                continue;
+            }
+            for col in 0..8usize {
+                if bits & (0x80 >> col) != 0 {
+                    let px = gx0 + col * scale;
+                    let py = start_y + row * scale;
+                    fill_osd_rect_alpha(
+                        buf,
+                        px.saturating_sub(outline),
+                        py.saturating_sub(outline),
+                        scale + outline * 2,
+                        scale + outline * 2,
+                        BLANK_COLOR,
+                        alpha,
+                    );
+                }
+            }
+        }
+    }
+
+    // Pass 2: high-contrast 1990s phosphor foreground
+    for (ci, ch) in text.chars().enumerate() {
+        let glyph = get_font_glyph(ch);
+        let gx0 = start_x + ci * 8 * scale;
+        for (row, &bits) in glyph.iter().enumerate() {
+            if bits == 0 {
+                continue;
+            }
+            for col in 0..8usize {
+                if bits & (0x80 >> col) != 0 {
+                    let px = gx0 + col * scale;
+                    let py = start_y + row * scale;
+                    fill_osd_rect_alpha(buf, px, py, scale, scale, fg_color, alpha);
+                }
+            }
+        }
+    }
+}
+
+fn apply_osd_scanlines(buf: &mut [u32], x0: usize, y0: usize, x1: usize, y1: usize) {
+    let rx0 = x0.min(WINDOW_WIDTH);
+    let rx1 = x1.min(WINDOW_WIDTH);
+    let ry0 = y0.min(WINDOW_HEIGHT);
+    let ry1 = y1.min(WINDOW_HEIGHT);
+    for y in ry0..ry1 {
+        if y % 2 == 1 {
+            let row_off = y * WINDOW_WIDTH;
+            for x in rx0..rx1 {
+                let idx = row_off + x;
+                if idx < buf.len() {
+                    let p = buf[idx];
+                    let r = (((p >> 16) & 0xFF) * 162) >> 8;
+                    let g = (((p >> 8) & 0xFF) * 162) >> 8;
+                    let b = ((p & 0xFF) * 162) >> 8;
+                    buf[idx] = (r << 16) | (g << 8) | b;
+                }
+            }
+        }
+    }
+}
+
+fn render_90s_tv_osd(buf: &mut [u32], osd_type: OsdType, osd_value: i32, osd_timer: &mut u32) {
+    if *osd_timer == 0 || osd_type == OsdType::None || buf.len() < WINDOW_WIDTH * WINDOW_HEIGHT {
+        return;
+    }
+    *osd_timer -= 1;
+
+    let alpha = if *osd_timer >= 24 {
+        255u32
+    } else {
+        (*osd_timer * 255 / 24).max(16)
+    };
+
+    const OSD_GREEN: u32 = 0x28FF3C;
+    const OSD_GREEN_CORE: u32 = 0x7CFF8A;
+    const OSD_DIM_GREEN: u32 = 0x12641C;
+    const OSD_MUTE_RED: u32 = 0xFF3820;
+    const OSD_BLANK: u32 = 0x020402;
+
+    if let OsdType::ChannelSlot { slot } = osd_type {
+        let scale = 3usize;
+        let line1 = "VIDEO 1";
+        let line2 = format!("SLOT {:02}", slot);
+        let box_w = 7 * 8 * scale;
+        let tx = SCREEN_X + SCREEN_W - 60 - box_w;
+        let ty1 = SCREEN_Y + 42;
+        let ty2 = SCREEN_Y + 74;
+        draw_osd_90s_text(buf, line1, tx, ty1, scale, OSD_GREEN, alpha);
+        draw_osd_90s_text(buf, &line2, tx, ty2, scale, OSD_GREEN, alpha);
+        apply_osd_scanlines(
+            buf,
+            tx.saturating_sub(4),
+            ty1.saturating_sub(4),
+            tx + box_w + 4,
+            ty2 + 8 * scale + 4,
+        );
+        return;
+    }
+
+    let (label, display_val, is_bipolar, is_muted) = match osd_type {
+        OsdType::Volume { muted } => (
+            if muted { "MUTE" } else { "VOLUME" },
+            if muted { 0 } else { osd_value.clamp(0, 100) },
+            false,
+            muted,
+        ),
+        OsdType::Brightness => ("BRIGHT", (osd_value + 50).clamp(0, 100), true, false),
+        OsdType::Contrast => ("CNTRST", (osd_value + 50).clamp(0, 100), true, false),
+        OsdType::CrtGlow => ("GLOW", osd_value.clamp(0, 100), false, false),
+        OsdType::Scanlines => ("SCANLN", osd_value.clamp(0, 100), false, false),
+        OsdType::Phosphor => ("WARMTH", osd_value.clamp(0, 100), false, false),
+        OsdType::Curvature => ("CURVE", osd_value.clamp(0, 100), false, false),
+        OsdType::Glass => ("GLASS", osd_value.clamp(0, 100), false, false),
+        OsdType::None | OsdType::ChannelSlot { .. } => return,
+    };
+
+    if matches!(osd_type, OsdType::Volume { .. }) {
+        let badge = "VIDEO 1";
+        let bx = SCREEN_X + SCREEN_W - 56 - badge.len() * 16;
+        let by = SCREEN_Y + 40;
+        draw_osd_90s_text(buf, badge, bx, by, 2, OSD_GREEN, alpha);
+        apply_osd_scanlines(
+            buf,
+            bx.saturating_sub(4),
+            by.saturating_sub(4),
+            bx + badge.len() * 16 + 4,
+            by + 20,
+        );
+    }
+
+    let num_pipes: usize = 32;
+    let pipe_w: usize = 8;
+    let stride: usize = 18;
+    let total_pipes_w = num_pipes * stride - (stride - pipe_w); // 566 px
+    let bar_x = SCREEN_X + (SCREEN_W - total_pipes_w) / 2;
+    let bar_y = SCREEN_Y + SCREEN_H - 86;
+    let pipe_h: usize = 26;
+    let label_y = bar_y - 34;
+
+    let accent_color = if is_muted { OSD_MUTE_RED } else { OSD_GREEN };
+    draw_osd_90s_text(buf, label, bar_x, label_y, 3, accent_color, alpha);
+
+    let val_str = format!("{:02}", display_val);
+    let val_x = bar_x + total_pipes_w - val_str.len() * 24;
+    draw_osd_90s_text(buf, &val_str, val_x, label_y, 3, accent_color, alpha);
+
+    // Classic flanking '-' and '+' markers
+    draw_osd_90s_text(
+        buf,
+        "-",
+        bar_x.saturating_sub(28),
+        bar_y + 5,
+        2,
+        OSD_GREEN,
+        alpha,
+    );
+    draw_osd_90s_text(
+        buf,
+        "+",
+        bar_x + total_pipes_w + 12,
+        bar_y + 5,
+        2,
+        OSD_GREEN,
+        alpha,
+    );
+
+    let filled_count = if is_muted {
+        0
+    } else {
+        (((display_val as usize) * num_pipes) + 50) / 100
+    };
+
+    for i in 0..num_pipes {
+        let sx = bar_x + i * stride;
+        let is_center = is_bipolar && i == num_pipes / 2;
+        if i < filled_count {
+            let py = if is_center {
+                bar_y.saturating_sub(4)
+            } else {
+                bar_y
+            };
+            let ph = if is_center { pipe_h + 8 } else { pipe_h };
+            fill_osd_rect_alpha(
+                buf,
+                sx.saturating_sub(2),
+                py.saturating_sub(2),
+                pipe_w + 4,
+                ph + 4,
+                OSD_BLANK,
+                alpha,
+            );
+            fill_osd_rect_alpha(buf, sx, py, pipe_w, ph, OSD_GREEN, alpha);
+            fill_osd_rect_alpha(
+                buf,
+                sx + 3,
+                py + 2,
+                2,
+                ph.saturating_sub(4),
+                OSD_GREEN_CORE,
+                alpha,
+            );
+        } else {
+            let tick_w = 6;
+            let tick_h = if is_center { 16 } else { 6 };
+            let tx = sx + 1;
+            let ty = bar_y + (pipe_h - tick_h) / 2;
+            fill_osd_rect_alpha(
+                buf,
+                tx.saturating_sub(2),
+                ty.saturating_sub(2),
+                tick_w + 4,
+                tick_h + 4,
+                OSD_BLANK,
+                alpha,
+            );
+            fill_osd_rect_alpha(buf, tx, ty, tick_w, tick_h, OSD_DIM_GREEN, alpha);
+        }
+    }
+
+    apply_osd_scanlines(
+        buf,
+        bar_x.saturating_sub(32),
+        label_y.saturating_sub(4),
+        bar_x + total_pipes_w + 32,
+        bar_y + pipe_h + 8,
+    );
 }
 
 // =====================================================================
@@ -2318,21 +2855,31 @@ fn render_rom_shelf(
     }
 
     // Live search bar at row 3
+    let count_str = format!("{}/{}", shelf.filtered.len(), shelf.entries.len());
+    let count_x = 29usize.saturating_sub(count_str.len());
+    let search_active = shelf.search_focused || shelf.vkb.open;
+    if search_active {
+        let sel_end_px = (count_x * 8).saturating_sub(4).max(28);
+        draw_menu_selection(fb, 3, 20, sel_end_px);
+        if shelf.search_focused && !shelf.vkb.open && cursor_visible {
+            draw_char_8x8(fb, '\x10', 2, 3, MENU_WHITE);
+        }
+    }
     let query_disp = if shelf.query.is_empty() {
-        "FIND: TYPE / FILTER".to_string()
+        "FIND: <-/X KEYBOARD".to_string()
     } else {
         let q = shelf.query.to_ascii_uppercase();
         format!("FIND: {}_", truncate_with_ellipsis_chars(&q, 12))
     };
-    let query_color = if shelf.query.is_empty() {
+    let query_color = if search_active {
+        MENU_GOLD
+    } else if shelf.query.is_empty() {
         MENU_DARK_GRAY
     } else {
         MENU_LIGHT_BLUE
     };
     draw_text_8x8(fb, &query_disp, 3, 3, query_color);
 
-    let count_str = format!("{}/{}", shelf.filtered.len(), shelf.entries.len());
-    let count_x = 29usize.saturating_sub(count_str.len());
     draw_text_8x8(fb, &count_str, count_x, 3, MENU_DARK_GRAY);
 
     draw_separator_line(fb, 4);
@@ -2350,7 +2897,7 @@ fn render_rom_shelf(
 
             if is_selected {
                 draw_menu_selection(fb, row, 20, 236);
-                if cursor_visible {
+                if !search_active && cursor_visible {
                     draw_char_8x8(fb, '\x10', 2, row, MENU_WHITE);
                 }
             }
@@ -2461,10 +3008,14 @@ fn render_rom_shelf(
     } else if is_scanning {
         draw_text_centered_8x8(fb, "SCANNING ALL FOLDERS...", 25, MENU_LIGHT_BLUE);
     } else {
-        draw_text_centered_8x8(fb, "ENT:INFO  ->:PLAY  DEL:RM", 25, MENU_DARK_GRAY);
+        draw_text_centered_8x8(fb, "A:INFO ->:PLAY  <-/X:KBD", 25, MENU_DARK_GRAY);
     }
-    draw_text_centered_8x8(fb, "TAB:FAV  F5:SCAN  ^O:+ADD", 26, MENU_DARK_GRAY);
-    draw_text_centered_8x8(fb, "TYPE: FUZZY / ZIP / M:4", 27, MENU_DARK_GRAY);
+    draw_text_centered_8x8(fb, "Y:FAV  F5:SCAN  ^O:+ADD", 26, MENU_DARK_GRAY);
+    draw_text_centered_8x8(fb, "FILTER: FUZZY / ZIP / M:4", 27, MENU_DARK_GRAY);
+
+    shelf
+        .vkb
+        .render(fb, &shelf.query, Some(shelf.filtered.len()));
 }
 
 fn render_cartridge_inspector(
@@ -2717,20 +3268,26 @@ fn render_settings(
     draw_text_centered_8x8(fb, "\x11 SETTINGS \x11", 4, MENU_GOLD);
     draw_separator_line(fb, 5);
 
+    let pad_preset_tag = match cfg.input_bindings.controller_p1.layout_preset() {
+        ControllerLayoutPreset::DirectAb => "INPUT [PAD:A=A B=B] >",
+        ControllerLayoutPreset::AltBy => "INPUT [PAD:B=A Y=B] >",
+        ControllerLayoutPreset::Custom => "INPUT [PAD:CUSTOM] >",
+    };
+
     let settings_items = [
         format!("CRT FILTER: {}", if cfg.crt_enabled { "ON" } else { "OFF" }),
         format!(
             "BARREL DISTORTION: {}",
             if cfg.barrel_distortion { "ON" } else { "OFF" }
         ),
-        format!("GLASS INTENSITY: {}%", glass_intensity),
-        format!("AUDIO VOLUME: {}%", audio_volume),
+        "GLASS:".to_string(),
+        "VOLUME:".to_string(),
         format!(
             "REGION: {}",
             if cfg.region == "pal" { "PAL" } else { "NTSC" }
         ),
         "CRT SETTINGS >".to_string(),
-        "INPUT SETTINGS >".to_string(),
+        pad_preset_tag.to_string(),
         format!(
             "CHECK FOR UPDATES: {}",
             if cfg.check_for_updates { "ON" } else { "OFF" }
@@ -2756,6 +3313,11 @@ fn render_settings(
             draw_char_8x8(fb, '\x10', 3, row, MENU_WHITE);
         }
         draw_text_8x8(fb, item, 5, row, color);
+        if i == 2 {
+            draw_90s_osd_meter_8x8(fb, 15, row, glass_intensity as i32, 0, 100, 10, is_flashing);
+        } else if i == 3 {
+            draw_90s_osd_meter_8x8(fb, 15, row, audio_volume as i32, 0, 100, 10, is_flashing);
+        }
     }
 
     draw_separator_line(fb, 25);
@@ -2847,7 +3409,7 @@ fn render_rom_library(
     draw_text_centered_8x8(fb, "ESC: BACK", 25, MENU_DARK_GRAY);
 }
 
-const CRT_SETTING_ROWS: [usize; 11] = [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18];
+const CRT_SETTING_ROWS: [usize; 12] = [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18];
 
 fn render_crt_settings(
     fb: &mut [u32],
@@ -2875,18 +3437,26 @@ fn render_crt_settings(
         CrtMaskMode::SlotMask => "SLOT MASK",
     };
 
-    let items: [(&str, String); 11] = [
-        ("SCANLINES", format_slider_bar(crt.scanline_intensity)),
-        ("PHOSPHOR", format_slider_bar(crt.phosphor_warmth)),
-        ("VIGNETTE", format_slider_bar(crt.vignette_strength)),
-        ("BLUR", format_slider_bar(crt.blur_amount)),
-        ("CURVATURE", format_slider_bar(crt.curvature_strength)),
-        ("GLASS", format_slider_bar(cfg.glass_intensity)),
-        ("MASK", mask_name.to_string()),
-        ("MASK INT", format_slider_bar(crt.mask_intensity)),
-        ("BRIGHTNESS", format!("{:+}", crt.brightness)),
-        ("CONTRAST", format!("{:+}", crt.contrast)),
-        ("BACK", String::new()),
+    enum CrtRowValue<'a> {
+        Unipolar(u8),
+        Bipolar(i8),
+        Text(&'a str),
+        None,
+    }
+
+    let items: [(&str, CrtRowValue<'_>); 12] = [
+        ("SCANLINES", CrtRowValue::Unipolar(crt.scanline_intensity)),
+        ("PHOSPHOR", CrtRowValue::Unipolar(crt.phosphor_warmth)),
+        ("CRT GLOW", CrtRowValue::Unipolar(crt.glow_intensity)),
+        ("VIGNETTE", CrtRowValue::Unipolar(crt.vignette_strength)),
+        ("BLUR", CrtRowValue::Unipolar(crt.blur_amount)),
+        ("CURVATURE", CrtRowValue::Unipolar(crt.curvature_strength)),
+        ("GLASS", CrtRowValue::Unipolar(cfg.glass_intensity)),
+        ("MASK", CrtRowValue::Text(mask_name)),
+        ("MASK INT", CrtRowValue::Unipolar(crt.mask_intensity)),
+        ("BRIGHTNESS", CrtRowValue::Bipolar(crt.brightness)),
+        ("CONTRAST", CrtRowValue::Bipolar(crt.contrast)),
+        ("BACK", CrtRowValue::None),
     ];
 
     for (i, ((label, value), &row)) in items.iter().zip(CRT_SETTING_ROWS.iter()).enumerate() {
@@ -2906,22 +3476,23 @@ fn render_crt_settings(
             draw_char_8x8(fb, '\x10', 3, row, MENU_WHITE);
         }
         draw_text_8x8(fb, label, 4, row, color);
-        if !value.is_empty() {
-            let val_col = if label.len() >= 10 { 15 } else { 14 };
-            draw_text_8x8(fb, value, val_col, row, value_color);
+        match *value {
+            CrtRowValue::Unipolar(v) => {
+                draw_90s_osd_meter_8x8(fb, 15, row, v as i32, 0, 100, 10, is_flashing);
+            }
+            CrtRowValue::Bipolar(v) => {
+                draw_90s_osd_meter_8x8(fb, 15, row, v as i32, -50, 50, 10, is_flashing);
+            }
+            CrtRowValue::Text(s) => {
+                draw_text_8x8(fb, s, 14, row, value_color);
+            }
+            CrtRowValue::None => {}
         }
     }
 
     draw_separator_line(fb, 24);
     draw_text_centered_8x8(fb, "LEFT/RIGHT TO ADJUST", 25, MENU_DARK_GRAY);
     draw_text_centered_8x8(fb, "ESC/J OR BACK TO RETURN", 26, MENU_DARK_GRAY);
-}
-
-fn format_slider_bar(value: u8) -> String {
-    let filled = (value as usize * 8 + 50) / 100;
-    let empty = 8usize.saturating_sub(filled);
-    let bar: String = "#".repeat(filled) + &"-".repeat(empty);
-    format!("[{}]{:>3}%", bar, value)
 }
 
 fn render_input_settings(fb: &mut [u32], state: &InputSettingsState, cursor_visible: bool) {
@@ -3027,17 +3598,24 @@ fn render_input_settings(fb: &mut [u32], state: &InputSettingsState, cursor_visi
             } else {
                 &state.bindings.controller_p2
             };
+            let preset = bindings.layout_preset();
+            let preset_badge = match preset {
+                ControllerLayoutPreset::DirectAb => "[A=A B=B]",
+                ControllerLayoutPreset::AltBy => "[B=A Y=B]",
+                ControllerLayoutPreset::Custom => "[CUSTOM]",
+            };
             let binding_names = [
-                "A", "B", "TURBO A", "TURBO B", "START", "SELECT", "DEADZONE",
+                "LAYOUT", "A", "B", "TURBO A", "TURBO B", "START", "SELECT", "DEADZONE",
             ];
             let binding_values = [
-                bindings.a.as_str(),
-                bindings.b.as_str(),
-                bindings.turbo_a.as_str(),
-                bindings.turbo_b.as_str(),
-                bindings.start.as_str(),
-                bindings.select.as_str(),
-                "", // Special case for deadzone
+                preset_badge,
+                format_controller_button_label(&bindings.a),
+                format_controller_button_label(&bindings.b),
+                format_controller_button_label(&bindings.turbo_a),
+                format_controller_button_label(&bindings.turbo_b),
+                format_controller_button_label(&bindings.start),
+                format_controller_button_label(&bindings.select),
+                "",
             ];
 
             for (i, (name, value)) in binding_names.iter().zip(binding_values.iter()).enumerate() {
@@ -3056,8 +3634,14 @@ fn render_input_settings(fb: &mut [u32], state: &InputSettingsState, cursor_visi
                 }
 
                 draw_text_8x8(fb, &format!("{}:", name), 5, row, color);
-                if i == 6 {
-                    // Deadzone special handling
+                if i == 0 {
+                    let badge_col = if state.selected == 0 {
+                        MENU_GOLD
+                    } else {
+                        MENU_LIGHT_BLUE
+                    };
+                    draw_text_8x8(fb, value, 16, row, badge_col);
+                } else if i == 7 {
                     draw_text_8x8(fb, &format!("{:.2}", bindings.deadzone), 16, row, color);
                 } else if state.waiting_for_input && i == state.selected {
                     draw_text_8x8(fb, "PRESS BTN...", 16, row, MENU_GOLD);
@@ -3067,8 +3651,8 @@ fn render_input_settings(fb: &mut [u32], state: &InputSettingsState, cursor_visi
                 }
             }
 
-            let back_row = current_row + 7;
-            let back_sel = state.selected == 7;
+            let back_row = current_row + 8;
+            let back_sel = state.selected == 8;
             if back_sel {
                 draw_menu_selection(fb, back_row, 28, 232);
                 if cursor_visible {
@@ -3082,6 +3666,14 @@ fn render_input_settings(fb: &mut [u32], state: &InputSettingsState, cursor_visi
                 back_row,
                 if back_sel { MENU_WHITE } else { MENU_GRAY },
             );
+
+            draw_text_centered_8x8(fb, "MENU: A=OK  B=BACK", 17, MENU_LIGHT_BLUE);
+            let game_legend = match preset {
+                ControllerLayoutPreset::DirectAb => "GAME: A=A B=B X=TA Y=TB",
+                ControllerLayoutPreset::AltBy => "GAME: B=A Y=B A=TA X=TB",
+                ControllerLayoutPreset::Custom => "GAME: CUSTOM BINDINGS",
+            };
+            draw_text_centered_8x8(fb, game_legend, 18, MENU_DARK_GRAY);
         }
         _ => {}
     }
@@ -3761,6 +4353,70 @@ impl RepeatTracker {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuGamepadAction {
+    None,
+    Confirm,
+    Back,
+    Favorite,
+    Backspace,
+    ToggleVkb,
+    VkbSpace,
+    VkbSubmit,
+    Select,
+    PageUp,
+    PageDown,
+}
+
+fn map_menu_gamepad_button(
+    btn: Button,
+    ctrl_p1: &ControllerBindings,
+    vkb_open: bool,
+) -> MenuGamepadAction {
+    let (confirm_btn, back_btn) = match ctrl_p1.layout_preset() {
+        ControllerLayoutPreset::DirectAb | ControllerLayoutPreset::AltBy => {
+            (Some(Button::East), Some(Button::South))
+        }
+        ControllerLayoutPreset::Custom => (
+            gilrs_button_from_binding_name(&ctrl_p1.a).or(Some(Button::East)),
+            gilrs_button_from_binding_name(&ctrl_p1.b).or(Some(Button::South)),
+        ),
+    };
+
+    if vkb_open {
+        if Some(btn) == confirm_btn {
+            return MenuGamepadAction::Confirm;
+        }
+        if Some(btn) == back_btn {
+            return MenuGamepadAction::Back;
+        }
+        match btn {
+            Button::Start => MenuGamepadAction::VkbSubmit,
+            Button::Select => MenuGamepadAction::Select,
+            Button::North => MenuGamepadAction::VkbSpace,
+            Button::West => MenuGamepadAction::Backspace,
+            Button::LeftTrigger | Button::LeftTrigger2 => MenuGamepadAction::PageUp,
+            Button::RightTrigger | Button::RightTrigger2 => MenuGamepadAction::PageDown,
+            _ => MenuGamepadAction::None,
+        }
+    } else {
+        if Some(btn) == confirm_btn || btn == Button::Start {
+            return MenuGamepadAction::Confirm;
+        }
+        if Some(btn) == back_btn {
+            return MenuGamepadAction::Back;
+        }
+        match btn {
+            Button::North => MenuGamepadAction::ToggleVkb,
+            Button::West => MenuGamepadAction::Favorite,
+            Button::Select => MenuGamepadAction::Select,
+            Button::LeftTrigger | Button::LeftTrigger2 => MenuGamepadAction::PageUp,
+            Button::RightTrigger | Button::RightTrigger2 => MenuGamepadAction::PageDown,
+            _ => MenuGamepadAction::None,
+        }
+    }
+}
+
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 struct MenuInput {
     up: bool,
@@ -3778,6 +4434,9 @@ struct MenuInput {
     link_rom: bool,
     open_dialog: bool,
     scan_library: bool,
+    toggle_vkb: bool,
+    vkb_space: bool,
+    vkb_submit: bool,
     typed_text: String,
 }
 
@@ -3824,6 +4483,9 @@ impl MenuInput {
         self.link_rom |= other.link_rom;
         self.open_dialog |= other.open_dialog;
         self.scan_library |= other.scan_library;
+        self.toggle_vkb |= other.toggle_vkb;
+        self.vkb_space |= other.vkb_space;
+        self.vkb_submit |= other.vkb_submit;
         if !other.typed_text.is_empty() {
             self.typed_text.push_str(&other.typed_text);
         }
@@ -4028,6 +4690,9 @@ fn build_menu_input_with_gamepad_dirs(
         link_rom,
         open_dialog,
         scan_library,
+        toggle_vkb: false,
+        vkb_space: false,
+        vkb_submit: false,
         typed_text,
     }
 }
@@ -4064,6 +4729,7 @@ fn poll_menu_input(
     input_bindings: &InputBindings,
     context: MenuInputContext,
     stick_state: &mut AnalogStickState,
+    vkb_open: bool,
 ) -> MenuInput {
     let mod_held = window.is_key_down(Key::LeftCtrl)
         || window.is_key_down(Key::RightCtrl)
@@ -4082,7 +4748,11 @@ fn poll_menu_input(
 
     let mut gp_confirm = false;
     let mut gp_back = false;
+    let mut gp_backspace = false;
     let mut gp_favorite = false;
+    let mut gp_toggle_vkb = false;
+    let mut gp_vkb_space = false;
+    let mut gp_vkb_submit = false;
     let mut gp_page_up = false;
     let mut gp_page_down = false;
     let mut gp_select = false;
@@ -4092,27 +4762,24 @@ fn poll_menu_input(
     let mut gp_right = false;
 
     let ctrl_p1 = &input_bindings.controller_p1;
-    let custom_a = gilrs_button_from_binding_name(&ctrl_p1.a);
-    let custom_b = gilrs_button_from_binding_name(&ctrl_p1.b);
     let menu_deadzone = ctrl_p1.deadzone;
 
     if let Some(ref mut g) = gilrs {
         // Event-driven for one-shot buttons
         while let Some(event) = g.next_event() {
             if let gilrs::EventType::ButtonPressed(btn, _) = event.event {
-                if Some(btn) == custom_a {
-                    gp_confirm = true;
-                } else if Some(btn) == custom_b {
-                    gp_back = true;
-                }
-                match btn {
-                    Button::Start | Button::South => gp_confirm = true,
-                    Button::East => gp_back = true,
-                    Button::West => gp_favorite = true,
-                    Button::LeftTrigger | Button::LeftTrigger2 => gp_page_up = true,
-                    Button::RightTrigger | Button::RightTrigger2 => gp_page_down = true,
-                    Button::Select => gp_select = true,
-                    _ => {}
+                match map_menu_gamepad_button(btn, ctrl_p1, vkb_open) {
+                    MenuGamepadAction::Confirm => gp_confirm = true,
+                    MenuGamepadAction::Back => gp_back = true,
+                    MenuGamepadAction::Favorite => gp_favorite = true,
+                    MenuGamepadAction::Backspace => gp_backspace = true,
+                    MenuGamepadAction::ToggleVkb => gp_toggle_vkb = true,
+                    MenuGamepadAction::VkbSpace => gp_vkb_space = true,
+                    MenuGamepadAction::VkbSubmit => gp_vkb_submit = true,
+                    MenuGamepadAction::Select => gp_select = true,
+                    MenuGamepadAction::PageUp => gp_page_up = true,
+                    MenuGamepadAction::PageDown => gp_page_down = true,
+                    MenuGamepadAction::None => {}
                 }
             }
         }
@@ -4146,7 +4813,11 @@ fn poll_menu_input(
     );
     mi.confirm |= gp_confirm;
     mi.back |= gp_back;
+    mi.backspace |= gp_backspace;
     mi.favorite |= gp_favorite;
+    mi.toggle_vkb |= gp_toggle_vkb;
+    mi.vkb_space |= gp_vkb_space;
+    mi.vkb_submit |= gp_vkb_submit;
     mi.page_up |= gp_page_up;
     mi.page_down |= gp_page_down;
     mi.select |= gp_select;
@@ -5271,12 +5942,85 @@ fn step_rom_shelf_input(
         shelf.selected = 0;
         shelf.scroll_offset = 0;
         shelf.refilter();
+        if shelf.vkb.open {
+            shelf.vkb.tick_blink();
+            return SubMenuStepResult::Stay;
+        }
     }
+
+    if shelf.vkb.open {
+        if input.toggle_vkb {
+            shelf.vkb.close();
+            shelf.search_focused = false;
+            return SubMenuStepResult::Stay;
+        }
+        match shelf.vkb.step(
+            VkbInput {
+                up: input.up,
+                down: input.down,
+                left: input.left,
+                right: input.right,
+                confirm: input.confirm,
+                back: input.back,
+                select: input.select,
+                space: input.vkb_space,
+                backspace: input.backspace,
+                submit: input.vkb_submit,
+            },
+            &mut shelf.query,
+        ) {
+            VkbOutcome::Edited => {
+                shelf.selected = 0;
+                shelf.scroll_offset = 0;
+                shelf.refilter();
+            }
+            VkbOutcome::Submitted | VkbOutcome::Closed => {
+                shelf.search_focused = false;
+            }
+            VkbOutcome::None => {}
+        }
+        return SubMenuStepResult::Stay;
+    }
+
     if input.backspace && !shelf.query.is_empty() {
         shelf.query.pop();
         shelf.selected = 0;
         shelf.scroll_offset = 0;
         shelf.refilter();
+    }
+
+    if input.toggle_vkb || input.left {
+        shelf.vkb.open_with_mode(VkbMode::Search);
+        shelf.search_focused = true;
+        return SubMenuStepResult::Stay;
+    }
+
+    if shelf.search_focused {
+        if input.confirm {
+            shelf.vkb.open_with_mode(VkbMode::Search);
+            return SubMenuStepResult::Stay;
+        }
+        if input.down {
+            shelf.search_focused = false;
+            return SubMenuStepResult::Stay;
+        }
+        if input.back {
+            if !shelf.query.is_empty() {
+                shelf.query.clear();
+                shelf.selected = 0;
+                shelf.scroll_offset = 0;
+                shelf.refilter();
+                return SubMenuStepResult::Stay;
+            }
+            shelf.search_focused = false;
+            return SubMenuStepResult::ToHome;
+        }
+        return SubMenuStepResult::Stay;
+    }
+
+    if input.up && shelf.selected == 0 {
+        shelf.search_focused = true;
+        return SubMenuStepResult::Stay;
     }
 
     let count = shelf.filtered.len();
@@ -5774,8 +6518,13 @@ fn step_settings_input(
     audio_volume: &mut u32,
     glass_intensity: &mut u8,
     crt_tables: &mut CrtTableRefs<'_>,
-) -> (SubMenuStepResult, Option<PauseSoundEvent>) {
+) -> (
+    SubMenuStepResult,
+    Option<PauseSoundEvent>,
+    Option<(OsdType, i32)>,
+) {
     let mut sound = None;
+    let mut osd = None;
     if input.up && *selected > 0 {
         *selected -= 1;
         sound = Some(PauseSoundEvent::Cursor);
@@ -5810,6 +6559,7 @@ fn step_settings_input(
                 *crt_tables.ghost_alpha_table = build_ghost_alpha_table(*glass_intensity);
                 persist_config_target(config, explicit_config_path, save_default_config);
                 *value_flash = 8;
+                osd = Some((OsdType::Glass, *glass_intensity as i32));
                 sound = Some(PauseSoundEvent::Confirm);
             }
             3 => {
@@ -5822,6 +6572,12 @@ fn step_settings_input(
                 config.audio_volume = *audio_volume;
                 persist_config_target(config, explicit_config_path, save_default_config);
                 *value_flash = 8;
+                osd = Some((
+                    OsdType::Volume {
+                        muted: *audio_volume == 0,
+                    },
+                    *audio_volume as i32,
+                ));
                 sound = Some(PauseSoundEvent::Confirm);
             }
             4 => {
@@ -5841,20 +6597,43 @@ fn step_settings_input(
                         value_flash: 0,
                     }),
                     Some(PauseSoundEvent::Confirm),
+                    osd,
                 );
             }
             6 => {
-                return (
-                    SubMenuStepResult::ToSubMenu(SubMenu::InputSettings(InputSettingsState {
-                        tab: 0,
-                        selected: 0,
-                        waiting_for_input: false,
-                        bindings: config.input_bindings.clone(),
-                        conflict_message: None,
-                        conflict_timer: 0,
-                    })),
-                    Some(PauseSoundEvent::Confirm),
-                );
+                if input.left || input.right {
+                    let next_preset = match config.input_bindings.controller_p1.layout_preset() {
+                        ControllerLayoutPreset::DirectAb => ControllerLayoutPreset::AltBy,
+                        ControllerLayoutPreset::AltBy | ControllerLayoutPreset::Custom => {
+                            ControllerLayoutPreset::DirectAb
+                        }
+                    };
+                    config
+                        .input_bindings
+                        .controller_p1
+                        .apply_layout_preset(next_preset);
+                    config
+                        .input_bindings
+                        .controller_p2
+                        .apply_layout_preset(next_preset);
+                    config.controller_ab_default_applied = true;
+                    persist_config_target(config, explicit_config_path, save_default_config);
+                    *value_flash = 8;
+                    sound = Some(PauseSoundEvent::Confirm);
+                } else {
+                    return (
+                        SubMenuStepResult::ToSubMenu(SubMenu::InputSettings(InputSettingsState {
+                            tab: 0,
+                            selected: 0,
+                            waiting_for_input: false,
+                            bindings: config.input_bindings.clone(),
+                            conflict_message: None,
+                            conflict_timer: 0,
+                        })),
+                        Some(PauseSoundEvent::Confirm),
+                        osd,
+                    );
+                }
             }
             7 => {
                 config.check_for_updates = !config.check_for_updates;
@@ -5865,18 +6644,19 @@ fn step_settings_input(
                 return (
                     SubMenuStepResult::ToSubMenu(SubMenu::RomLibrary(RomLibraryState::new(0))),
                     Some(PauseSoundEvent::Confirm),
+                    osd,
                 );
             }
             9 if input.confirm => {
-                return (SubMenuStepResult::ToHome, Some(PauseSoundEvent::Back));
+                return (SubMenuStepResult::ToHome, Some(PauseSoundEvent::Back), osd);
             }
             _ => {}
         }
     } else if input.back {
-        return (SubMenuStepResult::ToHome, Some(PauseSoundEvent::Back));
+        return (SubMenuStepResult::ToHome, Some(PauseSoundEvent::Back), osd);
     }
 
-    (SubMenuStepResult::Stay, sound)
+    (SubMenuStepResult::Stay, sound, osd)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5901,11 +6681,11 @@ fn step_crt_settings_input(
         *selected -= 1;
         sound = Some(PauseSoundEvent::Cursor);
     }
-    if input.down && *selected < 10 {
+    if input.down && *selected < 11 {
         *selected += 1;
         sound = Some(PauseSoundEvent::Cursor);
     }
-    if (input.left || input.right) && *selected <= 9 {
+    if (input.left || input.right) && *selected <= 10 {
         let delta: i16 = if input.right { 5 } else { -5 };
         match *selected {
             0 => {
@@ -5917,13 +6697,23 @@ fn step_crt_settings_input(
                     config.crt_config.scanline_intensity,
                 );
                 *tables_dirty = true;
+                osd = Some((
+                    OsdType::Scanlines,
+                    config.crt_config.scanline_intensity as i32,
+                ));
             }
             1 => {
                 config.crt_config.phosphor_warmth =
                     (config.crt_config.phosphor_warmth as i16 + delta).clamp(0, 100) as u8;
                 *tables_dirty = true;
+                osd = Some((OsdType::Phosphor, config.crt_config.phosphor_warmth as i32));
             }
             2 => {
+                config.crt_config.glow_intensity =
+                    (config.crt_config.glow_intensity as i16 + delta).clamp(0, 100) as u8;
+                osd = Some((OsdType::CrtGlow, config.crt_config.glow_intensity as i32));
+            }
+            3 => {
                 config.crt_config.vignette_strength =
                     (config.crt_config.vignette_strength as i16 + delta).clamp(0, 100) as u8;
                 apply_vignette_strength_change(
@@ -5934,23 +6724,28 @@ fn step_crt_settings_input(
                 );
                 *tables_dirty = true;
             }
-            3 => {
+            4 => {
                 config.crt_config.blur_amount =
                     (config.crt_config.blur_amount as i16 + delta).clamp(0, 100) as u8;
                 *tables_dirty = true;
             }
-            4 => {
+            5 => {
                 config.crt_config.curvature_strength =
                     (config.crt_config.curvature_strength as i16 + delta).clamp(0, 100) as u8;
                 *tables_dirty = true;
+                osd = Some((
+                    OsdType::Curvature,
+                    config.crt_config.curvature_strength as i32,
+                ));
             }
-            5 => {
+            6 => {
                 *glass_intensity = (*glass_intensity as i16 + delta).clamp(0, 100) as u8;
                 config.glass_intensity = *glass_intensity;
                 *crt_tables.ca_table = build_ca_table(SCREEN_W, SCREEN_H, *glass_intensity);
                 *crt_tables.ghost_alpha_table = build_ghost_alpha_table(*glass_intensity);
+                osd = Some((OsdType::Glass, *glass_intensity as i32));
             }
-            6 => {
+            7 => {
                 config.crt_config.mask_mode = match config.crt_config.mask_mode {
                     CrtMaskMode::Off => {
                         if input.right {
@@ -5991,7 +6786,7 @@ fn step_crt_settings_input(
                 );
                 *tables_dirty = true;
             }
-            7 => {
+            8 => {
                 config.crt_config.mask_intensity =
                     (config.crt_config.mask_intensity as i16 + delta).clamp(0, 100) as u8;
                 *crt_tables.mask_table = build_mask_table(
@@ -6004,12 +6799,12 @@ fn step_crt_settings_input(
                 );
                 *tables_dirty = true;
             }
-            8 => {
+            9 => {
                 config.crt_config.brightness =
                     (config.crt_config.brightness as i16 + delta).clamp(-50, 50) as i8;
                 osd = Some((OsdType::Brightness, config.crt_config.brightness as i32));
             }
-            9 => {
+            10 => {
                 config.crt_config.contrast =
                     (config.crt_config.contrast as i16 + delta).clamp(-50, 50) as i8;
                 osd = Some((OsdType::Contrast, config.crt_config.contrast as i32));
@@ -6021,7 +6816,7 @@ fn step_crt_settings_input(
         sound = Some(PauseSoundEvent::Confirm);
     }
 
-    if input.back || (input.confirm && *selected == 10) {
+    if input.back || (input.confirm && *selected == 11) {
         if *tables_dirty {
             *crt_tables.vignette_table =
                 build_vignette_table_with_strength(config.crt_config.vignette_strength);
@@ -6061,7 +6856,7 @@ fn step_input_settings_nav(
     explicit_config_path: Option<&Path>,
     save_default_config: bool,
 ) -> (InputSettingsStepOutcome, Option<PauseSoundEvent>) {
-    let back_idx = if state.tab < 2 { 10 } else { 7 };
+    let back_idx = if state.tab < 2 { 10 } else { 8 };
     let mut sound = None;
 
     if input.up && state.selected > 0 {
@@ -6073,16 +6868,39 @@ fn step_input_settings_nav(
         sound = Some(PauseSoundEvent::Cursor);
     }
 
-    let deadzone_active = state.tab >= 2 && state.selected == 6;
+    let preset_active = state.tab >= 2 && state.selected == 0;
+    let deadzone_active = state.tab >= 2 && state.selected == 7;
+    if preset_active && (input.confirm || input.left || input.right) {
+        let ctrl = if state.tab == 2 {
+            &mut state.bindings.controller_p1
+        } else {
+            &mut state.bindings.controller_p2
+        };
+        let next_preset = match ctrl.layout_preset() {
+            ControllerLayoutPreset::DirectAb => ControllerLayoutPreset::AltBy,
+            ControllerLayoutPreset::AltBy | ControllerLayoutPreset::Custom => {
+                ControllerLayoutPreset::DirectAb
+            }
+        };
+        ctrl.apply_layout_preset(next_preset);
+        config.input_bindings = state.bindings.clone();
+        config.controller_ab_default_applied = true;
+        persist_config_target(config, explicit_config_path, save_default_config);
+        return (
+            InputSettingsStepOutcome::Stay,
+            Some(PauseSoundEvent::Confirm),
+        );
+    }
+
     if input.select {
         state.tab = (state.tab + 1) % 4;
         state.selected = 0;
         sound = Some(PauseSoundEvent::Cursor);
-    } else if input.left && state.tab > 0 && !deadzone_active {
+    } else if input.left && state.tab > 0 && !deadzone_active && !preset_active {
         state.tab -= 1;
         state.selected = 0;
         sound = Some(PauseSoundEvent::Cursor);
-    } else if input.right && state.tab < 3 && !deadzone_active {
+    } else if input.right && state.tab < 3 && !deadzone_active && !preset_active {
         state.tab += 1;
         state.selected = 0;
         sound = Some(PauseSoundEvent::Cursor);
@@ -6103,6 +6921,7 @@ fn step_input_settings_nav(
 
     if input.back || (input.confirm && state.selected == back_idx) {
         config.input_bindings = state.bindings.clone();
+        config.controller_ab_default_applied = true;
         persist_config_target(config, explicit_config_path, save_default_config);
         return (
             InputSettingsStepOutcome::ExitToSettings,
@@ -6110,7 +6929,7 @@ fn step_input_settings_nav(
         );
     }
 
-    if input.confirm && !deadzone_active {
+    if input.confirm && !deadzone_active && !preset_active {
         return (
             InputSettingsStepOutcome::StartRebind,
             Some(PauseSoundEvent::Confirm),
@@ -6351,6 +7170,33 @@ fn apply_menu_mouse_interaction(
                     return mi;
                 }
             }
+            if shelf.vkb.open {
+                if let Some((r, c)) = shelf.vkb.hit_test(nx, ny) {
+                    shelf.vkb.row = r;
+                    shelf.vkb.col = c;
+                    if left_click {
+                        mi.confirm = true;
+                    }
+                    return mi;
+                }
+                if shelf.vkb.contains_point(nx, ny) {
+                    return mi;
+                }
+                if left_click {
+                    shelf.vkb.close();
+                    shelf.search_focused = false;
+                    if !((2..29).contains(&col) && (ROM_SHELF_FIRST_ROW..11).contains(&row)) {
+                        return mi;
+                    }
+                } else {
+                    return mi;
+                }
+            }
+            if left_click && row == 3 && (3..28).contains(&col) {
+                shelf.vkb.open_with_mode(VkbMode::Search);
+                shelf.search_focused = true;
+                return mi;
+            }
             if (2..29).contains(&col)
                 && (ROM_SHELF_FIRST_ROW..ROM_SHELF_FIRST_ROW + ROM_SHELF_VISIBLE_ROWS)
                     .contains(&row)
@@ -6359,9 +7205,11 @@ fn apply_menu_mouse_interaction(
                 if idx < shelf.filtered.len() {
                     if left_click {
                         shelf.selected = idx;
+                        shelf.search_focused = false;
                         mi.confirm = true;
                     } else if hover_moved {
                         shelf.selected = idx;
+                        shelf.search_focused = false;
                     }
                 }
             }
@@ -6406,7 +7254,7 @@ fn apply_menu_mouse_interaction(
                 if let Some(idx) = CRT_SETTING_ROWS.iter().position(|&r| r == row) {
                     if left_click {
                         *selected = idx;
-                        if idx == 10 {
+                        if idx == 11 {
                             mi.confirm = true;
                         } else if (14..21).contains(&col) {
                             mi.left = true;
@@ -6442,7 +7290,7 @@ fn apply_menu_mouse_interaction(
                     return mi;
                 }
             }
-            let item_count = if state.tab < 2 { 11 } else { 8 };
+            let item_count = if state.tab < 2 { 11 } else { 9 };
             if (3..29).contains(&col) && row >= 7 && row < 7 + item_count {
                 let idx = row - 7;
                 if left_click {
@@ -6657,20 +7505,27 @@ fn step_headless_menu_frame(
             ref mut selected,
             ref mut value_flash,
         }) => {
-            let mut tables = compositor.as_table_refs();
-            let (step, _) = step_settings_input(
-                selected,
-                value_flash,
-                &input,
-                config,
-                config_save_path,
-                false,
-                crt_enabled,
-                barrel_distortion,
-                audio_volume,
-                glass_intensity,
-                &mut tables,
-            );
+            let (step, _, osd) = {
+                let mut tables = compositor.as_table_refs();
+                step_settings_input(
+                    selected,
+                    value_flash,
+                    &input,
+                    config,
+                    config_save_path,
+                    false,
+                    crt_enabled,
+                    barrel_distortion,
+                    audio_volume,
+                    glass_intensity,
+                    &mut tables,
+                )
+            };
+            if let Some((kind, value)) = osd {
+                compositor.osd_type = kind;
+                compositor.osd_value = value;
+                compositor.osd_timer = 120;
+            }
             match step {
                 SubMenuStepResult::Stay => {}
                 SubMenuStepResult::ToHome => {
@@ -6689,18 +7544,25 @@ fn step_headless_menu_frame(
             ref mut tables_dirty,
             ref mut value_flash,
         }) => {
-            let mut tables = compositor.as_table_refs();
-            let (step, _, _) = step_crt_settings_input(
-                selected,
-                tables_dirty,
-                value_flash,
-                &input,
-                config,
-                config_save_path,
-                false,
-                glass_intensity,
-                &mut tables,
-            );
+            let (step, _, osd) = {
+                let mut tables = compositor.as_table_refs();
+                step_crt_settings_input(
+                    selected,
+                    tables_dirty,
+                    value_flash,
+                    &input,
+                    config,
+                    config_save_path,
+                    false,
+                    glass_intensity,
+                    &mut tables,
+                )
+            };
+            if let Some((kind, value)) = osd {
+                compositor.osd_type = kind;
+                compositor.osd_value = value;
+                compositor.osd_timer = 120;
+            }
             match step {
                 SubMenuStepResult::Stay => {}
                 SubMenuStepResult::ToHome => {
@@ -7264,14 +8126,25 @@ fn apply_pause_mouse_interaction(
             input_mode,
             ..
         } => {
-            if !(PAUSE_MODAL_LEFT..PAUSE_MODAL_RIGHT).contains(&col) || !(4..26).contains(&row) {
-                if left_click {
+            if *input_mode {
+                if !ui.pause_vkb.open || ui.pause_vkb.mode != VkbMode::GameGenie {
+                    ui.pause_vkb.open_with_mode(VkbMode::GameGenie);
+                }
+                if let Some((r, c)) = ui.pause_vkb.hit_test(nx, ny) {
+                    ui.pause_vkb.row = r;
+                    ui.pause_vkb.col = c;
+                    if left_click {
+                        mi.confirm = true;
+                    }
+                    return mi;
+                }
+                if left_click && !ui.pause_vkb.contains_point(nx, ny) {
                     mi.back = true;
                 }
                 return mi;
             }
-            if *input_mode {
-                if left_click && !(18..22).contains(&row) {
+            if !(PAUSE_MODAL_LEFT..PAUSE_MODAL_RIGHT).contains(&col) || !(4..26).contains(&row) {
+                if left_click {
                     mi.back = true;
                 }
                 return mi;
@@ -7298,14 +8171,30 @@ fn apply_pause_mouse_interaction(
             editing_port,
             editing_ip,
         } => {
-            if !(PAUSE_MODAL_LEFT..PAUSE_MODAL_RIGHT).contains(&col) || !(7..25).contains(&row) {
-                if left_click {
+            if *editing_port || *editing_ip {
+                let expected_mode = if *editing_ip {
+                    VkbMode::NetplayAddr
+                } else {
+                    VkbMode::NetplayPort
+                };
+                if !ui.pause_vkb.open || ui.pause_vkb.mode != expected_mode {
+                    ui.pause_vkb.open_with_mode(expected_mode);
+                }
+                if let Some((r, c)) = ui.pause_vkb.hit_test(nx, ny) {
+                    ui.pause_vkb.row = r;
+                    ui.pause_vkb.col = c;
+                    if left_click {
+                        mi.confirm = true;
+                    }
+                    return mi;
+                }
+                if left_click && !ui.pause_vkb.contains_point(nx, ny) {
                     mi.back = true;
                 }
                 return mi;
             }
-            if *editing_port || *editing_ip {
-                if left_click && !(19..24).contains(&row) {
+            if !(PAUSE_MODAL_LEFT..PAUSE_MODAL_RIGHT).contains(&col) || !(7..25).contains(&row) {
+                if left_click {
                     mi.back = true;
                 }
                 return mi;
@@ -7493,8 +8382,12 @@ fn step_pause_ui_interaction(
             message_timer,
         } => {
             if *input_mode {
-                let mut cancel = input.back;
+                if !ui.pause_vkb.open || ui.pause_vkb.mode != VkbMode::GameGenie {
+                    ui.pause_vkb.open_with_mode(VkbMode::GameGenie);
+                }
+                let mut cancel = false;
                 let mut submit = false;
+                let had_text_events = !text_keys.is_empty() || !input.typed_text.is_empty();
                 for &key in text_keys {
                     match key {
                         Key::A
@@ -7551,12 +8444,43 @@ fn step_pause_ui_interaction(
                         input_buffer.push(up);
                     }
                 }
-                if input.backspace {
-                    input_buffer.pop();
+                if had_text_events {
+                    ui.pause_vkb.tick_blink();
+                    if input.backspace && !text_keys.contains(&Key::Backspace) {
+                        input_buffer.pop();
+                    }
+                    if input.back {
+                        cancel = true;
+                    }
+                    if input.vkb_submit {
+                        submit = true;
+                    }
+                } else {
+                    match ui.pause_vkb.step(
+                        VkbInput {
+                            up: input.up,
+                            down: input.down,
+                            left: input.left,
+                            right: input.right,
+                            confirm: input.confirm,
+                            back: input.back,
+                            select: input.select,
+                            space: input.vkb_space,
+                            backspace: input.backspace,
+                            submit: input.vkb_submit,
+                        },
+                        input_buffer,
+                    ) {
+                        VkbOutcome::Edited => result.sound = Some(PauseSoundEvent::Cursor),
+                        VkbOutcome::Submitted => submit = true,
+                        VkbOutcome::Closed => cancel = true,
+                        VkbOutcome::None => {}
+                    }
                 }
                 if cancel {
                     *input_mode = false;
                     input_buffer.clear();
+                    ui.pause_vkb.close();
                     result.sound = Some(PauseSoundEvent::Back);
                 } else if submit {
                     if input_buffer.len() == 6 || input_buffer.len() == 8 {
@@ -7567,15 +8491,18 @@ fn step_pause_ui_interaction(
                             *message = Some(format!("ADDED: {}", input_buffer));
                             *message_timer = 120;
                             *input_mode = false;
+                            ui.pause_vkb.close();
                             result.sound = Some(PauseSoundEvent::Confirm);
                         } else {
                             *message = Some("INVALID CODE".to_string());
                             *message_timer = 90;
+                            ui.pause_vkb.open_with_mode(VkbMode::GameGenie);
                             result.sound = Some(PauseSoundEvent::Error);
                         }
                     } else {
                         *message = Some("NEED 6 OR 8 CHARS".to_string());
                         *message_timer = 90;
+                        ui.pause_vkb.open_with_mode(VkbMode::GameGenie);
                         result.sound = Some(PauseSoundEvent::Error);
                     }
                     input_buffer.clear();
@@ -7609,6 +8536,7 @@ fn step_pause_ui_interaction(
                 } else if *selected == bus.cheats.len() {
                     *input_mode = true;
                     input_buffer.clear();
+                    ui.pause_vkb.open_with_mode(VkbMode::GameGenie);
                     result.sound = Some(PauseSoundEvent::Confirm);
                 } else if *selected == bus.cheats.len() + 1 {
                     bus.cheats.clear();
@@ -7651,8 +8579,12 @@ fn step_pause_ui_interaction(
             editing_ip,
         } => {
             if *editing_port {
-                let mut cancel = input.back;
+                if !ui.pause_vkb.open || ui.pause_vkb.mode != VkbMode::NetplayPort {
+                    ui.pause_vkb.open_with_mode(VkbMode::NetplayPort);
+                }
+                let mut cancel = false;
                 let mut finish = false;
+                let had_text_events = !text_keys.is_empty() || !input.typed_text.is_empty();
                 for &key in text_keys {
                     match key {
                         Key::Key0 | Key::NumPad0 => {
@@ -7713,11 +8645,47 @@ fn step_pause_ui_interaction(
                         _ => {}
                     }
                 }
-                if input.backspace {
-                    netplay_port_input.pop();
+                for ch in input.typed_text.chars() {
+                    if ch.is_ascii_digit() && netplay_port_input.len() < 5 {
+                        netplay_port_input.push(ch);
+                    }
+                }
+                if had_text_events {
+                    ui.pause_vkb.tick_blink();
+                    if input.backspace && !text_keys.contains(&Key::Backspace) {
+                        netplay_port_input.pop();
+                    }
+                    if input.back {
+                        cancel = true;
+                    }
+                    if input.vkb_submit {
+                        finish = true;
+                    }
+                } else {
+                    match ui.pause_vkb.step(
+                        VkbInput {
+                            up: input.up,
+                            down: input.down,
+                            left: input.left,
+                            right: input.right,
+                            confirm: input.confirm,
+                            back: input.back,
+                            select: input.select,
+                            space: input.vkb_space,
+                            backspace: input.backspace,
+                            submit: input.vkb_submit,
+                        },
+                        netplay_port_input,
+                    ) {
+                        VkbOutcome::Edited => result.sound = Some(PauseSoundEvent::Cursor),
+                        VkbOutcome::Submitted => finish = true,
+                        VkbOutcome::Closed => cancel = true,
+                        VkbOutcome::None => {}
+                    }
                 }
                 if finish || cancel {
                     *editing_port = false;
+                    ui.pause_vkb.close();
                     result.sound = Some(if finish {
                         PauseSoundEvent::Confirm
                     } else {
@@ -7729,22 +8697,74 @@ fn step_pause_ui_interaction(
             }
 
             if *editing_ip {
-                let mut cancel = input.back;
+                if !ui.pause_vkb.open || ui.pause_vkb.mode != VkbMode::NetplayAddr {
+                    ui.pause_vkb.open_with_mode(VkbMode::NetplayAddr);
+                }
+                let mut cancel = false;
                 let mut submit = false;
+                let had_text_events = !text_keys.is_empty() || !input.typed_text.is_empty();
                 for &key in text_keys {
                     match key {
-                        Key::Key0 | Key::NumPad0 => netplay_ip_input.push('0'),
-                        Key::Key1 | Key::NumPad1 => netplay_ip_input.push('1'),
-                        Key::Key2 | Key::NumPad2 => netplay_ip_input.push('2'),
-                        Key::Key3 | Key::NumPad3 => netplay_ip_input.push('3'),
-                        Key::Key4 | Key::NumPad4 => netplay_ip_input.push('4'),
-                        Key::Key5 | Key::NumPad5 => netplay_ip_input.push('5'),
-                        Key::Key6 | Key::NumPad6 => netplay_ip_input.push('6'),
-                        Key::Key7 | Key::NumPad7 => netplay_ip_input.push('7'),
-                        Key::Key8 | Key::NumPad8 => netplay_ip_input.push('8'),
-                        Key::Key9 | Key::NumPad9 => netplay_ip_input.push('9'),
-                        Key::Period | Key::NumPadDot => netplay_ip_input.push('.'),
-                        Key::Semicolon => netplay_ip_input.push(':'),
+                        Key::Key0 | Key::NumPad0 => {
+                            if netplay_ip_input.len() < 21 {
+                                netplay_ip_input.push('0');
+                            }
+                        }
+                        Key::Key1 | Key::NumPad1 => {
+                            if netplay_ip_input.len() < 21 {
+                                netplay_ip_input.push('1');
+                            }
+                        }
+                        Key::Key2 | Key::NumPad2 => {
+                            if netplay_ip_input.len() < 21 {
+                                netplay_ip_input.push('2');
+                            }
+                        }
+                        Key::Key3 | Key::NumPad3 => {
+                            if netplay_ip_input.len() < 21 {
+                                netplay_ip_input.push('3');
+                            }
+                        }
+                        Key::Key4 | Key::NumPad4 => {
+                            if netplay_ip_input.len() < 21 {
+                                netplay_ip_input.push('4');
+                            }
+                        }
+                        Key::Key5 | Key::NumPad5 => {
+                            if netplay_ip_input.len() < 21 {
+                                netplay_ip_input.push('5');
+                            }
+                        }
+                        Key::Key6 | Key::NumPad6 => {
+                            if netplay_ip_input.len() < 21 {
+                                netplay_ip_input.push('6');
+                            }
+                        }
+                        Key::Key7 | Key::NumPad7 => {
+                            if netplay_ip_input.len() < 21 {
+                                netplay_ip_input.push('7');
+                            }
+                        }
+                        Key::Key8 | Key::NumPad8 => {
+                            if netplay_ip_input.len() < 21 {
+                                netplay_ip_input.push('8');
+                            }
+                        }
+                        Key::Key9 | Key::NumPad9 => {
+                            if netplay_ip_input.len() < 21 {
+                                netplay_ip_input.push('9');
+                            }
+                        }
+                        Key::Period | Key::NumPadDot => {
+                            if netplay_ip_input.len() < 21 {
+                                netplay_ip_input.push('.');
+                            }
+                        }
+                        Key::Semicolon => {
+                            if netplay_ip_input.len() < 21 {
+                                netplay_ip_input.push(':');
+                            }
+                        }
                         Key::Backspace => {
                             netplay_ip_input.pop();
                         }
@@ -7753,17 +8773,56 @@ fn step_pause_ui_interaction(
                         _ => {}
                     }
                 }
-                if input.backspace {
-                    netplay_ip_input.pop();
+                for ch in input.typed_text.chars() {
+                    if (ch.is_ascii_digit() || matches!(ch, '.' | ':'))
+                        && netplay_ip_input.len() < 21
+                    {
+                        netplay_ip_input.push(ch);
+                    }
+                }
+                if had_text_events {
+                    ui.pause_vkb.tick_blink();
+                    if input.backspace && !text_keys.contains(&Key::Backspace) {
+                        netplay_ip_input.pop();
+                    }
+                    if input.back {
+                        cancel = true;
+                    }
+                    if input.vkb_submit {
+                        submit = true;
+                    }
+                } else {
+                    match ui.pause_vkb.step(
+                        VkbInput {
+                            up: input.up,
+                            down: input.down,
+                            left: input.left,
+                            right: input.right,
+                            confirm: input.confirm,
+                            back: input.back,
+                            select: input.select,
+                            space: input.vkb_space,
+                            backspace: input.backspace,
+                            submit: input.vkb_submit,
+                        },
+                        netplay_ip_input,
+                    ) {
+                        VkbOutcome::Edited => result.sound = Some(PauseSoundEvent::Cursor),
+                        VkbOutcome::Submitted => submit = true,
+                        VkbOutcome::Closed => cancel = true,
+                        VkbOutcome::None => {}
+                    }
                 }
                 if cancel {
                     *editing_ip = false;
+                    ui.pause_vkb.close();
                     result.sound = Some(PauseSoundEvent::Back);
                     ui.submenu = submenu;
                     return result;
                 }
                 if submit {
                     *editing_ip = false;
+                    ui.pause_vkb.close();
                     match netplay.join(netplay_ip_input) {
                         Ok(()) => {
                             result.overlay_message =
@@ -7795,6 +8854,7 @@ fn step_pause_ui_interaction(
                 match *selected {
                     0 => {
                         *editing_port = true;
+                        ui.pause_vkb.open_with_mode(VkbMode::NetplayPort);
                         result.sound = Some(PauseSoundEvent::Confirm);
                     }
                     1 => {
@@ -7822,6 +8882,7 @@ fn step_pause_ui_interaction(
                     }
                     2 => {
                         *editing_ip = true;
+                        ui.pause_vkb.open_with_mode(VkbMode::NetplayAddr);
                         result.sound = Some(PauseSoundEvent::Confirm);
                     }
                     3 => {
@@ -8477,17 +9538,6 @@ fn render_pause_ui_to_fb(
                 draw_text_8x8(fb, &label, 5, row, color);
             }
 
-            if *input_mode {
-                draw_modal_box(fb, 5, 27, 18, 22, MENU_BG, MENU_GOLD);
-                draw_text_8x8(fb, "GAME GENIE CODE:", 6, 19, MENU_GOLD);
-                let display = if input_buffer.is_empty() {
-                    "________"
-                } else {
-                    input_buffer.as_str()
-                };
-                draw_text_8x8(fb, display, 6, 20, MENU_WHITE);
-            }
-
             if *message_timer > 0 {
                 *message_timer -= 1;
                 if let Some(ref msg) = *message {
@@ -8503,7 +9553,14 @@ fn render_pause_ui_to_fb(
                 }
             }
 
-            draw_text_centered_8x8(fb, "ESC:BACK BS:DEL ENT:GO", 24, MENU_DARK_GRAY);
+            if *input_mode {
+                if !ui.pause_vkb.open || ui.pause_vkb.mode != VkbMode::GameGenie {
+                    ui.pause_vkb.open_with_mode(VkbMode::GameGenie);
+                }
+                ui.pause_vkb.render(fb, input_buffer, None);
+            } else {
+                draw_text_centered_8x8(fb, "ESC:BACK BS:DEL ENT:GO", 24, MENU_DARK_GRAY);
+            }
         }
         PauseSubMenu::Netplay {
             selected,
@@ -8565,38 +9622,18 @@ fn render_pause_ui_to_fb(
             }
 
             if *editing_ip {
-                draw_modal_box(fb, 4, 28, 19, 23, MENU_BG, MENU_GOLD);
-                draw_text_8x8(fb, "IP:PORT:", 5, 20, MENU_GOLD);
-                let ip_disp = if netplay_ip_input.is_empty() {
-                    "_"
-                } else {
-                    netplay_ip_input
-                };
-                draw_text_8x8(
-                    fb,
-                    &truncate_with_ellipsis_chars(ip_disp, 22),
-                    5,
-                    21,
-                    MENU_WHITE,
-                );
+                if !ui.pause_vkb.open || ui.pause_vkb.mode != VkbMode::NetplayAddr {
+                    ui.pause_vkb.open_with_mode(VkbMode::NetplayAddr);
+                }
+                ui.pause_vkb.render(fb, netplay_ip_input, None);
             } else if *editing_port {
-                draw_modal_box(fb, 6, 26, 19, 23, MENU_BG, MENU_GOLD);
-                draw_text_8x8(fb, "PORT (ENTER):", 7, 20, MENU_GOLD);
-                let p_disp = if netplay_port_input.is_empty() {
-                    "_"
-                } else {
-                    netplay_port_input
-                };
-                draw_text_8x8(
-                    fb,
-                    &truncate_with_ellipsis_chars(p_disp, 18),
-                    7,
-                    21,
-                    MENU_WHITE,
-                );
+                if !ui.pause_vkb.open || ui.pause_vkb.mode != VkbMode::NetplayPort {
+                    ui.pause_vkb.open_with_mode(VkbMode::NetplayPort);
+                }
+                ui.pause_vkb.render(fb, netplay_port_input, None);
+            } else {
+                draw_text_centered_8x8(fb, "ESC:BACK  ENT/K:SELECT", 23, MENU_DARK_GRAY);
             }
-
-            draw_text_centered_8x8(fb, "ESC:BACK  ENT/K:SELECT", 23, MENU_DARK_GRAY);
         }
         PauseSubMenu::Tools { selected } => {
             draw_modal_box(
@@ -9800,11 +10837,14 @@ fn main() {
     let mut crt_buffer: Vec<u32> = vec![0; SCREEN_W * SCREEN_H];
     let mut padded_crt_input: Vec<u32> = vec![0; 256 * 241 + 1];
     let mut ca_temp: Vec<u32> = vec![0; SCREEN_W * SCREEN_H];
+    let mut crt_glow_scratch = CrtGlowScratch::new();
 
     // Build static TV frame once at startup (zero per-frame cost)
     let mut tv_frame_bg = Vec::new();
     build_tv_frame(&mut tv_frame_bg);
     let mut composite_buffer = tv_frame_bg.clone();
+    let bezel_glow_table = build_bezel_glow_table();
+    let mut bezel_glow_state = [[0u16; 3]; BEZEL_GLOW_ZONES];
 
     // Pre-compute vignette lookup table (configurable strength)
     let mut vignette_table =
@@ -9835,6 +10875,7 @@ fn main() {
     let mut crt_enabled = config.crt_enabled;
     let mut barrel_distortion = config.barrel_distortion;
     let mut audio_volume = config.audio_volume;
+    let mut muted_restore_volume = config.audio_volume.max(50);
     let mut glass_intensity = config.glass_intensity;
     let mut ca_table = build_ca_table(SCREEN_W, SCREEN_H, glass_intensity);
     let mut ghost_alpha_table = build_ghost_alpha_table(glass_intensity);
@@ -10188,6 +11229,9 @@ fn main() {
                             -10
                         };
                         audio_volume = (audio_volume as i32 + delta).clamp(0, 100) as u32;
+                        if audio_volume > 0 {
+                            muted_restore_volume = audio_volume;
+                        }
                         config.audio_volume = audio_volume;
                         config_save_debounce = 30;
                         play_menu_sound(
@@ -10196,12 +11240,11 @@ fn main() {
                             actual_sample_rate,
                             audio_volume as f32 / 100.0,
                         );
-                        if matches!(emulator_state, EmulatorState::Game) {
-                            let bars = (audio_volume / 10) as usize;
-                            let bar: String = "#".repeat(bars) + &".".repeat(10 - bars);
-                            overlay_message = Some(format!("VOLUME: [{}] {}%", bar, audio_volume));
-                            overlay_timer = 60;
-                        }
+                        osd_type = OsdType::Volume {
+                            muted: audio_volume == 0,
+                        };
+                        osd_value = audio_volume as i32;
+                        osd_timer = 120;
                     }
                     TvPanelButton::ChDown | TvPanelButton::ChUp => {
                         if matches!(emulator_state, EmulatorState::Menu(_))
@@ -10229,9 +11272,11 @@ fn main() {
                                 actual_sample_rate,
                                 audio_volume as f32 / 100.0,
                             );
-                            overlay_message =
-                                Some(format!("SLOT {} SELECTED", game_ui.current_save_slot));
-                            overlay_timer = 60;
+                            osd_type = OsdType::ChannelSlot {
+                                slot: game_ui.current_save_slot,
+                            };
+                            osd_value = game_ui.current_save_slot as i32;
+                            osd_timer = 105;
                         }
                     }
                 }
@@ -10535,6 +11580,7 @@ fn main() {
                     }
                 }
 
+                let vkb_open = matches!(&menu.submenu, Some(SubMenu::RomShelf(s)) if s.vkb.open);
                 let mut input = poll_menu_input(
                     &window,
                     &mut gilrs,
@@ -10542,6 +11588,7 @@ fn main() {
                     &config.input_bindings,
                     menu.input_context(),
                     &mut stick_state_menu,
+                    vkb_open,
                 );
                 let mouse_input = apply_menu_mouse_interaction(
                     menu,
@@ -10771,7 +11818,7 @@ fn main() {
                             ca_table: &mut ca_table,
                             ghost_alpha_table: &mut ghost_alpha_table,
                         };
-                        let (step, sound) = step_settings_input(
+                        let (step, sound, osd) = step_settings_input(
                             selected,
                             value_flash,
                             &input,
@@ -10784,6 +11831,14 @@ fn main() {
                             &mut glass_intensity,
                             &mut crt_tables,
                         );
+                        if audio_volume > 0 {
+                            muted_restore_volume = audio_volume;
+                        }
+                        if let Some((kind, value)) = osd {
+                            osd_type = kind;
+                            osd_value = value;
+                            osd_timer = 120;
+                        }
                         if *selected != prev_sel {
                             menu.cursor_timer = 0;
                             menu.cursor_visible = true;
@@ -11339,7 +12394,8 @@ fn main() {
                                     }
                                 }
                             } else {
-                                // Controller capture
+                                // Controller capture (index 0 is LAYOUT preset, 1..=6 are button bindings)
+                                let bind_idx = state.selected.saturating_sub(1).min(5);
                                 if let Some(ref mut g) = gilrs {
                                     while let Some(event) = g.next_event() {
                                         if let gilrs::EventType::ButtonPressed(btn, _) = event.event
@@ -11369,12 +12425,11 @@ fn main() {
 
                                             let binding_names =
                                                 ["A", "B", "TURBO A", "TURBO B", "START", "SELECT"];
-                                            let old_value = binding_refs[state.selected].clone();
+                                            let old_value = binding_refs[bind_idx].clone();
                                             let mut conflict_idx: Option<usize> = None;
 
                                             for (i, &existing) in binding_refs.iter().enumerate() {
-                                                if i != state.selected && existing == &button_string
-                                                {
+                                                if i != bind_idx && existing == &button_string {
                                                     state.conflict_message = Some(format!(
                                                         "Swapped with {}",
                                                         binding_names[i]
@@ -11387,7 +12442,7 @@ fn main() {
 
                                             // Apply the binding
                                             match state.tab {
-                                                2 => match state.selected {
+                                                2 => match bind_idx {
                                                     0 => {
                                                         state.bindings.controller_p1.a =
                                                             button_string
@@ -11414,7 +12469,7 @@ fn main() {
                                                     }
                                                     _ => {}
                                                 },
-                                                3 => match state.selected {
+                                                3 => match bind_idx {
                                                     0 => {
                                                         state.bindings.controller_p2.a =
                                                             button_string
@@ -12253,6 +13308,11 @@ fn main() {
                         SCREEN_H,
                         config.crt_config.phosphor_warmth as u32,
                     );
+                    apply_crt_halation_glow(
+                        &mut crt_buffer,
+                        &mut crt_glow_scratch,
+                        ((config.crt_config.glow_intensity as u16) * 3 / 4) as u8,
+                    );
                 } else {
                     scale_simple(&menu_framebuffer, &mut crt_buffer);
                 }
@@ -12266,6 +13326,19 @@ fn main() {
                     menu_glass_intensity,
                     crt_enabled && menu_glass_intensity > 0,
                 );
+                if crt_enabled {
+                    apply_bezel_ambient_glow(
+                        &mut composite_buffer,
+                        &tv_frame_bg,
+                        &crt_buffer,
+                        &bezel_glow_table,
+                        &mut bezel_glow_state,
+                        ((config.crt_config.glow_intensity as u16) * 3 / 4) as u8,
+                    );
+                }
+                if osd_timer > 0 {
+                    render_90s_tv_osd(&mut composite_buffer, osd_type, osd_value, &mut osd_timer);
+                }
 
                 present_window_buffer(&mut window, &composite_buffer)
                     .expect("Failed to update window");
@@ -12537,6 +13610,7 @@ fn main() {
                             &config.input_bindings,
                             input_ctx,
                             &mut stick_state_menu,
+                            game_ui.pause_vkb.open,
                         );
                         let mouse_input = apply_pause_mouse_interaction(
                             &mut game_ui,
@@ -12943,23 +14017,27 @@ fn main() {
                         // Slot selection: F2=slot 1, F3=slot 2, F4=slot 3, F6=slot 4
                         if window.is_key_pressed(Key::F2, KeyRepeat::No) {
                             game_ui.current_save_slot = 1;
-                            overlay_message = Some("SLOT 1 SELECTED".to_string());
-                            overlay_timer = 60;
+                            osd_type = OsdType::ChannelSlot { slot: 1 };
+                            osd_value = 1;
+                            osd_timer = 105;
                         }
                         if window.is_key_pressed(Key::F3, KeyRepeat::No) {
                             game_ui.current_save_slot = 2;
-                            overlay_message = Some("SLOT 2 SELECTED".to_string());
-                            overlay_timer = 60;
+                            osd_type = OsdType::ChannelSlot { slot: 2 };
+                            osd_value = 2;
+                            osd_timer = 105;
                         }
                         if window.is_key_pressed(Key::F4, KeyRepeat::No) {
                             game_ui.current_save_slot = 3;
-                            overlay_message = Some("SLOT 3 SELECTED".to_string());
-                            overlay_timer = 60;
+                            osd_type = OsdType::ChannelSlot { slot: 3 };
+                            osd_value = 3;
+                            osd_timer = 105;
                         }
                         if window.is_key_pressed(Key::F6, KeyRepeat::No) {
                             game_ui.current_save_slot = 4;
-                            overlay_message = Some("SLOT 4 SELECTED".to_string());
-                            overlay_timer = 60;
+                            osd_type = OsdType::ChannelSlot { slot: 4 };
+                            osd_value = 4;
+                            osd_timer = 105;
                         }
 
                         // F5 quick save, F9 quick load (using current slot)
@@ -13047,21 +14125,19 @@ fn main() {
                         // M mute toggle
                         if window.is_key_pressed(Key::M, KeyRepeat::No) {
                             if audio_volume > 0 {
+                                muted_restore_volume = audio_volume;
                                 config.audio_volume = audio_volume;
-                                config_save_debounce = 30;
                                 audio_volume = 0;
-                                overlay_message = Some("VOLUME: [..........] MUTED".to_string());
+                                osd_type = OsdType::Volume { muted: true };
+                                osd_value = 0;
                             } else {
-                                audio_volume = config.audio_volume;
-                                if audio_volume == 0 {
-                                    audio_volume = 100;
-                                }
-                                let bars = (audio_volume / 10) as usize;
-                                let bar: String = "#".repeat(bars) + &".".repeat(10 - bars);
-                                overlay_message =
-                                    Some(format!("VOLUME: [{}] {}%", bar, audio_volume));
+                                audio_volume = muted_restore_volume.clamp(10, 100);
+                                config.audio_volume = audio_volume;
+                                osd_type = OsdType::Volume { muted: false };
+                                osd_value = audio_volume as i32;
                             }
-                            overlay_timer = 60;
+                            config_save_debounce = 30;
+                            osd_timer = 120;
                         }
 
                         if window.is_key_pressed(Key::F1, KeyRepeat::No) {
@@ -13076,21 +14152,41 @@ fn main() {
                             overlay_timer = 90; // 1.5 seconds
                         }
 
-                        // Brightness/Contrast OSD hotkeys
+                        // Volume (Shift + -/=) & Brightness/Contrast OSD hotkeys
                         if window.is_key_pressed(Key::Minus, KeyRepeat::Yes) {
-                            config.crt_config.brightness =
-                                (config.crt_config.brightness as i16 - 5).clamp(-50, 50) as i8;
+                            if shift_held {
+                                audio_volume = audio_volume.saturating_sub(5);
+                                if audio_volume > 0 {
+                                    muted_restore_volume = audio_volume;
+                                }
+                                config.audio_volume = audio_volume;
+                                osd_type = OsdType::Volume {
+                                    muted: audio_volume == 0,
+                                };
+                                osd_value = audio_volume as i32;
+                            } else {
+                                config.crt_config.brightness =
+                                    (config.crt_config.brightness as i16 - 5).clamp(-50, 50) as i8;
+                                osd_type = OsdType::Brightness;
+                                osd_value = config.crt_config.brightness as i32;
+                            }
                             config_save_debounce = 30;
-                            osd_type = OsdType::Brightness;
-                            osd_value = config.crt_config.brightness as i32;
                             osd_timer = 120;
                         }
                         if window.is_key_pressed(Key::Equal, KeyRepeat::Yes) {
-                            config.crt_config.brightness =
-                                (config.crt_config.brightness as i16 + 5).clamp(-50, 50) as i8;
+                            if shift_held {
+                                audio_volume = (audio_volume + 5).min(100);
+                                muted_restore_volume = audio_volume.max(10);
+                                config.audio_volume = audio_volume;
+                                osd_type = OsdType::Volume { muted: false };
+                                osd_value = audio_volume as i32;
+                            } else {
+                                config.crt_config.brightness =
+                                    (config.crt_config.brightness as i16 + 5).clamp(-50, 50) as i8;
+                                osd_type = OsdType::Brightness;
+                                osd_value = config.crt_config.brightness as i32;
+                            }
                             config_save_debounce = 30;
-                            osd_type = OsdType::Brightness;
-                            osd_value = config.crt_config.brightness as i32;
                             osd_timer = 120;
                         }
                         if window.is_key_pressed(Key::LeftBracket, KeyRepeat::Yes) {
@@ -13173,6 +14269,7 @@ fn main() {
                                 &config.input_bindings,
                                 MenuInputContext::Standard,
                                 &mut stick_state_menu,
+                                false,
                             );
                             let mouse_input = apply_quick_overlay_mouse_interaction(
                                 &mut game_ui,
@@ -13338,6 +14435,11 @@ fn main() {
                                 SCREEN_H,
                                 config.crt_config.phosphor_warmth as u32,
                             );
+                            apply_crt_halation_glow(
+                                &mut crt_buffer,
+                                &mut crt_glow_scratch,
+                                config.crt_config.glow_intensity,
+                            );
                             // Apply chromatic aberration to crt_buffer (screen area only)
                             if glass_intensity > 30 && ca_table.has_shifts {
                                 apply_chromatic_aberration(
@@ -13369,6 +14471,16 @@ fn main() {
                             glass_intensity,
                             crt_enabled && glass_intensity > 0,
                         );
+                        if crt_enabled {
+                            apply_bezel_ambient_glow(
+                                &mut composite_buffer,
+                                &tv_frame_bg,
+                                &crt_buffer,
+                                &bezel_glow_table,
+                                &mut bezel_glow_state,
+                                config.crt_config.glow_intensity,
+                            );
+                        }
                         if let Some(t) = t_composite {
                             perf_snapshot.composite_us = t.elapsed().as_micros() as u32;
                             perf_snapshot.glass_us = 0;
@@ -13657,290 +14769,6 @@ fn main() {
                         }
                     }
 
-                    // === CRT OSD Bar (brightness/contrast) ===
-                    if osd_timer > 0 {
-                        osd_timer -= 1;
-
-                        // Fade: full brightness for first 90 frames, then fade over last 30
-                        let alpha = if osd_timer > 30 {
-                            255u32
-                        } else {
-                            osd_timer * 255 / 30
-                        };
-
-                        if osd_type != OsdType::None {
-                            // CRT TV OSD: thin green phosphor pipes ||||||----- spanning full screen width
-                            let pad: usize = 40;
-                            let icon_space: usize = 30; // space for icon on the left
-                            let val_space: usize = 40; // space for value on the right
-                            let osd_left = SCREEN_X + pad + icon_space;
-                            let osd_right = SCREEN_X + SCREEN_W - pad - val_space;
-                            let available_w = osd_right - osd_left;
-
-                            let num_bars: usize = 50;
-                            let bar_w: usize = 2; // thin pipes
-                            let bar_gap: usize =
-                                ((available_w - num_bars * bar_w) / (num_bars - 1)).max(2);
-                            let bar_stride = bar_w + bar_gap;
-                            let total_w = num_bars * bar_stride - bar_gap;
-                            let bar_h: usize = 28;
-                            let dash_h: usize = 2;
-
-                            let bar_y = SCREEN_Y + SCREEN_H - 52;
-                            let bar_x = osd_left + (available_w - total_w) / 2;
-
-                            // Green phosphor colors
-                            let bright_g = (alpha * 0xFF) >> 8;
-                            let bright_b = (alpha * 0x30) >> 8;
-
-                            let dim_g = (alpha * 0x40) >> 8;
-                            let dim_b = (alpha * 0x10) >> 8;
-
-                            let icon_g = (alpha * 0xDD) >> 8;
-                            let icon_b = (alpha * 0x20) >> 8;
-                            let icon_color = (icon_g << 8) | icon_b;
-
-                            // === Draw icon (pixel art) to the left of the bar ===
-                            let icon_x = bar_x - icon_space;
-                            let icon_y = bar_y + bar_h / 2 - 7; // center vertically with bar
-
-                            // Helper closure to set a pixel with bounds checking
-                            let set_px = |buf: &mut [u32], px: usize, py: usize, color: u32| {
-                                if px < WINDOW_WIDTH && py < WINDOW_HEIGHT {
-                                    let idx = py * WINDOW_WIDTH + px;
-                                    if idx < buf.len() {
-                                        buf[idx] = color;
-                                    }
-                                }
-                            };
-
-                            match osd_type {
-                                OsdType::Brightness => {
-                                    // Sun icon: 13x13 pixel art
-                                    // Center dot (3x3)
-                                    for dy in 0..3usize {
-                                        for dx in 0..3usize {
-                                            set_px(
-                                                &mut composite_buffer,
-                                                icon_x + 5 + dx,
-                                                icon_y + 5 + dy,
-                                                icon_color,
-                                            );
-                                        }
-                                    }
-                                    // Circle (radius ~4)
-                                    let circle_pts: [(usize, usize); 16] = [
-                                        (6, 2),
-                                        (7, 2),
-                                        (8, 3),
-                                        (9, 4),
-                                        (9, 5),
-                                        (9, 6),
-                                        (9, 7),
-                                        (8, 8),
-                                        (7, 9),
-                                        (6, 9),
-                                        (5, 8),
-                                        (4, 9),
-                                        (3, 8),
-                                        (2, 7),
-                                        (2, 6),
-                                        (2, 5),
-                                    ];
-                                    let circle_pts2: [(usize, usize); 4] =
-                                        [(2, 4), (3, 3), (4, 2), (5, 2)];
-                                    for &(dx, dy) in circle_pts.iter().chain(circle_pts2.iter()) {
-                                        set_px(
-                                            &mut composite_buffer,
-                                            icon_x + dx,
-                                            icon_y + dy,
-                                            icon_color,
-                                        );
-                                    }
-                                    // Rays (8 directions, 2px each)
-                                    let rays: [(i32, i32); 8] = [
-                                        (0, -1),
-                                        (0, 1),
-                                        (-1, 0),
-                                        (1, 0),
-                                        (-1, -1),
-                                        (1, -1),
-                                        (-1, 1),
-                                        (1, 1),
-                                    ];
-                                    for &(rdx, rdy) in &rays {
-                                        for dist in 5..7i32 {
-                                            let rx = (6i32 + rdx * dist) as usize;
-                                            let ry = (6i32 + rdy * dist) as usize;
-                                            set_px(
-                                                &mut composite_buffer,
-                                                icon_x + rx,
-                                                icon_y + ry,
-                                                icon_color,
-                                            );
-                                        }
-                                    }
-                                }
-                                OsdType::Contrast => {
-                                    // Half-circle icon: 13x13 pixel art
-                                    // Draw circle outline
-                                    let outline: [(usize, usize); 24] = [
-                                        (5, 0),
-                                        (6, 0),
-                                        (7, 0),
-                                        (8, 1),
-                                        (9, 2),
-                                        (10, 3),
-                                        (10, 4),
-                                        (10, 5),
-                                        (10, 6),
-                                        (10, 7),
-                                        (10, 8),
-                                        (9, 9),
-                                        (8, 10),
-                                        (7, 11),
-                                        (6, 11),
-                                        (5, 11),
-                                        (4, 10),
-                                        (3, 9),
-                                        (2, 8),
-                                        (2, 7),
-                                        (2, 6),
-                                        (2, 5),
-                                        (2, 4),
-                                        (3, 2),
-                                    ];
-                                    let outline2: [(usize, usize); 2] = [(4, 1), (3, 3)];
-                                    for &(dx, dy) in outline.iter().chain(outline2.iter()) {
-                                        set_px(
-                                            &mut composite_buffer,
-                                            icon_x + dx,
-                                            icon_y + dy,
-                                            icon_color,
-                                        );
-                                    }
-                                    // Fill left half (x <= 6)
-                                    for dy in 1..11usize {
-                                        let x_start = match dy {
-                                            1 => 4,
-                                            2 => 3,
-                                            3 => 3,
-                                            9 => 3,
-                                            10 => 4,
-                                            _ => 2,
-                                        };
-                                        for dx in x_start..7usize {
-                                            set_px(
-                                                &mut composite_buffer,
-                                                icon_x + dx,
-                                                icon_y + dy,
-                                                icon_color,
-                                            );
-                                        }
-                                    }
-                                }
-                                OsdType::None => {}
-                            }
-
-                            // === Draw bars ===
-                            let filled_count =
-                                (((osd_value + 50) as usize) * num_bars / 100).min(num_bars);
-
-                            for i in 0..num_bars {
-                                let sx = bar_x + i * bar_stride;
-                                if i < filled_count {
-                                    // Filled: thin bright green vertical pipe |
-                                    for y in bar_y..(bar_y + bar_h).min(WINDOW_HEIGHT) {
-                                        for x in sx..(sx + bar_w).min(WINDOW_WIDTH) {
-                                            let idx = y * WINDOW_WIDTH + x;
-                                            if idx < composite_buffer.len() {
-                                                let bg = composite_buffer[idx];
-                                                let bg_r = (bg >> 16) & 0xFF;
-                                                let bg_g = (bg >> 8) & 0xFF;
-                                                let bg_b = bg & 0xFF;
-                                                let inv = 255 - alpha;
-                                                let r = (bg_r * inv) >> 8;
-                                                let g = (bright_g * alpha + bg_g * inv) >> 8;
-                                                let b = (bright_b * alpha + bg_b * inv) >> 8;
-                                                composite_buffer[idx] = (r << 16) | (g << 8) | b;
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    // Empty: thin dim horizontal dash - at vertical center
-                                    let dash_y = bar_y + bar_h / 2 - dash_h / 2;
-                                    for y in dash_y..(dash_y + dash_h).min(WINDOW_HEIGHT) {
-                                        for x in sx..(sx + bar_w).min(WINDOW_WIDTH) {
-                                            let idx = y * WINDOW_WIDTH + x;
-                                            if idx < composite_buffer.len() {
-                                                let bg = composite_buffer[idx];
-                                                let bg_r = (bg >> 16) & 0xFF;
-                                                let bg_g = (bg >> 8) & 0xFF;
-                                                let bg_b = bg & 0xFF;
-                                                let inv = 255 - alpha;
-                                                let r = (bg_r * inv) >> 8;
-                                                let g = (dim_g * alpha + bg_g * inv) >> 8;
-                                                let b = (dim_b * alpha + bg_b * inv) >> 8;
-                                                composite_buffer[idx] = (r << 16) | (g << 8) | b;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Center tick at zero point
-                            let center_seg = num_bars / 2;
-                            let center_x = bar_x + center_seg * bar_stride;
-                            for dy in 0..5usize {
-                                let ty = bar_y.saturating_sub(5) + dy;
-                                if ty < WINDOW_HEIGHT && center_x < WINDOW_WIDTH {
-                                    let idx = ty * WINDOW_WIDTH + center_x;
-                                    if idx < composite_buffer.len() {
-                                        composite_buffer[idx] = icon_color;
-                                    }
-                                    if center_x + 1 < WINDOW_WIDTH {
-                                        let idx2 = ty * WINDOW_WIDTH + center_x + 1;
-                                        if idx2 < composite_buffer.len() {
-                                            composite_buffer[idx2] = icon_color;
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Value text to the right
-                            let val_text = format!("{:+}", osd_value);
-                            let val_x = bar_x + total_w + 10;
-                            draw_text(
-                                &mut composite_buffer,
-                                &val_text,
-                                val_x,
-                                bar_y + 10,
-                                icon_color,
-                                WINDOW_WIDTH,
-                            );
-
-                            // CRT scanline effect over OSD region
-                            let osd_region_x0 = (SCREEN_X + pad).saturating_sub(4);
-                            let osd_region_x1 = (SCREEN_X + SCREEN_W - pad + 4).min(WINDOW_WIDTH);
-                            let osd_region_y0 = bar_y.saturating_sub(8);
-                            let osd_region_y1 = (bar_y + bar_h + 4).min(WINDOW_HEIGHT);
-                            for y in osd_region_y0..osd_region_y1 {
-                                if y % 2 == 1 {
-                                    for x in osd_region_x0..osd_region_x1 {
-                                        let idx = y * WINDOW_WIDTH + x;
-                                        if idx < composite_buffer.len() {
-                                            let p = composite_buffer[idx];
-                                            let r = (((p >> 16) & 0xFF) * 154) >> 8;
-                                            let g = (((p >> 8) & 0xFF) * 154) >> 8;
-                                            let b = ((p & 0xFF) * 154) >> 8;
-                                            composite_buffer[idx] = (r << 16) | (g << 8) | b;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
                     // Achievement notification toasts (top-right, gold background)
                     {
                         let mut notify_y = SCREEN_Y + 40;
@@ -14200,6 +15028,11 @@ fn main() {
                                 SCREEN_H,
                                 config.crt_config.phosphor_warmth as u32,
                             );
+                            apply_crt_halation_glow(
+                                &mut crt_buffer,
+                                &mut crt_glow_scratch,
+                                ((config.crt_config.glow_intensity as u16) * 3 / 4) as u8,
+                            );
                         } else {
                             scale_simple(&menu_framebuffer, &mut crt_buffer);
                         }
@@ -14213,6 +15046,16 @@ fn main() {
                             effective_glass,
                             crt_enabled && effective_glass > 0,
                         );
+                        if crt_enabled {
+                            apply_bezel_ambient_glow(
+                                &mut composite_buffer,
+                                &tv_frame_bg,
+                                &crt_buffer,
+                                &bezel_glow_table,
+                                &mut bezel_glow_state,
+                                ((config.crt_config.glow_intensity as u16) * 3 / 4) as u8,
+                            );
+                        }
                     } else if game_ui.quick_overlay {
                         game_ui.pause_cursor_timer += 1;
                         if game_ui.pause_cursor_timer >= 30 {
@@ -14255,6 +15098,11 @@ fn main() {
                                 SCREEN_H,
                                 config.crt_config.phosphor_warmth as u32,
                             );
+                            apply_crt_halation_glow(
+                                &mut crt_buffer,
+                                &mut crt_glow_scratch,
+                                ((config.crt_config.glow_intensity as u16) * 3 / 4) as u8,
+                            );
                         } else {
                             scale_simple(&menu_framebuffer, &mut crt_buffer);
                         }
@@ -14267,6 +15115,25 @@ fn main() {
                             WINDOW_WIDTH,
                             effective_glass,
                             crt_enabled && effective_glass > 0,
+                        );
+                        if crt_enabled {
+                            apply_bezel_ambient_glow(
+                                &mut composite_buffer,
+                                &tv_frame_bg,
+                                &crt_buffer,
+                                &bezel_glow_table,
+                                &mut bezel_glow_state,
+                                ((config.crt_config.glow_intensity as u16) * 3 / 4) as u8,
+                            );
+                        }
+                    }
+
+                    if osd_timer > 0 {
+                        render_90s_tv_osd(
+                            &mut composite_buffer,
+                            osd_type,
+                            osd_value,
+                            &mut osd_timer,
                         );
                     }
 
@@ -16991,6 +17858,8 @@ mod tests {
                 entries: shelf_entries,
                 filtered: vec![0, 1],
                 query: "SYNTHETIC_QUERY_STR".to_string(),
+                search_focused: false,
+                vkb: VirtualKeyboardState::default(),
                 selected: 0,
                 scroll_offset: 0,
                 status_message: Some("UNLINKED (ROM KEPT)".to_string()),
@@ -17000,10 +17869,16 @@ mod tests {
             assert_fullscreen_frame_intact(&fb, "RomShelfPopulated");
             render_rom_shelf(&mut fb, &shelf, true, 12, true);
             assert_fullscreen_frame_intact(&fb, "RomShelfPopulatedScanning");
+            let mut vkb_shelf = shelf.clone();
+            vkb_shelf.vkb.open_with_mode(VkbMode::Search);
+            render_rom_shelf(&mut fb, &vkb_shelf, true, 0, false);
+            assert_fullscreen_frame_intact(&fb, "RomShelfVkbOpen");
             let empty_shelf = RomShelfState {
                 entries: Vec::new(),
                 filtered: Vec::new(),
                 query: String::new(),
+                search_focused: false,
+                vkb: VirtualKeyboardState::default(),
                 selected: 0,
                 scroll_offset: 0,
                 status_message: None,
@@ -17117,10 +17992,14 @@ mod tests {
             };
             for tab in 0..4u8 {
                 input_state.tab = tab;
-                let max_sel = if tab < 2 { 10 } else { 7 };
+                let max_sel = if tab < 2 { 10 } else { 8 };
                 for sel in 0..=max_sel {
                     input_state.selected = sel;
-                    input_state.waiting_for_input = sel == 0 && tab % 2 == 1;
+                    input_state.waiting_for_input = if tab < 2 {
+                        sel == 0 && tab % 2 == 1
+                    } else {
+                        sel == 1 && tab % 2 == 1
+                    };
                     render_input_settings(&mut fb, &input_state, true);
                     assert_fullscreen_frame_intact(&fb, &format!("InputSettings[tab={tab}:{sel}]"));
                 }
@@ -17532,14 +18411,25 @@ mod tests {
             let mut compositor = CabinetCompositor::new(&cfg);
             let mut glass = cfg.glass_intensity;
 
-            // CRT Settings stepper adjusts contrast (9) and returns to Settings[5] on BACK (10)
-            let mut sel = 9usize;
+            // CRT Settings stepper adjusts CRT GLOW (2) and CONTRAST (10), returning to Settings[5] on BACK (11)
+            let mut sel = 2usize;
             let mut dirty = false;
             let mut flash = 0u8;
             let right = MenuInput {
                 right: true,
                 ..Default::default()
             };
+            let (_, _, glow_osd) = {
+                let mut refs = compositor.as_table_refs();
+                step_crt_settings_input(
+                    &mut sel, &mut dirty, &mut flash, &right, &mut cfg, None, false, &mut glass,
+                    &mut refs,
+                )
+            };
+            assert_eq!(cfg.crt_config.glow_intensity, 50);
+            assert!(matches!(glow_osd, Some((OsdType::CrtGlow, 50))));
+
+            sel = 10;
             let (_, _, osd) = {
                 let mut refs = compositor.as_table_refs();
                 step_crt_settings_input(
@@ -17550,7 +18440,7 @@ mod tests {
             assert_eq!(cfg.crt_config.contrast, 5);
             assert!(matches!(osd, Some((OsdType::Contrast, 5))));
 
-            sel = 10;
+            sel = 11;
             let enter = MenuInput {
                 confirm: true,
                 ..Default::default()
@@ -17567,11 +18457,11 @@ mod tests {
                 SubMenuStepResult::ToSubMenu(SubMenu::Settings { selected: 5, .. })
             ));
 
-            // Input Settings exits to Settings[6] via headless stepper
+            // Input Settings index 0 toggles DirectAb -> AltBy and index 8 (BACK) exits to Settings[6]
             let mut menu = MenuState::new();
             menu.submenu = Some(SubMenu::InputSettings(InputSettingsState {
                 tab: 2,
-                selected: 7, // BACK on controller tab
+                selected: 0, // LAYOUT preset row on controller tab
                 waiting_for_input: false,
                 bindings: cfg.input_bindings.clone(),
                 conflict_message: None,
@@ -17583,6 +18473,27 @@ mod tests {
             let mut barrel = cfg.barrel_distortion;
             let mut vol = cfg.audio_volume;
             let romdb = RomDatabase::new();
+            step_headless_menu_frame(
+                &mut menu,
+                &[HeadlessMenuEvent::Confirm],
+                &mut cfg,
+                None,
+                &mut fav_v,
+                &mut rec_v,
+                &mut crt_en,
+                &mut barrel,
+                &mut vol,
+                &mut glass,
+                &mut compositor,
+                &romdb,
+            );
+            assert_eq!(
+                cfg.input_bindings.controller_p1.layout_preset(),
+                ControllerLayoutPreset::AltBy
+            );
+            if let Some(SubMenu::InputSettings(ref mut is_state)) = menu.submenu {
+                is_state.selected = 8; // BACK on controller tab
+            }
             step_headless_menu_frame(
                 &mut menu,
                 &[HeadlessMenuEvent::Confirm],
@@ -17868,6 +18779,156 @@ mod tests {
             assert!(rewind.pop_frame(&mut bus, &mut cpu));
             assert_eq!(cpu.pc, 0x8004);
             assert_eq!(bus.ppu.frame_data[0], 0x1122_0004);
+        }
+
+        #[test]
+        fn controller_menu_mapping_uses_a_confirm_b_cancel_across_presets() {
+            let direct = ControllerBindings::direct_ab();
+            assert_eq!(
+                map_menu_gamepad_button(Button::East, &direct, false),
+                MenuGamepadAction::Confirm
+            );
+            assert_eq!(
+                map_menu_gamepad_button(Button::South, &direct, false),
+                MenuGamepadAction::Back
+            );
+            assert_eq!(
+                map_menu_gamepad_button(Button::North, &direct, false),
+                MenuGamepadAction::ToggleVkb
+            );
+            assert_eq!(
+                map_menu_gamepad_button(Button::West, &direct, false),
+                MenuGamepadAction::Favorite
+            );
+            assert_eq!(
+                map_menu_gamepad_button(Button::North, &direct, true),
+                MenuGamepadAction::VkbSpace
+            );
+            assert_eq!(
+                map_menu_gamepad_button(Button::West, &direct, true),
+                MenuGamepadAction::Backspace
+            );
+            assert_eq!(
+                map_menu_gamepad_button(Button::Start, &direct, true),
+                MenuGamepadAction::VkbSubmit
+            );
+
+            // Alt B/Y changes in-game bindings only; menus stay physical A=Confirm / B=Cancel.
+            let alt = ControllerBindings::alt_by();
+            assert_eq!(
+                map_menu_gamepad_button(Button::East, &alt, false),
+                MenuGamepadAction::Confirm
+            );
+            assert_eq!(
+                map_menu_gamepad_button(Button::South, &alt, false),
+                MenuGamepadAction::Back
+            );
+            assert_eq!(
+                map_menu_gamepad_button(Button::East, &alt, true),
+                MenuGamepadAction::Confirm
+            );
+            assert_eq!(
+                map_menu_gamepad_button(Button::South, &alt, true),
+                MenuGamepadAction::Back
+            );
+
+            // Custom preset respects custom A/B face bindings.
+            let custom = ControllerBindings {
+                a: "West".to_string(),
+                b: "North".to_string(),
+                ..ControllerBindings::direct_ab()
+            };
+            assert_eq!(custom.layout_preset(), ControllerLayoutPreset::Custom);
+            assert_eq!(
+                map_menu_gamepad_button(Button::West, &custom, false),
+                MenuGamepadAction::Confirm
+            );
+            assert_eq!(
+                map_menu_gamepad_button(Button::North, &custom, false),
+                MenuGamepadAction::Back
+            );
+        }
+
+        #[test]
+        fn tv_osd_90s_renders_phosphor_pipes_mute_and_channel_slot() {
+            let mut buf = vec![0x121418u32; WINDOW_WIDTH * WINDOW_HEIGHT];
+            let mut timer = 100u32;
+            render_90s_tv_osd(&mut buf, OsdType::Volume { muted: false }, 65, &mut timer);
+            assert_eq!(timer, 99);
+            let has_phosphor_green = buf.contains(&0x28FF3C);
+            let has_blanking = buf.contains(&0x020402);
+            assert!(
+                has_phosphor_green,
+                "expected 90s electric lime-green OSD pixels"
+            );
+            assert!(
+                has_blanking,
+                "expected black OSD character-blanking outline"
+            );
+            assert_eq!(
+                buf[5 * WINDOW_WIDTH + 5],
+                0x121418,
+                "OSD must not draw onto outer TV cabinet margins"
+            );
+
+            buf.fill(0x121418);
+            render_90s_tv_osd(&mut buf, OsdType::Volume { muted: true }, 0, &mut timer);
+            assert!(
+                buf.contains(&0xFF3820),
+                "expected red-amber MUTE OSD accent when muted"
+            );
+
+            buf.fill(0x121418);
+            render_90s_tv_osd(&mut buf, OsdType::ChannelSlot { slot: 3 }, 3, &mut timer);
+            let mut found_top_right_slot = false;
+            for y in SCREEN_Y..SCREEN_Y + SCREEN_H / 2 {
+                for x in (SCREEN_X + SCREEN_W / 2)..(SCREEN_X + SCREEN_W) {
+                    if buf[y * WINDOW_WIDTH + x] == 0x28FF3C {
+                        found_top_right_slot = true;
+                        break;
+                    }
+                }
+            }
+            assert!(
+                found_top_right_slot,
+                "expected VIDEO 1 / SLOT 03 OSD in upper-right screen quadrant"
+            );
+        }
+
+        #[test]
+        fn bezel_ambient_glow_illuminates_funnel_only_when_screen_edge_is_bright() {
+            let mut tv_bg = Vec::new();
+            build_tv_frame(&mut tv_bg);
+            let mut comp = tv_bg.clone();
+            let table = build_bezel_glow_table();
+            assert!(!table.cells.is_empty());
+            assert!(!table.samples.is_empty());
+
+            let black_crt = vec![0u32; SCREEN_W * SCREEN_H];
+            let mut state = [[0u16; 3]; BEZEL_GLOW_ZONES];
+            apply_bezel_ambient_glow(&mut comp, &tv_bg, &black_crt, &table, &mut state, 80);
+            assert_eq!(
+                comp, tv_bg,
+                "black CRT content should not brighten bezel funnel"
+            );
+
+            let bright_crt = vec![0x0080FFu32; SCREEN_W * SCREEN_H];
+            apply_bezel_ambient_glow(&mut comp, &tv_bg, &bright_crt, &table, &mut state, 80);
+            assert_ne!(
+                comp, tv_bg,
+                "bright CRT edge should cast ambient phosphor light onto curved bezel"
+            );
+            let probe_idx = table.cells[table.cells.len() / 2].dst_idx as usize;
+            let lit_b = comp[probe_idx] & 0xFF;
+            let base_b = tv_bg[probe_idx] & 0xFF;
+            assert!(
+                lit_b >= base_b,
+                "expected bezel blue channel with cyan edge glow >= unlit bezel ({lit_b} vs {base_b})"
+            );
+
+            // Setting glow_intensity to 0 restores exact unlit tv_frame_bg
+            apply_bezel_ambient_glow(&mut comp, &tv_bg, &bright_crt, &table, &mut state, 0);
+            assert_eq!(comp, tv_bg);
         }
     }
 }

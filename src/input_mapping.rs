@@ -603,3 +603,26 @@ pub fn host_input_pair_from_os_snapshot(
 
     pair
 }
+
+pub fn format_controller_button_label(name: &str) -> &str {
+    match name {
+        "East" => "A (EAST)",
+        "South" => "B (SOUTH)",
+        "North" => "X (NORTH)",
+        "West" => "Y (WEST)",
+        "Start" => "START",
+        "Select" => "SELECT",
+        "Mode" => "HOME",
+        "LeftTrigger" => "L1 / LB",
+        "RightTrigger" => "R1 / RB",
+        "LeftTrigger2" => "L2 / LT",
+        "RightTrigger2" => "R2 / RT",
+        "LeftThumb" => "L-STICK",
+        "RightThumb" => "R-STICK",
+        "DPadUp" => "D-UP",
+        "DPadDown" => "D-DOWN",
+        "DPadLeft" => "D-LEFT",
+        "DPadRight" => "D-RIGHT",
+        _ => name,
+    }
+}

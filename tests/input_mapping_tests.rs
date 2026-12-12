@@ -5,9 +5,10 @@ use oxidenes::cartridge::Cartridge;
 use oxidenes::config::{ControllerBindings, InputBindings, KeyboardBindings};
 use oxidenes::input_mapping::{
     analog_stick_to_dpad, controller_state_from_bindings, controller_state_from_gilrs_poll,
-    host_input_pair_from_os_snapshot, host_input_pair_from_snapshot, keyboard_state_from_bindings,
-    AnalogStickState, ControllerInputSnapshot, DirectionalInput, GilrsControllerInputSnapshot,
-    HostInputSnapshot, JoypadInputState, OsHostInputSnapshot,
+    format_controller_button_label, host_input_pair_from_os_snapshot,
+    host_input_pair_from_snapshot, keyboard_state_from_bindings, AnalogStickState,
+    ControllerInputSnapshot, DirectionalInput, GilrsControllerInputSnapshot, HostInputSnapshot,
+    JoypadInputState, OsHostInputSnapshot,
 };
 use oxidenes::joypad::{Joypad, JoypadButton};
 use std::collections::BTreeSet;
@@ -160,7 +161,7 @@ fn host_input_snapshot_serializes_injected_events_through_bus_ports() {
     let snapshot = HostInputSnapshot {
         pressed_keys: &["K", "Enter", "Period", "RightCtrl"],
         controller_p1: Some(ControllerInputSnapshot {
-            pressed_buttons: &["West"],
+            pressed_buttons: &["South"],
             dpad: DirectionalInput {
                 right: true,
                 ..DirectionalInput::default()
@@ -196,7 +197,7 @@ fn os_host_input_snapshot_uses_minifb_and_gilrs_events_for_bus_serialization() {
     let snapshot = OsHostInputSnapshot {
         pressed_keys: &[Key::K, Key::Enter, Key::Period, Key::RightCtrl],
         controller_p1: Some(GilrsControllerInputSnapshot {
-            pressed_buttons: &[Button::West],
+            pressed_buttons: &[Button::South],
             dpad: DirectionalInput {
                 right: true,
                 ..DirectionalInput::default()
@@ -283,4 +284,66 @@ fn gilrs_poll_helper_serializes_buttons_axes_and_triggers_through_bus_ports() {
     let mut bus = make_test_bus();
     polled.state.apply_to_joypad(&mut bus.joypad1);
     assert_eq!(serial_masks_from_bus(&mut bus), (0x5B, 0x00));
+}
+
+#[test]
+fn direct_ab_and_alt_by_presets_map_face_and_turbo_buttons() {
+    let direct = ControllerBindings::direct_ab();
+    let mut stick = AnalogStickState::default();
+
+    let direct_a = controller_state_from_gilrs_poll(
+        &direct,
+        |b| b == Button::East,
+        0.0,
+        0.0,
+        &mut stick,
+        false,
+    );
+    assert!(direct_a.state.a && !direct_a.state.b);
+
+    let direct_b = controller_state_from_gilrs_poll(
+        &direct,
+        |b| b == Button::South,
+        0.0,
+        0.0,
+        &mut stick,
+        false,
+    );
+    assert!(direct_b.state.b && !direct_b.state.a);
+
+    let direct_turbo = controller_state_from_gilrs_poll(
+        &direct,
+        |b| b == Button::North || b == Button::West,
+        0.0,
+        0.0,
+        &mut stick,
+        true,
+    );
+    assert!(direct_turbo.state.a && direct_turbo.state.b);
+
+    let alt = ControllerBindings::alt_by();
+    let alt_a =
+        controller_state_from_gilrs_poll(&alt, |b| b == Button::South, 0.0, 0.0, &mut stick, false);
+    assert!(alt_a.state.a && !alt_a.state.b);
+
+    let alt_b =
+        controller_state_from_gilrs_poll(&alt, |b| b == Button::West, 0.0, 0.0, &mut stick, false);
+    assert!(alt_b.state.b && !alt_b.state.a);
+
+    let alt_turbo_a =
+        controller_state_from_gilrs_poll(&alt, |b| b == Button::East, 0.0, 0.0, &mut stick, true);
+    assert!(alt_turbo_a.state.a && !alt_turbo_a.state.b);
+
+    let alt_turbo_b =
+        controller_state_from_gilrs_poll(&alt, |b| b == Button::North, 0.0, 0.0, &mut stick, true);
+    assert!(alt_turbo_b.state.b && !alt_turbo_b.state.a);
+}
+
+#[test]
+fn controller_button_labels_format_readable_face_names() {
+    assert_eq!(format_controller_button_label("East"), "A (EAST)");
+    assert_eq!(format_controller_button_label("South"), "B (SOUTH)");
+    assert_eq!(format_controller_button_label("North"), "X (NORTH)");
+    assert_eq!(format_controller_button_label("West"), "Y (WEST)");
+    assert_eq!(format_controller_button_label("LeftTrigger"), "L1 / LB");
 }

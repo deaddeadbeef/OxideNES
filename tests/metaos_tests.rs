@@ -977,3 +977,99 @@ fn centralized_rom_library_auto_links_stragglers_shows_origins_filters_by_origin
 
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn metaos_virtual_keyboard_controller_only_filters_and_launches_rom() {
+    let root = temp_dir("vkb-controller-only");
+    let roms_dir = root.join("roms");
+    let saves_dir = root.join("saves");
+    let vault = root.join("vault");
+    let empty_roots = root.join("empty_roots");
+    fs::create_dir_all(&roms_dir).unwrap();
+    fs::create_dir_all(&saves_dir).unwrap();
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&empty_roots).unwrap();
+
+    fs::write(
+        roms_dir.join("alpha_quest.nes"),
+        make_zero_page_marker_rom(1, 0, 0x11),
+    )
+    .unwrap();
+    fs::write(
+        roms_dir.join("zeta_star.nes"),
+        make_zero_page_marker_rom(1, 0, 0x77),
+    )
+    .unwrap();
+
+    let config_path = root.join("config.json");
+    write_test_config(&config_path, Some(&roms_dir));
+
+    // 1. Open ROM LIBRARY, press Left to open 1980s VKB, D-Pad to 'Z' (row 2, col 5), tap Confirm,
+    //    and capture cabinet PNG with the 1980s virtual keyboard open.
+    let vkb_png = root.join("vkb_cabinet.png");
+    let out_vkb = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .env("OXIDENES_LIBRARY_DIR", &vault)
+        .env("OXIDENES_DISCOVERY_ROOTS", &empty_roots)
+        .args(["--headless", "--headless-menu", "--config"])
+        .arg(&config_path)
+        .args([
+            "--frames",
+            "28",
+            "--input-script",
+            "wait:2; tap:menu:down; tap:menu:enter; wait:1; tap:menu:left; tap:menu:down; tap:menu:down; tap:menu:right; tap:menu:right; tap:menu:right; tap:menu:right; tap:menu:right; tap:menu:enter; wait:2",
+            "--render-mode",
+            "cabinet",
+            "--screenshot",
+        ])
+        .arg(&vkb_png)
+        .output()
+        .expect("render 1980s VKB cabinet screenshot");
+    assert!(
+        out_vkb.status.success(),
+        "VKB render failed: stderr={}",
+        String::from_utf8_lossy(&out_vkb.stderr)
+    );
+    let (vw, vh, vpixels) =
+        decode_png_rgb(&fs::read(&vkb_png).unwrap()).expect("decode vkb cabinet png");
+    assert_eq!((vw, vh), (1092, 880));
+    assert!(vpixels.iter().any(|&p| (p & 0x00FF_FFFF) != 0));
+
+    // 2. Continue using D-Pad ONLY to hit END (row 4, col 4) and launch filtered zeta_star.nes
+    let launch_report_path = root.join("vkb_launch.json");
+    let out_launch = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .env("OXIDENES_LIBRARY_DIR", &vault)
+        .env("OXIDENES_DISCOVERY_ROOTS", &empty_roots)
+        .args(["--headless", "--headless-menu", "--config"])
+        .arg(&config_path)
+        .args([
+            "--frames",
+            "45",
+            "--input-script",
+            "wait:2; tap:menu:down; tap:menu:enter; wait:1; tap:menu:left; tap:menu:down; tap:menu:down; tap:menu:right; tap:menu:right; tap:menu:right; tap:menu:right; tap:menu:right; tap:menu:enter; tap:menu:down; tap:menu:down; tap:menu:right; tap:menu:right; tap:menu:enter; wait:1; tap:menu:right; wait:4",
+            "--watch-ram",
+            "0x0010",
+            "--report-json",
+        ])
+        .arg(&launch_report_path)
+        .output()
+        .expect("launch ROM filtered solely via 1980s VKB");
+    assert!(
+        out_launch.status.success(),
+        "VKB controller-only launch failed: stderr={}",
+        String::from_utf8_lossy(&out_launch.stderr)
+    );
+
+    let report: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&launch_report_path).unwrap()).unwrap();
+    assert_eq!(report.final_ui_state, "game");
+    assert_eq!(report.watched_memory.get("0x0010"), Some(&0x77));
+    assert!(
+        report.rom_label.contains("zeta_star"),
+        "expected zeta_star.nes after VKB 'Z' filter, got {}",
+        report.rom_label
+    );
+
+    let _ = fs::remove_dir_all(root);
+}

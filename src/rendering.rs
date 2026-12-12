@@ -21,6 +21,10 @@ pub enum CrtMaskMode {
     SlotMask,
 }
 
+fn default_glow_intensity() -> u8 {
+    45
+}
+
 // ── CRT configuration ────────────────────────────────────────────────────────
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
@@ -34,6 +38,8 @@ pub struct CrtConfig {
     pub mask_intensity: u8,
     pub brightness: i8,
     pub contrast: i8,
+    #[serde(default = "default_glow_intensity")]
+    pub glow_intensity: u8,
 }
 
 impl Default for CrtConfig {
@@ -48,6 +54,7 @@ impl Default for CrtConfig {
             mask_intensity: 50,
             brightness: 0,
             contrast: 0,
+            glow_intensity: default_glow_intensity(),
         }
     }
 }
@@ -1615,6 +1622,270 @@ pub fn scale_simple(input: &[u32], output: &mut Vec<u32>) {
     }
 }
 
+// ── CRT Screen Halation Glow ──────────────────────────────────────────────────
+
+const GLOW_CELL: usize = 8;
+const GLOW_COLS: usize = SCREEN_W.div_ceil(GLOW_CELL) + 1; // 114
+const GLOW_ROWS: usize = SCREEN_H.div_ceil(GLOW_CELL) + 1; // 86
+const GLOW_LEN: usize = GLOW_COLS * GLOW_ROWS;
+
+pub struct CrtGlowScratch {
+    down_r: Vec<u16>,
+    down_g: Vec<u16>,
+    down_b: Vec<u16>,
+    tmp_r: Vec<u16>,
+    tmp_g: Vec<u16>,
+    tmp_b: Vec<u16>,
+}
+
+impl Default for CrtGlowScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CrtGlowScratch {
+    pub fn new() -> Self {
+        Self {
+            down_r: vec![0u16; GLOW_LEN],
+            down_g: vec![0u16; GLOW_LEN],
+            down_b: vec![0u16; GLOW_LEN],
+            tmp_r: vec![0u16; GLOW_LEN],
+            tmp_g: vec![0u16; GLOW_LEN],
+            tmp_b: vec![0u16; GLOW_LEN],
+        }
+    }
+}
+
+#[inline(always)]
+fn blur_glow_pass_2d(
+    src_r: &mut [u16],
+    src_g: &mut [u16],
+    src_b: &mut [u16],
+    tmp_r: &mut [u16],
+    tmp_g: &mut [u16],
+    tmp_b: &mut [u16],
+) {
+    // Horizontal 5-tap [1, 4, 6, 4, 1] / 16
+    for gy in 0..GLOW_ROWS {
+        let row = gy * GLOW_COLS;
+        for gx in 0..GLOW_COLS {
+            let xm2 = gx.saturating_sub(2);
+            let xm1 = gx.saturating_sub(1);
+            let xp1 = (gx + 1).min(GLOW_COLS - 1);
+            let xp2 = (gx + 2).min(GLOW_COLS - 1);
+            let idx = row + gx;
+            unsafe {
+                *tmp_r.get_unchecked_mut(idx) = ((*src_r.get_unchecked(row + xm2) as u32
+                    + *src_r.get_unchecked(row + xm1) as u32 * 4
+                    + *src_r.get_unchecked(idx) as u32 * 6
+                    + *src_r.get_unchecked(row + xp1) as u32 * 4
+                    + *src_r.get_unchecked(row + xp2) as u32)
+                    >> 4) as u16;
+                *tmp_g.get_unchecked_mut(idx) = ((*src_g.get_unchecked(row + xm2) as u32
+                    + *src_g.get_unchecked(row + xm1) as u32 * 4
+                    + *src_g.get_unchecked(idx) as u32 * 6
+                    + *src_g.get_unchecked(row + xp1) as u32 * 4
+                    + *src_g.get_unchecked(row + xp2) as u32)
+                    >> 4) as u16;
+                *tmp_b.get_unchecked_mut(idx) = ((*src_b.get_unchecked(row + xm2) as u32
+                    + *src_b.get_unchecked(row + xm1) as u32 * 4
+                    + *src_b.get_unchecked(idx) as u32 * 6
+                    + *src_b.get_unchecked(row + xp1) as u32 * 4
+                    + *src_b.get_unchecked(row + xp2) as u32)
+                    >> 4) as u16;
+            }
+        }
+    }
+
+    // Vertical 5-tap [1, 4, 6, 4, 1] / 16
+    for gy in 0..GLOW_ROWS {
+        let ym2 = gy.saturating_sub(2) * GLOW_COLS;
+        let ym1 = gy.saturating_sub(1) * GLOW_COLS;
+        let y0 = gy * GLOW_COLS;
+        let yp1 = (gy + 1).min(GLOW_ROWS - 1) * GLOW_COLS;
+        let yp2 = (gy + 2).min(GLOW_ROWS - 1) * GLOW_COLS;
+        for gx in 0..GLOW_COLS {
+            let idx = y0 + gx;
+            unsafe {
+                *src_r.get_unchecked_mut(idx) = ((*tmp_r.get_unchecked(ym2 + gx) as u32
+                    + *tmp_r.get_unchecked(ym1 + gx) as u32 * 4
+                    + *tmp_r.get_unchecked(idx) as u32 * 6
+                    + *tmp_r.get_unchecked(yp1 + gx) as u32 * 4
+                    + *tmp_r.get_unchecked(yp2 + gx) as u32)
+                    >> 4) as u16;
+                *src_g.get_unchecked_mut(idx) = ((*tmp_g.get_unchecked(ym2 + gx) as u32
+                    + *tmp_g.get_unchecked(ym1 + gx) as u32 * 4
+                    + *tmp_g.get_unchecked(idx) as u32 * 6
+                    + *tmp_g.get_unchecked(yp1 + gx) as u32 * 4
+                    + *tmp_g.get_unchecked(yp2 + gx) as u32)
+                    >> 4) as u16;
+                *src_b.get_unchecked_mut(idx) = ((*tmp_b.get_unchecked(ym2 + gx) as u32
+                    + *tmp_b.get_unchecked(ym1 + gx) as u32 * 4
+                    + *tmp_b.get_unchecked(idx) as u32 * 6
+                    + *tmp_b.get_unchecked(yp1 + gx) as u32 * 4
+                    + *tmp_b.get_unchecked(yp2 + gx) as u32)
+                    >> 4) as u16;
+            }
+        }
+    }
+}
+
+/// Soft-knee 2D CRT phosphor glass halation pass.
+/// Downsamples scanline-safe phosphor samples onto an 8x8 coarse grid, blurs twice
+/// with a 5-tap Gaussian kernel (~28px radius halo), and blends back via inverse
+/// luminance headroom so dark backgrounds stay pitch black and bright pixels glow.
+pub fn apply_crt_halation_glow(
+    buffer: &mut [u32],
+    scratch: &mut CrtGlowScratch,
+    glow_intensity: u8,
+) {
+    if glow_intensity == 0 || buffer.len() < SCREEN_W * SCREEN_H {
+        return;
+    }
+
+    const KNEE: u32 = 56;
+    let mut any_lit = 0u32;
+
+    for gy in 0..GLOW_ROWS {
+        let py0 = (gy * GLOW_CELL + 1).min(SCREEN_H - 1) * SCREEN_W;
+        let py1 = (gy * GLOW_CELL + 5).min(SCREEN_H - 1) * SCREEN_W;
+        let g_row = gy * GLOW_COLS;
+        for gx in 0..GLOW_COLS {
+            let px0 = (gx * GLOW_CELL + 2).min(SCREEN_W - 1);
+            let px1 = (gx * GLOW_CELL + 6).min(SCREEN_W - 1);
+            let p00 = unsafe { *buffer.get_unchecked(py0 + px0) };
+            let p10 = unsafe { *buffer.get_unchecked(py0 + px1) };
+            let p01 = unsafe { *buffer.get_unchecked(py1 + px0) };
+            let p11 = unsafe { *buffer.get_unchecked(py1 + px1) };
+
+            let sr = (((p00 >> 16) & 0xFF)
+                + ((p10 >> 16) & 0xFF)
+                + ((p01 >> 16) & 0xFF)
+                + ((p11 >> 16) & 0xFF))
+                >> 2;
+            let sg = (((p00 >> 8) & 0xFF)
+                + ((p10 >> 8) & 0xFF)
+                + ((p01 >> 8) & 0xFF)
+                + ((p11 >> 8) & 0xFF))
+                >> 2;
+            let sb = ((p00 & 0xFF) + (p10 & 0xFF) + (p01 & 0xFF) + (p11 & 0xFF)) >> 2;
+
+            let peak = sr.max(sg).max(sb);
+            let idx = g_row + gx;
+            if peak <= KNEE {
+                scratch.down_r[idx] = 0;
+                scratch.down_g[idx] = 0;
+                scratch.down_b[idx] = 0;
+            } else {
+                let knee_scale = ((peak - KNEE) * 256 / (255 - KNEE)).min(256);
+                let wr = ((sr * knee_scale * 266) >> 16) as u16;
+                let wg = ((sg * knee_scale * 256) >> 16) as u16;
+                let wb = ((sb * knee_scale * 270) >> 16) as u16;
+                scratch.down_r[idx] = wr;
+                scratch.down_g[idx] = wg;
+                scratch.down_b[idx] = wb;
+                any_lit |= (wr | wg | wb) as u32;
+            }
+        }
+    }
+
+    if any_lit == 0 {
+        return;
+    }
+
+    blur_glow_pass_2d(
+        &mut scratch.down_r,
+        &mut scratch.down_g,
+        &mut scratch.down_b,
+        &mut scratch.tmp_r,
+        &mut scratch.tmp_g,
+        &mut scratch.tmp_b,
+    );
+    blur_glow_pass_2d(
+        &mut scratch.down_r,
+        &mut scratch.down_g,
+        &mut scratch.down_b,
+        &mut scratch.tmp_r,
+        &mut scratch.tmp_g,
+        &mut scratch.tmp_b,
+    );
+
+    let gain = ((glow_intensity as u32).min(100) * 115) / 100;
+    if gain == 0 {
+        return;
+    }
+
+    let tile_cols = SCREEN_W.div_ceil(GLOW_CELL);
+    for py in 0..SCREEN_H {
+        let ty = py >> 3;
+        let wy1 = (py & 7) as u32;
+        let wy0 = 8 - wy1;
+        let g_row0 = ty * GLOW_COLS;
+        let g_row1 = (ty + 1) * GLOW_COLS;
+        let row_off = py * SCREEN_W;
+
+        for tx in 0..tile_cols {
+            let i00 = g_row0 + tx;
+            let i10 = i00 + 1;
+            let i01 = g_row1 + tx;
+            let i11 = i01 + 1;
+
+            let (lr0, lr1, lg0, lg1, lb0, lb1) = unsafe {
+                let c00r = *scratch.down_r.get_unchecked(i00) as u32;
+                let c01r = *scratch.down_r.get_unchecked(i01) as u32;
+                let c10r = *scratch.down_r.get_unchecked(i10) as u32;
+                let c11r = *scratch.down_r.get_unchecked(i11) as u32;
+                let c00g = *scratch.down_g.get_unchecked(i00) as u32;
+                let c01g = *scratch.down_g.get_unchecked(i01) as u32;
+                let c10g = *scratch.down_g.get_unchecked(i10) as u32;
+                let c11g = *scratch.down_g.get_unchecked(i11) as u32;
+                let c00b = *scratch.down_b.get_unchecked(i00) as u32;
+                let c01b = *scratch.down_b.get_unchecked(i01) as u32;
+                let c10b = *scratch.down_b.get_unchecked(i10) as u32;
+                let c11b = *scratch.down_b.get_unchecked(i11) as u32;
+                (
+                    (((c00r * wy0 + c01r * wy1) >> 3) * gain) >> 8,
+                    (((c10r * wy0 + c11r * wy1) >> 3) * gain) >> 8,
+                    (((c00g * wy0 + c01g * wy1) >> 3) * gain) >> 8,
+                    (((c10g * wy0 + c11g * wy1) >> 3) * gain) >> 8,
+                    (((c00b * wy0 + c01b * wy1) >> 3) * gain) >> 8,
+                    (((c10b * wy0 + c11b * wy1) >> 3) * gain) >> 8,
+                )
+            };
+
+            if (lr0 | lr1 | lg0 | lg1 | lb0 | lb1) == 0 {
+                continue;
+            }
+
+            let x_base = tx * GLOW_CELL;
+            let span_w = (SCREEN_W - x_base).min(GLOW_CELL);
+            for dx in 0..span_w {
+                let wx1 = dx as u32;
+                let wx0 = 8 - wx1;
+                let gr = (lr0 * wx0 + lr1 * wx1) >> 3;
+                let gg = (lg0 * wx0 + lg1 * wx1) >> 3;
+                let gb = (lb0 * wx0 + lb1 * wx1) >> 3;
+                if (gr | gg | gb) == 0 {
+                    continue;
+                }
+                let px = unsafe { *buffer.get_unchecked(row_off + x_base + dx) };
+                let r = (px >> 16) & 0xFF;
+                let g = (px >> 8) & 0xFF;
+                let b = px & 0xFF;
+
+                let nr = (r + ((gr * (256 - ((r * 192) >> 8))) >> 8)).min(255);
+                let ng = (g + ((gg * (256 - ((g * 192) >> 8))) >> 8)).min(255);
+                let nb = (b + ((gb * (256 - ((b * 192) >> 8))) >> 8)).min(255);
+
+                unsafe {
+                    *buffer.get_unchecked_mut(row_off + x_base + dx) = (nr << 16) | (ng << 8) | nb;
+                }
+            }
+        }
+    }
+}
+
 // ── Glass inner loop ─────────────────────────────────────────────────────────
 
 #[inline(always)]
@@ -1899,6 +2170,7 @@ mod tests {
                         mask_intensity: 50,
                         brightness: 5,
                         contrast: -5,
+                        glow_intensity: 45,
                     };
                     crt_filter(
                         &input,
@@ -2009,5 +2281,36 @@ mod tests {
         apply_phosphor_bloom(&mut fast, w, h, 80);
         reference_bloom(&mut reference, w, h, 80);
         assert_eq!(fast, reference);
+    }
+
+    #[test]
+    fn apply_crt_halation_glow_expands_bright_pixels_and_preserves_black() {
+        let mut scratch = CrtGlowScratch::new();
+
+        // All-black screen stays strictly black even at full glow.
+        let mut black = vec![0u32; SCREEN_W * SCREEN_H];
+        apply_crt_halation_glow(&mut black, &mut scratch, 100);
+        assert!(black.iter().all(|&p| p == 0));
+
+        // Bright white patch in center creates a soft non-zero halo in adjacent dark pixels,
+        // and intensity 0 leaves buffer untouched.
+        let mut lit = vec![0u32; SCREEN_W * SCREEN_H];
+        for y in 300..340 {
+            for x in 420..460 {
+                lit[y * SCREEN_W + x] = 0x00FF_FFFF;
+            }
+        }
+        let mut zero_glow = lit.clone();
+        apply_crt_halation_glow(&mut zero_glow, &mut scratch, 0);
+        assert_eq!(zero_glow, lit);
+
+        apply_crt_halation_glow(&mut lit, &mut scratch, 45);
+        let halo_neighbor = lit[320 * SCREEN_W + 412];
+        assert_ne!(halo_neighbor, 0, "expected halation glow near bright patch");
+        let far_corner = lit[8 * SCREEN_W + 8];
+        assert_eq!(
+            far_corner, 0,
+            "expected distant dark corner to stay pure black"
+        );
     }
 }
