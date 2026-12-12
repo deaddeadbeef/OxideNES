@@ -568,16 +568,32 @@ pub struct Apu {
 
     // Reusable read buffer for end_frame
     read_buf: Vec<i16>,
+
+    // Current resampling clock/sample rates (for hysteresis updates)
+    sample_rate: u32,
+    clock_rate_hz: u32,
 }
 
 impl Apu {
     pub fn set_sample_rate(&mut self, sample_rate: u32) {
-        self.blip.set_rates(1_789_773.0, sample_rate as f64);
+        self.sample_rate = sample_rate;
+        self.blip
+            .set_rates(self.clock_rate_hz as f64, sample_rate as f64);
+    }
+
+    pub fn set_clock_and_sample_rate(&mut self, clock_hz: f64, sample_rate: u32) {
+        let quantized = ((clock_hz.max(1.0) as u32).saturating_add(32)) & !63;
+        if quantized != self.clock_rate_hz || sample_rate != self.sample_rate {
+            self.clock_rate_hz = quantized;
+            self.sample_rate = sample_rate;
+            self.blip.set_rates(quantized as f64, sample_rate as f64);
+        }
     }
 
     pub fn new(sample_rate: u32) -> Self {
+        let clock_rate_hz = 1_789_773;
         let mut blip = BlipBuf::new(sample_rate / 15); // buffer ~1/15 sec
-        blip.set_rates(1_789_773.0, sample_rate as f64);
+        blip.set_rates(clock_rate_hz as f64, sample_rate as f64);
 
         // Pre-compute mixer lookup tables
         let mut pulse_table = [0i32; 31];
@@ -625,6 +641,8 @@ impl Apu {
             pulse_table,
             tnd_table,
             read_buf: vec![0i16; 4096], // pre-allocate
+            sample_rate,
+            clock_rate_hz,
         }
     }
 
@@ -875,10 +893,7 @@ impl Apu {
     }
 
     // ── Save state support ──────────────────────────────────────────
-    #[allow(clippy::vec_init_then_push)]
-    pub fn save_state(&self) -> Vec<u8> {
-        let mut data = Vec::new();
-
+    pub fn save_state_into(&self, data: &mut Vec<u8>) {
         // Pulse 1
         data.push(self.pulse1.enabled as u8);
         data.push(self.pulse1.duty);
@@ -977,7 +992,11 @@ impl Apu {
         data.extend_from_slice(&self.frame_cycle.to_le_bytes());
         data.push(self.irq_pending as u8);
         data.extend_from_slice(&self.cycle.to_le_bytes());
+    }
 
+    pub fn save_state(&self) -> Vec<u8> {
+        let mut data = Vec::with_capacity(128);
+        self.save_state_into(&mut data);
         data
     }
 

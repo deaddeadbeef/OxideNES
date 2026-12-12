@@ -388,3 +388,87 @@ fn mapper7_switches_32k_prg_bank_and_single_screen_mirroring() {
     assert_eq!(cart.mapper.read_prg(0x8000), prg_bank_marker(0));
     assert_eq!(cart.mapper.mirroring(), Mirroring::SingleScreenUpper);
 }
+
+fn write_mmc1_reg(cart: &mut Cartridge, addr: u16, value: u8) {
+    for bit in 0..5 {
+        cart.mapper.write_prg(addr, (value >> bit) & 1);
+    }
+}
+
+#[test]
+fn cached_bank_offsets_and_save_state_roundtrip_match_for_mappers_1_3_4() {
+    // Mapper 001 (MMC1): 8x 16KB PRG, 8x 8KB (16x 4KB) CHR
+    let mut rom1 = make_ines_rom(8, 8, 1, 0);
+    let prg_len1 = 8 * 16384;
+    for bank in 0..16usize {
+        rom1[16 + prg_len1 + bank * 0x1000] = 0x20 + bank as u8;
+    }
+    let mut cart1 = Cartridge::new(&rom1).unwrap();
+    write_mmc1_reg(&mut cart1, 0x8000, 0x1C); // 4KB CHR mode, PRG fix last
+    write_mmc1_reg(&mut cart1, 0xA000, 3); // CHR0 = bank 3
+    write_mmc1_reg(&mut cart1, 0xC000, 9); // CHR1 = bank 9
+    write_mmc1_reg(&mut cart1, 0xE000, 4); // PRG = bank 4
+    assert_eq!(cart1.mapper.read_prg(0x8000), prg_bank_marker(4));
+    assert_eq!(cart1.mapper.read_prg(0xC000), prg_bank_marker(7));
+    assert_eq!(cart1.mapper.read_chr(0x0000), 0x23);
+    assert_eq!(cart1.mapper.read_chr(0x1000), 0x29);
+
+    let state1 = cart1.mapper.save_state();
+    let mut cart1_restored = Cartridge::new(&rom1).unwrap();
+    cart1_restored.mapper.load_state(&state1);
+    assert_eq!(cart1_restored.mapper.read_prg(0x8000), prg_bank_marker(4));
+    assert_eq!(cart1_restored.mapper.read_prg(0xC000), prg_bank_marker(7));
+    assert_eq!(cart1_restored.mapper.read_chr(0x0000), 0x23);
+    assert_eq!(cart1_restored.mapper.read_chr(0x1000), 0x29);
+
+    // Mapper 003 (CNROM): 2x 16KB PRG, 4x 8KB CHR
+    let mut rom3 = make_ines_rom(2, 4, 3, 0);
+    let prg_len3 = 2 * 16384;
+    for bank in 0..4usize {
+        rom3[16 + prg_len3 + bank * 0x2000] = 0x40 + bank as u8;
+    }
+    let mut cart3 = Cartridge::new(&rom3).unwrap();
+    cart3.mapper.write_prg(0x8000, 2);
+    assert_eq!(cart3.mapper.read_chr(0x0000), 0x42);
+    let state3 = cart3.mapper.save_state();
+    let mut cart3_restored = Cartridge::new(&rom3).unwrap();
+    cart3_restored.mapper.load_state(&state3);
+    assert_eq!(cart3_restored.mapper.read_chr(0x0000), 0x42);
+
+    // Mapper 004 (MMC3): 4x 16KB (8x 8KB) PRG, 4x 8KB (32x 1KB) CHR
+    let mut rom4 = make_ines_rom(4, 4, 4, 0);
+    let prg_len4 = 4 * 16384;
+    for bank in 0..8usize {
+        rom4[16 + bank * 0x2000] = 0x80 + bank as u8;
+    }
+    for bank in 0..32usize {
+        rom4[16 + prg_len4 + bank * 0x0400] = 0xA0 + bank as u8;
+    }
+    let mut cart4 = Cartridge::new(&rom4).unwrap();
+    cart4.mapper.write_prg(0x8000, 0x46); // prg_bank_mode = 1, R6 selected
+    cart4.mapper.write_prg(0x8001, 3);
+    cart4.mapper.write_prg(0x8000, 0x47); // R7 selected
+    cart4.mapper.write_prg(0x8001, 5);
+    cart4.mapper.write_prg(0x8000, 0xC2); // chr_inversion = 1, prg_bank_mode = 1, R2 selected
+    cart4.mapper.write_prg(0x8001, 14);
+    assert_eq!(cart4.mapper.read_prg(0x8000), 0x86); // second-to-last (bank 6)
+    assert_eq!(cart4.mapper.read_prg(0xA000), 0x85); // R7 = 5
+    assert_eq!(cart4.mapper.read_prg(0xC000), 0x83); // R6 = 3
+    assert_eq!(cart4.mapper.read_prg(0xE000), 0x87); // fixed last (bank 7)
+    assert_eq!(cart4.mapper.read_chr(0x0000), 0xAE); // bank 14
+
+    let state4 = cart4.mapper.save_state();
+    let mut cart4_restored = Cartridge::new(&rom4).unwrap();
+    cart4_restored.mapper.load_state(&state4);
+    assert_eq!(cart4_restored.mapper.read_prg(0x8000), 0x86);
+    assert_eq!(cart4_restored.mapper.read_prg(0xA000), 0x85);
+    assert_eq!(cart4_restored.mapper.read_prg(0xC000), 0x83);
+    assert_eq!(cart4_restored.mapper.read_chr(0x0000), 0xAE);
+
+    // Bus::save_state_into matches Bus::save_state byte-for-byte
+    let bus = oxidenes::bus::Bus::new(cart4_restored);
+    let expected = bus.save_state();
+    let mut streamed = vec![0xAA; 4];
+    bus.save_state_into(&mut streamed);
+    assert_eq!(&streamed[4..], expected.as_slice());
+}

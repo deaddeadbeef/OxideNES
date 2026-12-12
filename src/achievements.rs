@@ -134,26 +134,32 @@ impl AchievementEngine {
     /// Evaluate all locked achievements against current RAM state.
     pub fn check_frame(&mut self, ram: &[u8]) {
         if !self.enabled {
-            self.prev_ram = ram.to_vec();
             return;
         }
 
-        let mut to_unlock: Vec<u32> = Vec::new();
+        let mut to_unlock: Option<Vec<u32>> = None;
 
         for ach in &self.achievements {
             if ach.unlocked {
                 continue;
             }
             if evaluate_conditions(&ach.conditions, ram, &self.prev_ram) {
-                to_unlock.push(ach.id);
+                to_unlock.get_or_insert_with(Vec::new).push(ach.id);
             }
         }
 
-        for id in to_unlock {
-            self.unlock(id);
+        if let Some(ids) = to_unlock {
+            for id in ids {
+                self.unlock(id);
+            }
         }
 
-        self.prev_ram = ram.to_vec();
+        if self.prev_ram.len() == ram.len() {
+            self.prev_ram.copy_from_slice(ram);
+        } else {
+            self.prev_ram.clear();
+            self.prev_ram.extend_from_slice(ram);
+        }
     }
 
     /// Mark achievement as unlocked, create notification, persist.

@@ -90,6 +90,9 @@ mod imp {
         fn oxidenes_macos_primary_screen_size(out_w: *mut u32, out_h: *mut u32) -> bool;
         fn oxidenes_macos_open_url(url_utf8: *const c_char) -> bool;
         fn oxidenes_macos_reveal_folder(path_utf8: *const c_char) -> bool;
+        fn oxidenes_macos_configure_window_presenter(ns_window_ptr: *mut c_void);
+        fn oxidenes_macos_present_window_frame(ns_window_ptr: *mut c_void);
+        fn oxidenes_macos_set_background_thread_qos();
     }
 
     pub fn init_platform_app(version: &str) {
@@ -102,6 +105,23 @@ mod imp {
         if !window_handle.is_null() {
             unsafe { oxidenes_macos_attach_window_drop(window_handle) };
         }
+    }
+
+    pub fn configure_window_presenter(window_handle: *mut c_void) {
+        if !window_handle.is_null() {
+            unsafe { oxidenes_macos_configure_window_presenter(window_handle) };
+        }
+    }
+
+    #[inline]
+    pub fn present_platform_frame(window_handle: *mut c_void) {
+        if !window_handle.is_null() {
+            unsafe { oxidenes_macos_present_window_frame(window_handle) };
+        }
+    }
+
+    pub fn set_background_worker_qos() {
+        unsafe { oxidenes_macos_set_background_thread_qos() };
     }
 
     pub fn drain_native_events(out: &mut Vec<DesktopMenuAction>) {
@@ -310,6 +330,13 @@ mod imp {
         }
     }
 
+    pub fn configure_window_presenter(_window_handle: *mut c_void) {}
+
+    #[inline]
+    pub fn present_platform_frame(_window_handle: *mut c_void) {}
+
+    pub fn set_background_worker_qos() {}
+
     pub fn drain_native_events(_out: &mut Vec<DesktopMenuAction>) {}
 
     pub fn primary_screen_size() -> Option<(usize, usize)> {
@@ -346,6 +373,13 @@ mod imp {
 
     pub fn attach_window_file_drop(_window_handle: *mut c_void) {}
 
+    pub fn configure_window_presenter(_window_handle: *mut c_void) {}
+
+    #[inline]
+    pub fn present_platform_frame(_window_handle: *mut c_void) {}
+
+    pub fn set_background_worker_qos() {}
+
     pub fn drain_native_events(_out: &mut Vec<DesktopMenuAction>) {}
 
     pub fn primary_screen_size() -> Option<(usize, usize)> {
@@ -378,6 +412,19 @@ pub fn init_platform_app(version: &str) {
 
 pub fn attach_window_file_drop(window_handle: *mut c_void) {
     imp::attach_window_file_drop(window_handle);
+}
+
+pub fn configure_window_presenter(window_handle: *mut c_void) {
+    imp::configure_window_presenter(window_handle);
+}
+
+#[inline]
+pub fn present_platform_frame(window_handle: *mut c_void) {
+    imp::present_platform_frame(window_handle);
+}
+
+pub fn set_background_worker_qos() {
+    imp::set_background_worker_qos();
 }
 
 pub fn poll_platform_events() -> Vec<DesktopMenuAction> {

@@ -247,6 +247,152 @@ fn build_phosphor_lut(phosphor_warmth: u32) -> [(u32, u32, u32); 256] {
 }
 
 #[inline]
+fn pack_phosphor_lut(phosphor_lut: &[(u32, u32, u32); 256]) -> [u64; 256] {
+    let mut packed = [0u64; 256];
+    for i in 0..256 {
+        let (pr, pg, pb) = phosphor_lut[i];
+        packed[i] = ((pr as u64) << 40) | ((pg as u64) << 20) | (pb as u64);
+    }
+    packed
+}
+
+#[inline(always)]
+fn apply_packed_phosphor_sv(r: u32, g: u32, b: u32, packed_p: u64, sv: u32) -> (u32, u32, u32) {
+    let psv = packed_p * (sv as u64);
+    let mr_sv = ((psv >> 48) & 0xFFF) as u32;
+    let mg_sv = ((psv >> 28) & 0xFFF) as u32;
+    let mb_sv = ((psv >> 8) & 0xFFF) as u32;
+    ((r * mr_sv) >> 8, (g * mg_sv) >> 8, (b * mb_sv) >> 8)
+}
+
+#[inline]
+fn build_phosphor_lut_packed(phosphor_warmth: u32) -> [u64; 256] {
+    pack_phosphor_lut(&build_phosphor_lut(phosphor_warmth))
+}
+
+/// Repeating row period across all CRT phosphor mask patterns (LCM of 1, 4, 6).
+pub const MASK_TILE_ROWS: usize = 12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackedCrtCoord {
+    pub src_offset: u16,
+    pub frac_x: u8,
+    pub frac_y: u8,
+}
+
+impl PackedCrtCoord {
+    pub const INVALID: Self = Self {
+        src_offset: u16::MAX,
+        frac_x: 0,
+        frac_y: 0,
+    };
+}
+
+#[derive(Clone)]
+pub struct PackedDistortionTable {
+    pub coords: Vec<PackedCrtCoord>,
+    pub row_spans: Vec<(u16, u16)>,
+    pub has_interior_gaps: bool,
+    pub is_flat: bool,
+}
+
+impl PackedDistortionTable {
+    pub fn from_distortion_table(distortion_table: &[(u32, u32)]) -> Self {
+        let total = SCREEN_W * SCREEN_H;
+        if distortion_table.len() < total {
+            return Self {
+                coords: vec![PackedCrtCoord::INVALID; total],
+                row_spans: vec![(0, 0); SCREEN_H],
+                has_interior_gaps: false,
+                is_flat: false,
+            };
+        }
+
+        let mut coords = Vec::with_capacity(total);
+        let mut row_spans = Vec::with_capacity(SCREEN_H);
+        let mut has_interior_gaps = false;
+        let mut looks_flat_exact = true;
+
+        let first_row = &distortion_table[..SCREEN_W];
+        for dst_y in 0..SCREEN_H {
+            let row = &distortion_table[dst_y * SCREEN_W..(dst_y + 1) * SCREEN_W];
+            let expected_y = row[0].1;
+            let mut first_valid = usize::MAX;
+            let mut last_valid = 0usize;
+
+            for (dst_x, &(src_xf, src_yf)) in row.iter().enumerate() {
+                if src_xf == 0xFFFFFFFF {
+                    looks_flat_exact = false;
+                    coords.push(PackedCrtCoord::INVALID);
+                } else {
+                    if looks_flat_exact && (src_xf != first_row[dst_x].0 || src_yf != expected_y) {
+                        looks_flat_exact = false;
+                    }
+                    if first_valid == usize::MAX {
+                        first_valid = dst_x;
+                    }
+                    last_valid = dst_x;
+                    let src_x0 = (src_xf >> 8).min(255) as usize;
+                    let src_y0 = (src_yf >> 8).min(239) as usize;
+                    let frac_x = if src_x0 >= 255 {
+                        0
+                    } else {
+                        (src_xf & 0xFF) as u8
+                    };
+                    let frac_y = if src_y0 >= 239 {
+                        0
+                    } else {
+                        (src_yf & 0xFF) as u8
+                    };
+                    coords.push(PackedCrtCoord {
+                        src_offset: (src_y0 * 256 + src_x0) as u16,
+                        frac_x,
+                        frac_y,
+                    });
+                }
+            }
+
+            if first_valid == usize::MAX {
+                row_spans.push((0, 0));
+            } else {
+                for &(src_xf, _) in &row[first_valid..=last_valid] {
+                    if src_xf == 0xFFFFFFFF {
+                        has_interior_gaps = true;
+                        break;
+                    }
+                }
+                row_spans.push((first_valid as u16, (last_valid + 1) as u16));
+            }
+        }
+
+        Self {
+            coords,
+            row_spans,
+            has_interior_gaps,
+            is_flat: !has_interior_gaps && looks_flat_exact,
+        }
+    }
+}
+
+/// Copies a 256x240 framebuffer into a 256x241+1 padded buffer so bilinear CRT taps
+/// never need per-pixel Y/X boundary clamps.
+#[inline]
+pub fn fill_padded_crt_input(input: &[u32], padded: &mut Vec<u32>) {
+    const BASE_LEN: usize = 256 * 240;
+    const PADDED_LEN: usize = 256 * 241 + 1;
+    if padded.len() != PADDED_LEN {
+        padded.resize(PADDED_LEN, 0);
+    }
+    let copy_len = input.len().min(BASE_LEN);
+    padded[..copy_len].copy_from_slice(&input[..copy_len]);
+    if copy_len == BASE_LEN {
+        let last_row = &input[256 * 239..BASE_LEN];
+        padded[BASE_LEN..BASE_LEN + 256].copy_from_slice(last_row);
+        padded[BASE_LEN + 256] = last_row[255];
+    }
+}
+
+#[inline]
 fn distortion_table_looks_flat(distortion_table: &[(u32, u32)]) -> bool {
     if distortion_table.len() < SCREEN_W * SCREEN_H {
         return false;
@@ -323,7 +469,7 @@ fn blend_flat_rows_rgb(
 
 #[inline]
 pub fn apply_phosphor_bloom(buffer: &mut [u32], width: usize, height: usize, bloom_strength: u32) {
-    if bloom_strength == 0 {
+    if bloom_strength == 0 || width == 0 || height == 0 {
         return;
     }
 
@@ -334,25 +480,44 @@ pub fn apply_phosphor_bloom(buffer: &mut [u32], width: usize, height: usize, blo
     }
 
     for y in 0..height {
-        let row = y * width;
+        let row_start = y * width;
+        let row = &mut buffer[row_start..row_start + width];
+
+        // A pixel can only trigger brightness > 180 (r + g + b >= 546) if at least
+        // two channels have bit 0x80 set. Skip the entire row when none exist.
+        let mut bright_mask = 0u32;
+        for &px in row.iter() {
+            let m = px & 0x0080_8080;
+            bright_mask |= m & m.wrapping_sub(1);
+        }
+        if bright_mask == 0 {
+            continue;
+        }
 
         let mut carry_r: u32 = 0;
         let mut carry_g: u32 = 0;
         let mut carry_b: u32 = 0;
 
         for x in 0..width {
-            let idx = row + x;
-            let pixel = unsafe { *buffer.get_unchecked(idx) };
+            let pixel = unsafe { *row.get_unchecked(x) };
+            let carry_any = carry_r | carry_g | carry_b;
+            if carry_any == 0 {
+                let m = pixel & 0x0080_8080;
+                if (m & m.wrapping_sub(1)) == 0 {
+                    continue;
+                }
+            }
+
             let r = (pixel >> 16) & 0xFF;
             let g = (pixel >> 8) & 0xFF;
             let b = pixel & 0xFF;
 
-            if carry_r | carry_g | carry_b != 0 {
+            if carry_any != 0 {
                 let nr = (r + carry_r).min(255);
                 let ng = (g + carry_g).min(255);
                 let nb = (b + carry_b).min(255);
                 unsafe {
-                    *buffer.get_unchecked_mut(idx) = (nr << 16) | (ng << 8) | nb;
+                    *row.get_unchecked_mut(x) = (nr << 16) | (ng << 8) | nb;
                 }
                 carry_r >>= 1;
                 carry_g >>= 1;
@@ -373,18 +538,25 @@ pub fn apply_phosphor_bloom(buffer: &mut [u32], width: usize, height: usize, blo
         carry_b = 0;
 
         for x in (0..width).rev() {
-            let idx = row + x;
-            let pixel = unsafe { *buffer.get_unchecked(idx) };
+            let pixel = unsafe { *row.get_unchecked(x) };
+            let carry_any = carry_r | carry_g | carry_b;
+            if carry_any == 0 {
+                let m = pixel & 0x0080_8080;
+                if (m & m.wrapping_sub(1)) == 0 {
+                    continue;
+                }
+            }
+
             let r = (pixel >> 16) & 0xFF;
             let g = (pixel >> 8) & 0xFF;
             let b = pixel & 0xFF;
 
-            if carry_r | carry_g | carry_b != 0 {
+            if carry_any != 0 {
                 let nr = (r + carry_r).min(255);
                 let ng = (g + carry_g).min(255);
                 let nb = (b + carry_b).min(255);
                 unsafe {
-                    *buffer.get_unchecked_mut(idx) = (nr << 16) | (ng << 8) | nb;
+                    *row.get_unchecked_mut(x) = (nr << 16) | (ng << 8) | nb;
                 }
                 carry_r >>= 2;
                 carry_g >>= 2;
@@ -603,6 +775,7 @@ pub fn crt_filter_flat_masked(
     gamma_lut: &[u8; 256],
 ) {
     debug_assert!(flat_distortion_table.len() >= SCREEN_W * SCREEN_H);
+    let packed_phosphor = pack_phosphor_lut(phosphor_lut);
     let x_map = &flat_distortion_table[..SCREEN_W];
     let mut top_rb = [0u32; SCREEN_W];
     let mut bottom_rb = [0u32; SCREEN_W];
@@ -648,11 +821,9 @@ pub fn crt_filter_flat_masked(
             );
 
             let brightness = ((r + g + b) * 85) >> 8;
-            let (pr, pg, pb) = unsafe { *phosphor_lut.get_unchecked(brightness as usize) };
+            let packed_p = unsafe { *packed_phosphor.get_unchecked(brightness as usize) };
             let sv = unsafe { *sv_table.get_unchecked(table_idx) as u32 };
-            r = (r * ((pr * sv) >> 8)) >> 8;
-            g = (g * ((pg * sv) >> 8)) >> 8;
-            b = (b * ((pb * sv) >> 8)) >> 8;
+            (r, g, b) = apply_packed_phosphor_sv(r, g, b, packed_p, sv);
 
             let (mr, mg, mb) = unsafe { *mask_table.get_unchecked(table_idx) };
             (r, g, b) = apply_mask(r, g, b, mr, mg, mb);
@@ -678,6 +849,7 @@ pub fn crt_filter_flat_basic(
     gamma_lut: &[u8; 256],
 ) {
     debug_assert!(flat_distortion_table.len() >= SCREEN_W * SCREEN_H);
+    let packed_phosphor = pack_phosphor_lut(phosphor_lut);
     let x_map = &flat_distortion_table[..SCREEN_W];
     let mut top_rb = [0u32; SCREEN_W];
     let mut bottom_rb = [0u32; SCREEN_W];
@@ -723,11 +895,9 @@ pub fn crt_filter_flat_basic(
             );
 
             let brightness = ((r + g + b) * 85) >> 8;
-            let (pr, pg, pb) = unsafe { *phosphor_lut.get_unchecked(brightness as usize) };
+            let packed_p = unsafe { *packed_phosphor.get_unchecked(brightness as usize) };
             let sv = unsafe { *sv_table.get_unchecked(table_idx) as u32 };
-            r = (r * ((pr * sv) >> 8)) >> 8;
-            g = (g * ((pg * sv) >> 8)) >> 8;
-            b = (b * ((pb * sv) >> 8)) >> 8;
+            (r, g, b) = apply_packed_phosphor_sv(r, g, b, packed_p, sv);
 
             r = unsafe { *gamma_lut.get_unchecked(r.min(255) as usize) } as u32;
             g = unsafe { *gamma_lut.get_unchecked(g.min(255) as usize) } as u32;
@@ -737,6 +907,28 @@ pub fn crt_filter_flat_basic(
             }
         }
     }
+}
+
+#[inline(always)]
+fn trim_row_invalid_margins(distortion_row: &[(u32, u32)], out_row: &mut [u32]) -> (usize, usize) {
+    let mut x_start = 0usize;
+    while x_start < SCREEN_W && unsafe { distortion_row.get_unchecked(x_start).0 } == 0xFFFFFFFF {
+        x_start += 1;
+    }
+    if x_start > 0 {
+        out_row[..x_start].fill(0);
+    }
+    if x_start == SCREEN_W {
+        return (SCREEN_W, SCREEN_W);
+    }
+    let mut x_end = SCREEN_W;
+    while x_end > x_start && unsafe { distortion_row.get_unchecked(x_end - 1).0 } == 0xFFFFFFFF {
+        x_end -= 1;
+    }
+    if x_end < SCREEN_W {
+        out_row[x_end..SCREEN_W].fill(0);
+    }
+    (x_start, x_end)
 }
 
 #[inline(always)]
@@ -752,6 +944,7 @@ pub fn crt_filter_full(
     mask_table: &[(u16, u16, u16)],
     gamma_lut: &[u8; 256],
 ) {
+    let packed_phosphor = pack_phosphor_lut(phosphor_lut);
     output
         .chunks_mut(SCREEN_W * PAR_ROWS)
         .enumerate()
@@ -763,8 +956,12 @@ pub fn crt_filter_full(
                 let dst_y = base_y + local_y;
                 let dst_row = dst_y * SCREEN_W;
                 let out_row = local_y * SCREEN_W;
+                let (x_start, x_end) = trim_row_invalid_margins(
+                    &distortion_table[dst_row..dst_row + SCREEN_W],
+                    &mut chunk_output[out_row..out_row + SCREEN_W],
+                );
 
-                for dst_x in 0..SCREEN_W {
+                for dst_x in x_start..x_end {
                     let table_idx = dst_row + dst_x;
                     let (src_xf, src_yf) = unsafe { *distortion_table.get_unchecked(table_idx) };
 
@@ -783,29 +980,24 @@ pub fn crt_filter_full(
                     let frac_y = if src_y0 >= 239 { 0 } else { src_yf & 0xFF };
 
                     let base_offset = src_y0 * 256;
+                    let y1_offset = src_y1 * 256;
                     let p00 = unsafe { *input.get_unchecked(base_offset + src_x0) };
                     let p10 = unsafe { *input.get_unchecked(base_offset + src_x1) };
-                    let p01 = unsafe { *input.get_unchecked(src_y1 * 256 + src_x0) };
-                    let p11 = unsafe { *input.get_unchecked(src_y1 * 256 + src_x1) };
+                    let p01 = unsafe { *input.get_unchecked(y1_offset + src_x0) };
+                    let p11 = unsafe { *input.get_unchecked(y1_offset + src_x1) };
 
-                    let (mut r, mut g, mut b) = if frac_x | frac_y == 0 {
-                        ((p00 >> 16) & 0xFF, (p00 >> 8) & 0xFF, p00 & 0xFF)
-                    } else {
-                        blend_bilinear_rgb(p00, p10, p01, p11, frac_x, frac_y)
-                    };
+                    let (mut r, mut g, mut b) =
+                        blend_bilinear_rgb(p00, p10, p01, p11, frac_x, frac_y);
 
                     if src_x0 > 0 && src_x0 < 255 {
                         let left = unsafe { *input.get_unchecked(base_offset + src_x0 - 1) };
-                        let right = unsafe { *input.get_unchecked(base_offset + src_x1) };
-                        (r, g, b) = apply_blur_3tap(r, g, b, left, right, blur_center, blur_side);
+                        (r, g, b) = apply_blur_3tap(r, g, b, left, p10, blur_center, blur_side);
                     }
 
                     let brightness = ((r + g + b) * 85) >> 8;
-                    let (pr, pg, pb) = unsafe { *phosphor_lut.get_unchecked(brightness as usize) };
+                    let packed_p = unsafe { *packed_phosphor.get_unchecked(brightness as usize) };
                     let sv = unsafe { *sv_table.get_unchecked(table_idx) as u32 };
-                    r = (r * ((pr * sv) >> 8)) >> 8;
-                    g = (g * ((pg * sv) >> 8)) >> 8;
-                    b = (b * ((pb * sv) >> 8)) >> 8;
+                    (r, g, b) = apply_packed_phosphor_sv(r, g, b, packed_p, sv);
 
                     let (mr, mg, mb) = unsafe { *mask_table.get_unchecked(table_idx) };
                     (r, g, b) = apply_mask(r, g, b, mr, mg, mb);
@@ -833,6 +1025,7 @@ pub fn crt_filter_masked(
     mask_table: &[(u16, u16, u16)],
     gamma_lut: &[u8; 256],
 ) {
+    let packed_phosphor = pack_phosphor_lut(phosphor_lut);
     output
         .chunks_mut(SCREEN_W * PAR_ROWS)
         .enumerate()
@@ -844,8 +1037,12 @@ pub fn crt_filter_masked(
                 let dst_y = base_y + local_y;
                 let dst_row = dst_y * SCREEN_W;
                 let out_row = local_y * SCREEN_W;
+                let (x_start, x_end) = trim_row_invalid_margins(
+                    &distortion_table[dst_row..dst_row + SCREEN_W],
+                    &mut chunk_output[out_row..out_row + SCREEN_W],
+                );
 
-                for dst_x in 0..SCREEN_W {
+                for dst_x in x_start..x_end {
                     let table_idx = dst_row + dst_x;
                     let (src_xf, src_yf) = unsafe { *distortion_table.get_unchecked(table_idx) };
 
@@ -864,23 +1061,19 @@ pub fn crt_filter_masked(
                     let frac_y = if src_y0 >= 239 { 0 } else { src_yf & 0xFF };
 
                     let base_offset = src_y0 * 256;
+                    let y1_offset = src_y1 * 256;
                     let p00 = unsafe { *input.get_unchecked(base_offset + src_x0) };
                     let p10 = unsafe { *input.get_unchecked(base_offset + src_x1) };
-                    let p01 = unsafe { *input.get_unchecked(src_y1 * 256 + src_x0) };
-                    let p11 = unsafe { *input.get_unchecked(src_y1 * 256 + src_x1) };
+                    let p01 = unsafe { *input.get_unchecked(y1_offset + src_x0) };
+                    let p11 = unsafe { *input.get_unchecked(y1_offset + src_x1) };
 
-                    let (mut r, mut g, mut b) = if frac_x | frac_y == 0 {
-                        ((p00 >> 16) & 0xFF, (p00 >> 8) & 0xFF, p00 & 0xFF)
-                    } else {
-                        blend_bilinear_rgb(p00, p10, p01, p11, frac_x, frac_y)
-                    };
+                    let (mut r, mut g, mut b) =
+                        blend_bilinear_rgb(p00, p10, p01, p11, frac_x, frac_y);
 
                     let brightness = ((r + g + b) * 85) >> 8;
-                    let (pr, pg, pb) = unsafe { *phosphor_lut.get_unchecked(brightness as usize) };
+                    let packed_p = unsafe { *packed_phosphor.get_unchecked(brightness as usize) };
                     let sv = unsafe { *sv_table.get_unchecked(table_idx) as u32 };
-                    r = (r * ((pr * sv) >> 8)) >> 8;
-                    g = (g * ((pg * sv) >> 8)) >> 8;
-                    b = (b * ((pb * sv) >> 8)) >> 8;
+                    (r, g, b) = apply_packed_phosphor_sv(r, g, b, packed_p, sv);
 
                     let (mr, mg, mb) = unsafe { *mask_table.get_unchecked(table_idx) };
                     (r, g, b) = apply_mask(r, g, b, mr, mg, mb);
@@ -909,6 +1102,7 @@ pub fn crt_filter_blurred(
     blur_side: u32,
     gamma_lut: &[u8; 256],
 ) {
+    let packed_phosphor = pack_phosphor_lut(phosphor_lut);
     output
         .chunks_mut(SCREEN_W * PAR_ROWS)
         .enumerate()
@@ -920,8 +1114,12 @@ pub fn crt_filter_blurred(
                 let dst_y = base_y + local_y;
                 let dst_row = dst_y * SCREEN_W;
                 let out_row = local_y * SCREEN_W;
+                let (x_start, x_end) = trim_row_invalid_margins(
+                    &distortion_table[dst_row..dst_row + SCREEN_W],
+                    &mut chunk_output[out_row..out_row + SCREEN_W],
+                );
 
-                for dst_x in 0..SCREEN_W {
+                for dst_x in x_start..x_end {
                     let table_idx = dst_row + dst_x;
                     let (src_xf, src_yf) = unsafe { *distortion_table.get_unchecked(table_idx) };
 
@@ -940,29 +1138,24 @@ pub fn crt_filter_blurred(
                     let frac_y = if src_y0 >= 239 { 0 } else { src_yf & 0xFF };
 
                     let base_offset = src_y0 * 256;
+                    let y1_offset = src_y1 * 256;
                     let p00 = unsafe { *input.get_unchecked(base_offset + src_x0) };
                     let p10 = unsafe { *input.get_unchecked(base_offset + src_x1) };
-                    let p01 = unsafe { *input.get_unchecked(src_y1 * 256 + src_x0) };
-                    let p11 = unsafe { *input.get_unchecked(src_y1 * 256 + src_x1) };
+                    let p01 = unsafe { *input.get_unchecked(y1_offset + src_x0) };
+                    let p11 = unsafe { *input.get_unchecked(y1_offset + src_x1) };
 
-                    let (mut r, mut g, mut b) = if frac_x | frac_y == 0 {
-                        ((p00 >> 16) & 0xFF, (p00 >> 8) & 0xFF, p00 & 0xFF)
-                    } else {
-                        blend_bilinear_rgb(p00, p10, p01, p11, frac_x, frac_y)
-                    };
+                    let (mut r, mut g, mut b) =
+                        blend_bilinear_rgb(p00, p10, p01, p11, frac_x, frac_y);
 
                     if src_x0 > 0 && src_x0 < 255 {
                         let left = unsafe { *input.get_unchecked(base_offset + src_x0 - 1) };
-                        let right = unsafe { *input.get_unchecked(base_offset + src_x1) };
-                        (r, g, b) = apply_blur_3tap(r, g, b, left, right, blur_center, blur_side);
+                        (r, g, b) = apply_blur_3tap(r, g, b, left, p10, blur_center, blur_side);
                     }
 
                     let brightness = ((r + g + b) * 85) >> 8;
-                    let (pr, pg, pb) = unsafe { *phosphor_lut.get_unchecked(brightness as usize) };
+                    let packed_p = unsafe { *packed_phosphor.get_unchecked(brightness as usize) };
                     let sv = unsafe { *sv_table.get_unchecked(table_idx) as u32 };
-                    r = (r * ((pr * sv) >> 8)) >> 8;
-                    g = (g * ((pg * sv) >> 8)) >> 8;
-                    b = (b * ((pb * sv) >> 8)) >> 8;
+                    (r, g, b) = apply_packed_phosphor_sv(r, g, b, packed_p, sv);
 
                     r = unsafe { *gamma_lut.get_unchecked(r.min(255) as usize) } as u32;
                     g = unsafe { *gamma_lut.get_unchecked(g.min(255) as usize) } as u32;
@@ -986,6 +1179,7 @@ pub fn crt_filter_basic(
     phosphor_lut: &[(u32, u32, u32); 256],
     gamma_lut: &[u8; 256],
 ) {
+    let packed_phosphor = pack_phosphor_lut(phosphor_lut);
     output
         .chunks_mut(SCREEN_W * PAR_ROWS)
         .enumerate()
@@ -997,8 +1191,12 @@ pub fn crt_filter_basic(
                 let dst_y = base_y + local_y;
                 let dst_row = dst_y * SCREEN_W;
                 let out_row = local_y * SCREEN_W;
+                let (x_start, x_end) = trim_row_invalid_margins(
+                    &distortion_table[dst_row..dst_row + SCREEN_W],
+                    &mut chunk_output[out_row..out_row + SCREEN_W],
+                );
 
-                for dst_x in 0..SCREEN_W {
+                for dst_x in x_start..x_end {
                     let table_idx = dst_row + dst_x;
                     let (src_xf, src_yf) = unsafe { *distortion_table.get_unchecked(table_idx) };
 
@@ -1017,23 +1215,19 @@ pub fn crt_filter_basic(
                     let frac_y = if src_y0 >= 239 { 0 } else { src_yf & 0xFF };
 
                     let base_offset = src_y0 * 256;
+                    let y1_offset = src_y1 * 256;
                     let p00 = unsafe { *input.get_unchecked(base_offset + src_x0) };
                     let p10 = unsafe { *input.get_unchecked(base_offset + src_x1) };
-                    let p01 = unsafe { *input.get_unchecked(src_y1 * 256 + src_x0) };
-                    let p11 = unsafe { *input.get_unchecked(src_y1 * 256 + src_x1) };
+                    let p01 = unsafe { *input.get_unchecked(y1_offset + src_x0) };
+                    let p11 = unsafe { *input.get_unchecked(y1_offset + src_x1) };
 
-                    let (mut r, mut g, mut b) = if frac_x | frac_y == 0 {
-                        ((p00 >> 16) & 0xFF, (p00 >> 8) & 0xFF, p00 & 0xFF)
-                    } else {
-                        blend_bilinear_rgb(p00, p10, p01, p11, frac_x, frac_y)
-                    };
+                    let (mut r, mut g, mut b) =
+                        blend_bilinear_rgb(p00, p10, p01, p11, frac_x, frac_y);
 
                     let brightness = ((r + g + b) * 85) >> 8;
-                    let (pr, pg, pb) = unsafe { *phosphor_lut.get_unchecked(brightness as usize) };
+                    let packed_p = unsafe { *packed_phosphor.get_unchecked(brightness as usize) };
                     let sv = unsafe { *sv_table.get_unchecked(table_idx) as u32 };
-                    r = (r * ((pr * sv) >> 8)) >> 8;
-                    g = (g * ((pg * sv) >> 8)) >> 8;
-                    b = (b * ((pb * sv) >> 8)) >> 8;
+                    (r, g, b) = apply_packed_phosphor_sv(r, g, b, packed_p, sv);
 
                     r = unsafe { *gamma_lut.get_unchecked(r.min(255) as usize) } as u32;
                     g = unsafe { *gamma_lut.get_unchecked(g.min(255) as usize) } as u32;
@@ -1045,6 +1239,334 @@ pub fn crt_filter_basic(
                 }
             }
         });
+}
+
+#[inline(always)]
+fn scale_flat_source_row_packed(
+    input: &[u32],
+    x_coords: &[PackedCrtCoord],
+    src_y: usize,
+    row_rb: &mut [u32; SCREEN_W],
+    row_g: &mut [u32; SCREEN_W],
+) {
+    let base_offset = src_y * 256;
+
+    for dst_x in 0..SCREEN_W {
+        let coord = unsafe { *x_coords.get_unchecked(dst_x) };
+        let src_x0 = (coord.src_offset & 0xFF) as usize;
+        let src_x1 = if src_x0 < 255 { src_x0 + 1 } else { 255 };
+        let frac_x = coord.frac_x as u32;
+
+        let p0 = unsafe { *input.get_unchecked(base_offset + src_x0) };
+        if frac_x == 0 {
+            unsafe {
+                *row_rb.get_unchecked_mut(dst_x) = p0 & 0x00FF00FF;
+                *row_g.get_unchecked_mut(dst_x) = ((p0 >> 8) & 0xFF) << 8;
+            }
+        } else {
+            let p1 = unsafe { *input.get_unchecked(base_offset + src_x1) };
+            let inv_fx = 256 - frac_x;
+            let rb = (((p0 & 0x00FF00FF) * inv_fx + (p1 & 0x00FF00FF) * frac_x) >> 8) & 0x00FF00FF;
+            let g = ((p0 >> 8) & 0xFF) * inv_fx + ((p1 >> 8) & 0xFF) * frac_x;
+            unsafe {
+                *row_rb.get_unchecked_mut(dst_x) = rb;
+                *row_g.get_unchecked_mut(dst_x) = g;
+            }
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn crt_filter_packed_flat<const USE_MASK: bool>(
+    input: &[u32],
+    output: &mut [u32],
+    sv_table: &[u8],
+    packed_dt: &PackedDistortionTable,
+    packed_phosphor: &[u64; 256],
+    mask_tile: &[(u16, u16, u16)],
+    gamma_lut: &[u8; 256],
+) {
+    let x_coords = &packed_dt.coords[..SCREEN_W];
+    let full_mask = mask_tile.len() >= SCREEN_W * SCREEN_H;
+    let mut top_rb = [0u32; SCREEN_W];
+    let mut bottom_rb = [0u32; SCREEN_W];
+    let mut top_g = [0u32; SCREEN_W];
+    let mut bottom_g = [0u32; SCREEN_W];
+    let mut top_src = usize::MAX;
+    let mut bottom_src = usize::MAX;
+
+    for dst_y in 0..SCREEN_H {
+        let dst_row = dst_y * SCREEN_W;
+        let row_coord = unsafe { *packed_dt.coords.get_unchecked(dst_row) };
+        let src_y0 = (row_coord.src_offset >> 8) as usize;
+        let src_y1 = if src_y0 < 239 { src_y0 + 1 } else { 239 };
+        let frac_y = row_coord.frac_y as u32;
+
+        if top_src != src_y0 {
+            if bottom_src == src_y0 {
+                let old_top_src = top_src;
+                std::mem::swap(&mut top_rb, &mut bottom_rb);
+                std::mem::swap(&mut top_g, &mut bottom_g);
+                top_src = src_y0;
+                bottom_src = old_top_src;
+            } else {
+                scale_flat_source_row_packed(input, x_coords, src_y0, &mut top_rb, &mut top_g);
+                top_src = src_y0;
+            }
+        }
+
+        if bottom_src != src_y1 {
+            scale_flat_source_row_packed(input, x_coords, src_y1, &mut bottom_rb, &mut bottom_g);
+            bottom_src = src_y1;
+        }
+
+        let mask_row_offset = if full_mask {
+            dst_row
+        } else {
+            (dst_y % MASK_TILE_ROWS) * SCREEN_W
+        };
+        let output_row = &mut output[dst_row..dst_row + SCREEN_W];
+        for dst_x in 0..SCREEN_W {
+            let table_idx = dst_row + dst_x;
+            let (mut r, mut g, mut b) = blend_flat_rows_rgb(
+                unsafe { *top_rb.get_unchecked(dst_x) },
+                unsafe { *bottom_rb.get_unchecked(dst_x) },
+                unsafe { *top_g.get_unchecked(dst_x) },
+                unsafe { *bottom_g.get_unchecked(dst_x) },
+                frac_y,
+            );
+
+            let brightness = ((r + g + b) * 85) >> 8;
+            let packed_p = unsafe { *packed_phosphor.get_unchecked(brightness as usize) };
+            let sv = unsafe { *sv_table.get_unchecked(table_idx) as u32 };
+            (r, g, b) = apply_packed_phosphor_sv(r, g, b, packed_p, sv);
+
+            if USE_MASK {
+                let (mr, mg, mb) = unsafe { *mask_tile.get_unchecked(mask_row_offset + dst_x) };
+                (r, g, b) = apply_mask(r, g, b, mr, mg, mb);
+            }
+
+            r = unsafe { *gamma_lut.get_unchecked(r.min(255) as usize) } as u32;
+            g = unsafe { *gamma_lut.get_unchecked(g.min(255) as usize) } as u32;
+            b = unsafe { *gamma_lut.get_unchecked(b.min(255) as usize) } as u32;
+            unsafe {
+                *output_row.get_unchecked_mut(dst_x) = pack_rgb_unchecked(r, g, b);
+            }
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn crt_filter_packed_curved<const USE_MASK: bool, const USE_BLUR: bool>(
+    padded_input: &[u32],
+    output: &mut [u32],
+    sv_table: &[u8],
+    packed_dt: &PackedDistortionTable,
+    packed_phosphor: &[u64; 256],
+    blur_center: u32,
+    blur_side: u32,
+    mask_tile: &[(u16, u16, u16)],
+    gamma_lut: &[u8; 256],
+) {
+    debug_assert!(padded_input.len() > 256 * 241);
+    let has_interior_gaps = packed_dt.has_interior_gaps;
+    let full_mask = mask_tile.len() >= SCREEN_W * SCREEN_H;
+
+    output
+        .chunks_mut(SCREEN_W * PAR_ROWS)
+        .enumerate()
+        .for_each(|(chunk_idx, chunk_output)| {
+            let base_y = chunk_idx * PAR_ROWS;
+            let rows_in_chunk = chunk_output.len() / SCREEN_W;
+
+            for local_y in 0..rows_in_chunk {
+                let dst_y = base_y + local_y;
+                let dst_row = dst_y * SCREEN_W;
+                let out_row = local_y * SCREEN_W;
+                let (span_start, span_end) = unsafe { *packed_dt.row_spans.get_unchecked(dst_y) };
+                let x_start = span_start as usize;
+                let x_end = span_end as usize;
+
+                if x_start > 0 {
+                    chunk_output[out_row..out_row + x_start].fill(0);
+                }
+                if x_end < SCREEN_W {
+                    chunk_output[out_row + x_end..out_row + SCREEN_W].fill(0);
+                }
+                if x_start >= x_end {
+                    continue;
+                }
+
+                let mask_row_offset = if USE_MASK {
+                    if full_mask {
+                        dst_row
+                    } else {
+                        (dst_y % MASK_TILE_ROWS) * SCREEN_W
+                    }
+                } else {
+                    0
+                };
+
+                for dst_x in x_start..x_end {
+                    let table_idx = dst_row + dst_x;
+                    let coord = unsafe { *packed_dt.coords.get_unchecked(table_idx) };
+                    if has_interior_gaps && coord.src_offset == u16::MAX {
+                        unsafe {
+                            *chunk_output.get_unchecked_mut(out_row + dst_x) = 0;
+                        }
+                        continue;
+                    }
+
+                    let off = coord.src_offset as usize;
+                    let p00 = unsafe { *padded_input.get_unchecked(off) };
+                    let p10 = unsafe { *padded_input.get_unchecked(off + 1) };
+                    let p01 = unsafe { *padded_input.get_unchecked(off + 256) };
+                    let p11 = unsafe { *padded_input.get_unchecked(off + 257) };
+
+                    let (mut r, mut g, mut b) = blend_bilinear_rgb(
+                        p00,
+                        p10,
+                        p01,
+                        p11,
+                        coord.frac_x as u32,
+                        coord.frac_y as u32,
+                    );
+
+                    if USE_BLUR {
+                        let src_x0 = off & 0xFF;
+                        if src_x0 > 0 && src_x0 < 255 {
+                            let left = unsafe { *padded_input.get_unchecked(off - 1) };
+                            (r, g, b) = apply_blur_3tap(r, g, b, left, p10, blur_center, blur_side);
+                        }
+                    }
+
+                    let brightness = ((r + g + b) * 85) >> 8;
+                    let packed_p = unsafe { *packed_phosphor.get_unchecked(brightness as usize) };
+                    let sv = unsafe { *sv_table.get_unchecked(table_idx) as u32 };
+                    (r, g, b) = apply_packed_phosphor_sv(r, g, b, packed_p, sv);
+
+                    if USE_MASK {
+                        let (mr, mg, mb) =
+                            unsafe { *mask_tile.get_unchecked(mask_row_offset + dst_x) };
+                        (r, g, b) = apply_mask(r, g, b, mr, mg, mb);
+                    }
+
+                    r = unsafe { *gamma_lut.get_unchecked(r.min(255) as usize) } as u32;
+                    g = unsafe { *gamma_lut.get_unchecked(g.min(255) as usize) } as u32;
+                    b = unsafe { *gamma_lut.get_unchecked(b.min(255) as usize) } as u32;
+                    unsafe {
+                        *chunk_output.get_unchecked_mut(out_row + dst_x) =
+                            pack_rgb_unchecked(r, g, b);
+                    }
+                }
+            }
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn crt_filter_packed(
+    input: &[u32],
+    padded_input: &mut Vec<u32>,
+    output: &mut Vec<u32>,
+    sv_table: &[u8],
+    packed_dt: &PackedDistortionTable,
+    crt_cfg: &CrtConfig,
+    mask_tile: &[(u16, u16, u16)],
+    brightness: i32,
+    contrast: i32,
+) {
+    output.resize(SCREEN_W * SCREEN_H, 0);
+    if input.len() < 256 * 240
+        || sv_table.len() < SCREEN_W * SCREEN_H
+        || packed_dt.coords.len() < SCREEN_W * SCREEN_H
+        || packed_dt.row_spans.len() < SCREEN_H
+    {
+        return;
+    }
+
+    let blur_side = (25u32 * crt_cfg.blur_amount as u32) / 40;
+    let blur_center = 256 - blur_side * 2;
+    let use_blur = blur_side > 0;
+    let use_mask =
+        crt_cfg.mask_mode != CrtMaskMode::Off && mask_tile.len() >= SCREEN_W * MASK_TILE_ROWS;
+
+    let gamma_lut = build_gamma_lut(brightness, contrast);
+    let packed_phosphor = build_phosphor_lut_packed(crt_cfg.phosphor_warmth as u32);
+
+    if !use_blur && packed_dt.is_flat {
+        if use_mask {
+            crt_filter_packed_flat::<true>(
+                input,
+                output,
+                sv_table,
+                packed_dt,
+                &packed_phosphor,
+                mask_tile,
+                &gamma_lut,
+            );
+        } else {
+            crt_filter_packed_flat::<false>(
+                input,
+                output,
+                sv_table,
+                packed_dt,
+                &packed_phosphor,
+                mask_tile,
+                &gamma_lut,
+            );
+        }
+        return;
+    }
+
+    fill_padded_crt_input(input, padded_input);
+    match (use_mask, use_blur) {
+        (true, true) => crt_filter_packed_curved::<true, true>(
+            padded_input,
+            output,
+            sv_table,
+            packed_dt,
+            &packed_phosphor,
+            blur_center,
+            blur_side,
+            mask_tile,
+            &gamma_lut,
+        ),
+        (true, false) => crt_filter_packed_curved::<true, false>(
+            padded_input,
+            output,
+            sv_table,
+            packed_dt,
+            &packed_phosphor,
+            blur_center,
+            blur_side,
+            mask_tile,
+            &gamma_lut,
+        ),
+        (false, true) => crt_filter_packed_curved::<false, true>(
+            padded_input,
+            output,
+            sv_table,
+            packed_dt,
+            &packed_phosphor,
+            blur_center,
+            blur_side,
+            mask_tile,
+            &gamma_lut,
+        ),
+        (false, false) => crt_filter_packed_curved::<false, false>(
+            padded_input,
+            output,
+            sv_table,
+            packed_dt,
+            &packed_phosphor,
+            blur_center,
+            blur_side,
+            mask_tile,
+            &gamma_lut,
+        ),
+    }
 }
 
 // ── Combined gamma + brightness + contrast pass ──────────────────────────────
@@ -1096,6 +1618,50 @@ pub fn scale_simple(input: &[u32], output: &mut Vec<u32>) {
 // ── Glass inner loop ─────────────────────────────────────────────────────────
 
 #[inline(always)]
+fn glass_row_x_bounds(
+    y: usize,
+    glare_row: usize,
+    thickness_table: &[u16],
+    corner_x_max: usize,
+    corner_y_max: usize,
+    corner_r: usize,
+    corner_r_sq: usize,
+) -> (usize, usize) {
+    let in_top = y < corner_r;
+    let in_bottom = y >= corner_y_max;
+    let mut x_start = 0usize;
+    let mut x_end = SCREEN_W;
+
+    if in_top || in_bottom {
+        let cy = if in_top {
+            corner_r
+        } else {
+            SCREEN_H - 1 - corner_r
+        };
+        while x_start < corner_r && sq_dist(x_start, y, corner_r, cy) > corner_r_sq {
+            x_start += 1;
+        }
+        let cx_right = SCREEN_W - 1 - corner_r;
+        while x_end > corner_x_max && sq_dist(x_end - 1, y, cx_right, cy) > corner_r_sq {
+            x_end -= 1;
+        }
+    }
+
+    while x_start < x_end
+        && unsafe { *thickness_table.get_unchecked(glare_row + x_start) } == u16::MAX
+    {
+        x_start += 1;
+    }
+    while x_end > x_start
+        && unsafe { *thickness_table.get_unchecked(glare_row + x_end - 1) } == u16::MAX
+    {
+        x_end -= 1;
+    }
+
+    (x_start, x_end)
+}
+
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub fn glass_inner_loop(
     buffer: &mut [u32],
@@ -1120,6 +1686,7 @@ pub fn glass_inner_loop(
 
     let buf_start = SCREEN_Y * window_width;
     let buf_end = (SCREEN_Y + SCREEN_H) * window_width;
+    let apply_tint = tint_strength > 1;
     buffer[buf_start..buf_end]
         .chunks_mut(window_width * PAR_ROWS)
         .enumerate()
@@ -1130,9 +1697,18 @@ pub fn glass_inner_loop(
             for local_y in 0..rows_in_chunk {
                 let y = base_y + local_y;
                 let glare_row = y * SCREEN_W;
-
-                let in_corner_y_top = y < CORNER_R;
-                let in_corner_y_bottom = y >= corner_y_max;
+                let (x_start, x_end) = glass_row_x_bounds(
+                    y,
+                    glare_row,
+                    thickness_table,
+                    corner_x_max,
+                    corner_y_max,
+                    CORNER_R,
+                    CORNER_R_SQ,
+                );
+                if x_start >= x_end {
+                    continue;
+                }
 
                 let ghost_src_row = if do_ghost && y < ghost_h {
                     Some((y + ghost_shift_y) * ghost_stride)
@@ -1140,26 +1716,8 @@ pub fn glass_inner_loop(
                     None
                 };
 
-                for x in 0..SCREEN_W {
-                    if (in_corner_y_top || in_corner_y_bottom)
-                        && (x < CORNER_R || x >= corner_x_max)
-                    {
-                        let (cx, cy) = if x < CORNER_R {
-                            if in_corner_y_top {
-                                (CORNER_R, CORNER_R)
-                            } else {
-                                (CORNER_R, SCREEN_H - 1 - CORNER_R)
-                            }
-                        } else if in_corner_y_top {
-                            (SCREEN_W - 1 - CORNER_R, CORNER_R)
-                        } else {
-                            (SCREEN_W - 1 - CORNER_R, SCREEN_H - 1 - CORNER_R)
-                        };
-                        if sq_dist(x, y, cx, cy) > CORNER_R_SQ {
-                            continue;
-                        }
-                    }
-
+                let dst_row_offset = local_y * window_width + SCREEN_X;
+                for x in x_start..x_end {
                     let glare_idx = glare_row + x;
                     let raw_thickness = unsafe { *thickness_table.get_unchecked(glare_idx) };
                     if raw_thickness == u16::MAX {
@@ -1167,7 +1725,7 @@ pub fn glass_inner_loop(
                     }
                     let glare_base = unsafe { *glare_table.get_unchecked(glare_idx) as u32 };
 
-                    let buf_idx = local_y * window_width + SCREEN_X + x;
+                    let buf_idx = dst_row_offset + x;
                     let pixel = unsafe { *chunk_buf.get_unchecked(buf_idx) };
                     let mut r = (pixel >> 16) & 0xFF;
                     let mut g = (pixel >> 8) & 0xFF;
@@ -1175,24 +1733,20 @@ pub fn glass_inner_loop(
 
                     let grey = ((r + g + b) * 171) >> 9;
 
-                    if tint_strength > 1 {
+                    if apply_tint {
                         let thickness = 256 + raw_thickness as u32;
-                        let tint = tint_strength * thickness / 256;
+                        let tint = (tint_strength * thickness) >> 8;
 
-                        r = r + ((grey.saturating_sub(r) * tint * 205) >> 13);
-                        g = g + ((grey.saturating_sub(g) * tint * 182) >> 13);
+                        r += (grey.saturating_sub(r) * tint * 205) >> 13;
+                        g += (grey.saturating_sub(g) * tint * 182) >> 13;
                         b = b.saturating_sub((tint * 171) >> 9);
                     }
 
-                    if glare_base > 0 {
-                        let glare =
-                            (glare_base * intensity_factor * (200_u32.saturating_sub(grey)) * 29)
-                                >> 19;
-
-                        r = (r + glare).min(255);
-                        g = (g + glare + ((glare * 9) >> 7)).min(255);
-                        b = (b + glare + ((glare * 29) >> 7)).min(255);
-                    }
+                    let glare =
+                        (glare_base * intensity_factor * (200_u32.saturating_sub(grey)) * 29) >> 19;
+                    r = (r + glare).min(255);
+                    g = (g + glare + ((glare * 9) >> 7)).min(255);
+                    b = (b + glare + ((glare * 29) >> 7)).min(255);
 
                     if let Some(src_row) = ghost_src_row {
                         if x < ghost_w {
@@ -1220,4 +1774,240 @@ pub fn glass_inner_loop(
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_frame() -> Vec<u32> {
+        let mut frame = vec![0u32; 256 * 240];
+        for y in 0..240 {
+            for x in 0..256 {
+                let r = ((x * 3 + y * 5) & 0xFF) as u32;
+                let g = ((x * 7 + y * 2) & 0xFF) as u32;
+                let b = ((x * 11 + y * 13) & 0xFF) as u32;
+                frame[y * 256 + x] = (r << 16) | (g << 8) | b;
+            }
+        }
+        frame
+    }
+
+    fn build_test_distortion_table(curved: bool) -> Vec<(u32, u32)> {
+        let mut table = Vec::with_capacity(SCREEN_W * SCREEN_H);
+        for dst_y in 0..SCREEN_H {
+            for dst_x in 0..SCREEN_W {
+                if curved
+                    && (!(12..SCREEN_W - 12).contains(&dst_x)
+                        || !(10..SCREEN_H - 10).contains(&dst_y))
+                {
+                    table.push((0xFFFFFFFF, 0xFFFFFFFF));
+                    continue;
+                }
+                let nx = dst_x as f64 / SCREEN_W as f64;
+                let ny = dst_y as f64 / SCREEN_H as f64;
+                let sx = if curved {
+                    (nx + (nx - 0.5) * 0.04 * (ny - 0.5).powi(2)).clamp(0.0, 0.999) * 255.0
+                } else {
+                    nx * 255.0
+                };
+                let sy = if curved {
+                    (ny + (ny - 0.5) * 0.04 * (nx - 0.5).powi(2)).clamp(0.0, 0.999) * 239.0
+                } else {
+                    ny * 239.0
+                };
+                table.push(((sx * 256.0) as u32, (sy * 256.0) as u32));
+            }
+        }
+        table
+    }
+
+    type MaskPair = (Vec<(u16, u16, u16)>, Vec<(u16, u16, u16)>);
+
+    fn build_test_mask_and_tile(mode: &CrtMaskMode, intensity: u8) -> MaskPair {
+        let inv = 100 - intensity as u32;
+        let bake = |v: u8| ((255 * inv + v as u32 * intensity as u32) / 100).min(256) as u16;
+        let mut full = vec![(256u16, 256u16, 256u16); SCREEN_W * SCREEN_H];
+        let mut tile = vec![(256u16, 256u16, 256u16); SCREEN_W * MASK_TILE_ROWS];
+        for y in 0..SCREEN_H {
+            for x in 0..SCREEN_W {
+                let rgb = match mode {
+                    CrtMaskMode::Off => (255, 255, 255),
+                    CrtMaskMode::ShadowMask => match (y % 2, (x + ((y / 2) % 2)) % 3) {
+                        (0, 0) => (255, 180, 180),
+                        (0, 1) => (180, 255, 180),
+                        (0, 2) => (180, 180, 255),
+                        (1, 0) => (220, 160, 160),
+                        (1, 1) => (160, 220, 160),
+                        _ => (160, 160, 220),
+                    },
+                    CrtMaskMode::ApertureGrille => match x % 3 {
+                        0 => (255, 180, 180),
+                        1 => (180, 255, 180),
+                        _ => (180, 180, 255),
+                    },
+                    CrtMaskMode::SlotMask => match y % 3 {
+                        0 | 1 => match (x + if (y / 3) % 2 == 0 { 0 } else { 2 }) % 6 {
+                            0 | 1 => (255, 180, 180),
+                            2 | 3 => (180, 255, 180),
+                            _ => (180, 180, 255),
+                        },
+                        _ => (160, 160, 160),
+                    },
+                };
+                let entry = (bake(rgb.0), bake(rgb.1), bake(rgb.2));
+                full[y * SCREEN_W + x] = entry;
+                if y < MASK_TILE_ROWS {
+                    tile[y * SCREEN_W + x] = entry;
+                }
+            }
+        }
+        (full, tile)
+    }
+
+    #[test]
+    fn crt_filter_packed_matches_reference_crt_filter() {
+        let input = synthetic_frame();
+        let mut sv_table = Vec::with_capacity(SCREEN_W * SCREEN_H);
+        for i in 0..SCREEN_W * SCREEN_H {
+            sv_table.push(180 + ((i % 76) as u8));
+        }
+        let mut padded_input = Vec::new();
+        let mut ref_out = Vec::new();
+        let mut packed_out = Vec::new();
+
+        for curved in [false, true] {
+            let dt = build_test_distortion_table(curved);
+            let packed_dt = PackedDistortionTable::from_distortion_table(&dt);
+            assert_eq!(packed_dt.is_flat, !curved);
+
+            for mode in [
+                CrtMaskMode::Off,
+                CrtMaskMode::ShadowMask,
+                CrtMaskMode::ApertureGrille,
+                CrtMaskMode::SlotMask,
+            ] {
+                let (mask_full, mask_tile) = build_test_mask_and_tile(&mode, 50);
+                for blur_amount in [0u8, 25u8] {
+                    let cfg = CrtConfig {
+                        scanline_intensity: 40,
+                        phosphor_warmth: 45,
+                        vignette_strength: 25,
+                        blur_amount,
+                        curvature_strength: if curved { 28 } else { 0 },
+                        mask_mode: mode.clone(),
+                        mask_intensity: 50,
+                        brightness: 5,
+                        contrast: -5,
+                    };
+                    crt_filter(
+                        &input,
+                        &mut ref_out,
+                        &sv_table,
+                        &dt,
+                        &cfg,
+                        &mask_full,
+                        cfg.brightness as i32,
+                        cfg.contrast as i32,
+                    );
+                    crt_filter_packed(
+                        &input,
+                        &mut padded_input,
+                        &mut packed_out,
+                        &sv_table,
+                        &packed_dt,
+                        &cfg,
+                        &mask_tile,
+                        cfg.brightness as i32,
+                        cfg.contrast as i32,
+                    );
+                    assert_eq!(
+                        packed_out,
+                        ref_out,
+                        "mismatch for curved={curved} mode={} blur={blur_amount}",
+                        match mode {
+                            CrtMaskMode::Off => "off",
+                            CrtMaskMode::ShadowMask => "shadow",
+                            CrtMaskMode::ApertureGrille => "aperture",
+                            CrtMaskMode::SlotMask => "slot",
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    fn reference_bloom(buffer: &mut [u32], width: usize, height: usize, bloom_strength: u32) {
+        if bloom_strength == 0 {
+            return;
+        }
+        let threshold = 180u32;
+        let bleed = (bloom_strength * 16 / 100).min(15);
+        if bleed == 0 {
+            return;
+        }
+        for y in 0..height {
+            let row = y * width;
+            let (mut cr, mut cg, mut cb) = (0u32, 0u32, 0u32);
+            for x in 0..width {
+                let idx = row + x;
+                let px = buffer[idx];
+                let (r, g, b) = ((px >> 16) & 0xFF, (px >> 8) & 0xFF, px & 0xFF);
+                if cr | cg | cb != 0 {
+                    buffer[idx] =
+                        ((r + cr).min(255) << 16) | ((g + cg).min(255) << 8) | (b + cb).min(255);
+                    cr >>= 1;
+                    cg >>= 1;
+                    cb >>= 1;
+                }
+                let br = ((r + g + b) * 85) >> 8;
+                if br > threshold {
+                    let ex = br - threshold;
+                    cr = (r * ex * bleed) >> 16;
+                    cg = (g * ex * bleed) >> 16;
+                    cb = (b * ex * bleed) >> 16;
+                }
+            }
+            cr = 0;
+            cg = 0;
+            cb = 0;
+            for x in (0..width).rev() {
+                let idx = row + x;
+                let px = buffer[idx];
+                let (r, g, b) = ((px >> 16) & 0xFF, (px >> 8) & 0xFF, px & 0xFF);
+                if cr | cg | cb != 0 {
+                    buffer[idx] =
+                        ((r + cr).min(255) << 16) | ((g + cg).min(255) << 8) | (b + cb).min(255);
+                    cr >>= 2;
+                    cg >>= 2;
+                    cb >>= 2;
+                }
+                let br = ((r + g + b) * 85) >> 8;
+                if br > threshold {
+                    let ex = br - threshold;
+                    cr = (r * ex * bleed) >> 16;
+                    cg = (g * ex * bleed) >> 16;
+                    cb = (b * ex * bleed) >> 16;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn apply_phosphor_bloom_fast_skip_matches_reference() {
+        let w = 64;
+        let h = 6;
+        let mut orig = vec![0u32; w * h];
+        for x in 0..w {
+            orig[w + x] = 0x00FF_7F7F;
+            orig[2 * w + x] = if x == 20 { 0x00FF_FFFF } else { 0x0010_2030 };
+            orig[3 * w + x] = if x == 30 { 0x00F0_C075 } else { 0x0008_0808 };
+            orig[4 * w + x] = 0x00EE_EEFF;
+        }
+        let mut fast = orig.clone();
+        let mut reference = orig;
+        apply_phosphor_bloom(&mut fast, w, h, 80);
+        reference_bloom(&mut reference, w, h, 80);
+        assert_eq!(fast, reference);
+    }
 }

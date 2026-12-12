@@ -123,6 +123,12 @@ impl Bus {
         self.cpu_ram.to_vec()
     }
 
+    /// Zero-allocation slice view of CPU RAM (0x0000-0x07FF) for per-frame checks.
+    #[inline(always)]
+    pub fn cpu_ram(&self) -> &[u8; 2048] {
+        &self.cpu_ram
+    }
+
     /// Recalculate the `has_enabled_cheats` cache after any cheat modification.
     pub fn update_cheats_cache(&mut self) {
         self.has_enabled_cheats = self.cheats.iter().any(|c| c.enabled);
@@ -185,6 +191,7 @@ impl Bus {
         }
     }
 
+    #[inline]
     pub fn tick(&mut self, cpu_cycles: u8) -> bool {
         let mut nmi = false;
         for _ in 0..(cpu_cycles as usize * 3) {
@@ -195,18 +202,22 @@ impl Bus {
         nmi
     }
 
+    #[inline]
     pub fn tick_ppu_once(&mut self) -> bool {
         self.ppu.tick(&mut self.cartridge)
     }
 
+    #[inline]
     pub fn poll_nmi(&mut self) -> bool {
         self.ppu.poll_nmi()
     }
 
+    #[inline]
     pub fn poll_apu_irq(&self) -> bool {
         self.apu.irq_pending || self.apu.dmc.irq_pending
     }
 
+    #[inline]
     pub fn poll_mapper_irq(&mut self) -> bool {
         let pending = self.cartridge.mapper.irq_pending();
         if pending {
@@ -243,10 +254,17 @@ impl Bus {
         }
     }
 
+    #[inline]
     pub fn set_apu_sample_rate(&mut self, sample_rate: u32) {
         self.apu.set_sample_rate(sample_rate);
     }
 
+    #[inline]
+    pub fn set_apu_clock_and_sample_rate(&mut self, clock_hz: f64, sample_rate: u32) {
+        self.apu.set_clock_and_sample_rate(clock_hz, sample_rate);
+    }
+
+    #[inline]
     pub fn tick_apu(&mut self) {
         // Mix in mapper expansion audio (audio_output added by mapper.rs agent)
         self.apu.external_audio = self.cartridge.mapper.audio_output();
@@ -282,26 +300,28 @@ impl Bus {
     }
 
     // ── Save state support ──────────────────────────────────────────
-    pub fn save_state(&self) -> Vec<u8> {
-        let mut data = Vec::new();
+    #[inline]
+    fn write_len_prefixed(data: &mut Vec<u8>, write_body: impl FnOnce(&mut Vec<u8>)) {
+        let len_pos = data.len();
+        data.extend_from_slice(&0u32.to_le_bytes());
+        let body_start = data.len();
+        write_body(data);
+        let body_len = (data.len() - body_start) as u32;
+        data[len_pos..len_pos + 4].copy_from_slice(&body_len.to_le_bytes());
+    }
 
+    pub fn save_state_into(&self, data: &mut Vec<u8>) {
         // CPU RAM (2048 bytes)
         data.extend_from_slice(&self.cpu_ram);
 
         // PPU state
-        let ppu_state = self.ppu.save_state();
-        data.extend_from_slice(&(ppu_state.len() as u32).to_le_bytes());
-        data.extend(ppu_state);
+        Self::write_len_prefixed(data, |buf| self.ppu.save_state_into(buf));
 
         // Mapper SRAM
-        let sram = self.cartridge.mapper.get_sram();
-        data.extend_from_slice(&(sram.len() as u32).to_le_bytes());
-        data.extend(sram);
+        Self::write_len_prefixed(data, |buf| self.cartridge.mapper.write_sram_into(buf));
 
         // Mapper state
-        let mapper_state = self.cartridge.mapper.save_state();
-        data.extend_from_slice(&(mapper_state.len() as u32).to_le_bytes());
-        data.extend(mapper_state);
+        Self::write_len_prefixed(data, |buf| self.cartridge.mapper.save_state_into(buf));
 
         // Bus state
         data.extend_from_slice(&self.cycles.to_le_bytes());
@@ -312,10 +332,12 @@ impl Bus {
         data.push(if self.dma_dummy { 1 } else { 0 });
 
         // APU state
-        let apu_state = self.apu.save_state();
-        data.extend_from_slice(&(apu_state.len() as u32).to_le_bytes());
-        data.extend(apu_state);
+        Self::write_len_prefixed(data, |buf| self.apu.save_state_into(buf));
+    }
 
+    pub fn save_state(&self) -> Vec<u8> {
+        let mut data = Vec::with_capacity(16 * 1024);
+        self.save_state_into(&mut data);
         data
     }
 

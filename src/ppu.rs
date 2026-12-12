@@ -419,7 +419,7 @@ impl Ppu {
             self.bg_shifter_attrib_lo <<= 1;
             self.bg_shifter_attrib_hi <<= 1;
         }
-        if self.mask & 0x10 != 0 && self.cycle >= 1 && self.cycle < 258 {
+        if self.sprite_count > 0 && self.mask & 0x10 != 0 && self.cycle >= 1 && self.cycle < 258 {
             for i in 0..self.sprite_count as usize {
                 if self.sprite_scanline[i].x > 0 {
                     self.sprite_scanline[i].x -= 1;
@@ -650,7 +650,10 @@ impl Ppu {
             let mut fg_priority: bool = false;
             self.sprite_zero_being_rendered = false;
 
-            if self.mask & 0x10 != 0 && (self.mask & 0x04 != 0 || self.cycle > 8) {
+            if self.sprite_count > 0
+                && self.mask & 0x10 != 0
+                && (self.mask & 0x04 != 0 || self.cycle > 8)
+            {
                 for i in 0..self.sprite_count as usize {
                     if self.sprite_scanline[i].x == 0 {
                         let p0 = if self.sprite_shifter_pattern_lo[i] & 0x80 != 0 {
@@ -800,6 +803,7 @@ impl Ppu {
         self.region = region;
     }
 
+    #[inline]
     pub fn frame_complete(&mut self) -> bool {
         let complete = self.frame_complete;
         self.frame_complete = false;
@@ -807,9 +811,7 @@ impl Ppu {
     }
 
     // ── Save state support ──────────────────────────────────────────
-    pub fn save_state(&self) -> Vec<u8> {
-        let mut data = Vec::new();
-
+    pub fn save_state_into(&self, data: &mut Vec<u8>) {
         // VRAM (2048 bytes)
         data.extend_from_slice(&self.vram);
 
@@ -864,7 +866,11 @@ impl Ppu {
         data.push(if self.odd_frame { 1 } else { 0 });
         data.push(if self.nmi_previous { 1 } else { 0 });
         data.push(if self.region == Region::Pal { 1 } else { 0 });
+    }
 
+    pub fn save_state(&self) -> Vec<u8> {
+        let mut data = Vec::with_capacity(2376);
+        self.save_state_into(&mut data);
         data
     }
 

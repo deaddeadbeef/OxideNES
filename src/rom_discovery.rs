@@ -720,7 +720,18 @@ fn read_vault_entry_crc(path: &Path) -> Option<String> {
     Some(format!("{crc:08X}"))
 }
 
-fn collect_source_candidates_bfs(roots: &[PathBuf], library_canon: &Path) -> Vec<PathBuf> {
+#[inline]
+fn wait_if_paused(pause_while: Option<&AtomicBool>) {
+    while pause_while.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+}
+
+fn collect_source_candidates_bfs_interruptible(
+    roots: &[PathBuf],
+    library_canon: &Path,
+    pause_while: Option<&AtomicBool>,
+) -> Vec<PathBuf> {
     let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
     visited_dirs.insert(library_canon.to_path_buf());
 
@@ -740,6 +751,9 @@ fn collect_source_candidates_bfs(roots: &[PathBuf], library_canon: &Path) -> Vec
     let mut zip_files: Vec<PathBuf> = Vec::new();
 
     while let Some((dir, depth)) = queue.pop_front() {
+        if dirs_scanned.is_multiple_of(32) {
+            wait_if_paused(pause_while);
+        }
         if dirs_scanned >= MAX_DISCOVERY_DIRS
             || (nes_files.len() >= MAX_DISCOVERY_NES_FILES
                 && zip_files.len() >= MAX_DISCOVERY_ZIP_FILES)
@@ -1243,7 +1257,16 @@ fn inspect_zip_candidates_cached(
 pub fn run_discovery_scan(
     roots: &[PathBuf],
     library_dir: &Path,
+    romdb: &RomDatabase,
+) -> DiscoverySummary {
+    run_discovery_scan_interruptible(roots, library_dir, romdb, None)
+}
+
+pub fn run_discovery_scan_interruptible(
+    roots: &[PathBuf],
+    library_dir: &Path,
     _romdb: &RomDatabase,
+    pause_while: Option<&AtomicBool>,
 ) -> DiscoverySummary {
     let mut summary = DiscoverySummary::default();
     if fs::create_dir_all(library_dir).is_err() {
@@ -1323,12 +1346,16 @@ pub fn run_discovery_scan(
     }
 
     // Phase 2: Crawl configured roots for valid iNES ROM files (.nes & .zip archives)
-    let candidates = collect_source_candidates_bfs(roots, &library_canon);
+    let candidates =
+        collect_source_candidates_bfs_interruptible(roots, &library_canon, pause_while);
     summary.scanned_files = candidates.len();
 
     let mut by_crc: BTreeMap<String, Vec<RomSourceCandidate>> = BTreeMap::new();
     let mut seen_canon_sources = HashSet::new();
-    for cand in candidates {
+    for (idx, cand) in candidates.into_iter().enumerate() {
+        if idx.is_multiple_of(8) {
+            wait_if_paused(pause_while);
+        }
         let canon = fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());
         if !seen_canon_sources.insert(canon.clone()) {
             continue;
@@ -2211,6 +2238,7 @@ pub fn compute_directory_tree_fingerprint(roots: &[PathBuf]) -> u64 {
 pub struct DiscoveryWorker {
     rx: Option<Receiver<DiscoverySummary>>,
     in_progress: Arc<AtomicBool>,
+    gameplay_active: Arc<AtomicBool>,
     last_tree_fingerprint: Arc<AtomicU64>,
     watch_probe_running: Arc<AtomicBool>,
     watch_change_detected: Arc<AtomicBool>,
@@ -2228,11 +2256,16 @@ impl DiscoveryWorker {
         Self {
             rx: None,
             in_progress: Arc::new(AtomicBool::new(false)),
+            gameplay_active: Arc::new(AtomicBool::new(false)),
             last_tree_fingerprint: Arc::new(AtomicU64::new(0)),
             watch_probe_running: Arc::new(AtomicBool::new(false)),
             watch_change_detected: Arc::new(AtomicBool::new(false)),
             poll_counter: 0,
         }
+    }
+
+    pub fn set_gameplay_active(&self, active: bool) {
+        self.gameplay_active.store(active, Ordering::Relaxed);
     }
 
     pub fn is_scanning(&self) -> bool {
@@ -2250,28 +2283,43 @@ impl DiscoveryWorker {
     }
 
     pub fn trigger_scan(&mut self, config: &EmulatorConfig) -> bool {
-        let roots = effective_discovery_roots(config);
-        self.spawn_scan_with_roots(config, roots)
+        self.spawn_scan(config, false)
     }
 
     pub fn trigger_manual_scan(&mut self, config: &EmulatorConfig) -> bool {
-        let roots = effective_manual_discovery_roots(config);
-        self.spawn_scan_with_roots(config, roots)
+        self.spawn_scan(config, true)
     }
 
-    fn spawn_scan_with_roots(&mut self, config: &EmulatorConfig, roots: Vec<PathBuf>) -> bool {
+    fn spawn_scan(&mut self, config: &EmulatorConfig, manual: bool) -> bool {
         if self.in_progress.load(Ordering::Relaxed) {
             return false;
         }
-        let library_dir = default_rom_library_dir();
-        let watch_targets = Self::build_watch_targets(config, &library_dir);
+        let config_owned = config.clone();
         let (tx, rx) = mpsc::channel();
         let flag = Arc::clone(&self.in_progress);
+        let pause_flag = if manual {
+            None
+        } else {
+            Some(Arc::clone(&self.gameplay_active))
+        };
         let last_fp = Arc::clone(&self.last_tree_fingerprint);
         flag.store(true, Ordering::Relaxed);
         std::thread::spawn(move || {
+            crate::macos_app::set_background_worker_qos();
+            let library_dir = default_rom_library_dir();
+            let roots = if manual {
+                effective_manual_discovery_roots(&config_owned)
+            } else {
+                effective_discovery_roots(&config_owned)
+            };
+            let watch_targets = Self::build_watch_targets(&config_owned, &library_dir);
             let romdb = RomDatabase::new();
-            let summary = run_discovery_scan(&roots, &library_dir, &romdb);
+            let summary = run_discovery_scan_interruptible(
+                &roots,
+                &library_dir,
+                &romdb,
+                pause_flag.as_deref(),
+            );
             let fp = compute_directory_tree_fingerprint(&watch_targets);
             last_fp.store(fp, Ordering::Release);
             let _ = tx.send(summary);
@@ -2312,12 +2360,14 @@ impl DiscoveryWorker {
             && !self.is_scanning()
             && !self.watch_probe_running.swap(true, Ordering::AcqRel)
         {
-            let library_dir = default_rom_library_dir();
-            let watch_targets = Self::build_watch_targets(config, &library_dir);
+            let config_owned = config.clone();
             let last_fp = Arc::clone(&self.last_tree_fingerprint);
             let change_flag = Arc::clone(&self.watch_change_detected);
             let running_flag = Arc::clone(&self.watch_probe_running);
             std::thread::spawn(move || {
+                crate::macos_app::set_background_worker_qos();
+                let library_dir = default_rom_library_dir();
+                let watch_targets = Self::build_watch_targets(&config_owned, &library_dir);
                 let fp = compute_directory_tree_fingerprint(&watch_targets);
                 let prev = last_fp.swap(fp, Ordering::AcqRel);
                 if prev != 0 && prev != fp {
