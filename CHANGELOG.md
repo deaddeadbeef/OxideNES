@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.3.59] - 2026-12-12
+
+### Fixed
+- **Left Overscan Edge Framing**: Detected `PPUMASK` left-8-pixel background clipping (`Ppu::left_column_blanked`) and mapped `[8.0, 256.0)` across CRT LUTs, software scaling (`scale_simple_cropped`), dimmed pause/quick-overlay backdrops, and save thumbnails to eliminate the left vertical black stripe.
+- **Volume Step Granularity & Mute Restore**: Stepped TV bezel `VOL -`/`+` buttons (with smooth hold-to-repeat), `Shift + -/=`, Pause `QuickVolume`, and MetaOS `Settings > VOLUME` by units of `1` instead of `10`/`5`, and lowered mute-restore floor clamping to `1`.
+
+### Added
+- **Keyboard & Controller Quick Save / Load Last Combos**: Added `Ctrl/Cmd+S` (`F5`) / `R+Select` to quick-save and `Ctrl/Cmd+Shift+S` (`F9`) / `L+Select` (with NES `Select` suppressed during trigger holds) to load `last_saved_slot`, plus `Ctrl/Cmd+1..5` slot selection, `Ctrl/Cmd+Shift+P` (`F8`) screenshots, `L+R` / `Guide` / quick-tap `Start+Select` Pause toggle, and direct `current_rom_path` save resolution.
+- **11-Item Pause Menu Quick Actions & Eject**: Expanded `PauseMainItem` to 11 Quick Actions (`Resume Game`, `Quick Save <N>`, `Load Last [N]`, `Screenshot`, `VOL: < ###% >`, `CRT: ON/OFF`, `Reset Game`, `Favorite`, `Tools & Extras`, `Controls & Shortcuts`, and gold `Eject Cartridge`).
+- **1990s Product Menu README**: Rewrote `README.md` as a 1990s CRT TV product catalog & owner's manual embedding four verified `cabinet` screenshots in `docs/screenshots/`.
+
 ## [0.3.58] - 2026-12-12
 
 ### Added
