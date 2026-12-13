@@ -1280,7 +1280,7 @@ dependencies = [
 
 [[package]]
 name = "oxidenes"
-version = "0.3.59"
+version = "0.3.60"
 dependencies = [
  "blip_buf",
  "cpal",
