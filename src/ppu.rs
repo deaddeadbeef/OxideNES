@@ -54,6 +54,9 @@ pub struct Ppu {
     oam_dirty: bool,
     greyscale: bool,
     emphasis: u8,
+    bg_enabled_scanlines: u8,
+    left_bg_clipped_scanlines: u8,
+    pub left_column_blanked: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +148,9 @@ impl Ppu {
             oam_dirty: true,
             greyscale: false,
             emphasis: 0,
+            bg_enabled_scanlines: 0,
+            left_bg_clipped_scanlines: 0,
+            left_column_blanked: false,
         }
     }
 }
@@ -771,6 +777,13 @@ impl Ppu {
 
         self.cycle += 1;
         if self.cycle >= 341 {
+            if (0..240).contains(&self.scanline) && (self.mask & 0x08 != 0) {
+                self.bg_enabled_scanlines = self.bg_enabled_scanlines.saturating_add(1);
+                if self.mask & 0x02 == 0 {
+                    self.left_bg_clipped_scanlines =
+                        self.left_bg_clipped_scanlines.saturating_add(1);
+                }
+            }
             self.cycle = 0;
             self.scanline += 1;
             let max_scanline = match self.region {
@@ -781,6 +794,11 @@ impl Ppu {
                 self.scanline = -1;
                 self.frame_complete = true;
                 self.odd_frame = !self.odd_frame;
+                if self.bg_enabled_scanlines >= 32 {
+                    self.left_column_blanked = self.left_bg_clipped_scanlines >= 32;
+                }
+                self.bg_enabled_scanlines = 0;
+                self.left_bg_clipped_scanlines = 0;
             }
         }
 
@@ -903,6 +921,9 @@ impl Ppu {
         pos += 1;
         self.greyscale = self.mask & 0x01 != 0;
         self.emphasis = (self.mask >> 5) & 0x07;
+        self.bg_enabled_scanlines = 0;
+        self.left_bg_clipped_scanlines = 0;
+        self.left_column_blanked = (self.mask & 0x08 != 0) && (self.mask & 0x02 == 0);
         self.status = data[pos];
         pos += 1;
         self.oam_addr = data[pos];

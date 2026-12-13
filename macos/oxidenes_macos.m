@@ -34,6 +34,8 @@ enum {
     OXIDE_ACTION_TOGGLE_HELP = 12,
     OXIDE_ACTION_SCAN_LIBRARY = 13,
     OXIDE_ACTION_REVEAL_LIBRARY = 14,
+    OXIDE_ACTION_QUICK_SAVE_STATE = 15,
+    OXIDE_ACTION_QUICK_LOAD_STATE = 16,
 };
 
 static pthread_mutex_t g_queue_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -366,13 +368,25 @@ void oxidenes_macos_init_after_window(const char *version_utf8) {
         NSMenu *emuMenu = [[[NSMenu alloc] initWithTitle:@"Emulation"] autorelease];
         [emuMenu addItem:make_action_item(
             @"Pause / Resume", @"p", NSEventModifierFlagCommand, OXIDE_ACTION_TOGGLE_PAUSE)];
+        [emuMenu addItem:[NSMenuItem separatorItem]];
+        [emuMenu addItem:make_action_item(
+            @"Quick Save State", @"s", NSEventModifierFlagCommand, OXIDE_ACTION_QUICK_SAVE_STATE)];
+        [emuMenu addItem:make_action_item(
+            @"Load Last Saved State",
+            @"S",
+            (NSEventModifierFlagCommand | NSEventModifierFlagShift),
+            OXIDE_ACTION_QUICK_LOAD_STATE)];
+        [emuMenu addItem:[NSMenuItem separatorItem]];
         [emuMenu addItem:make_action_item(
             @"Reset Cartridge", @"r", NSEventModifierFlagCommand, OXIDE_ACTION_RESET_CARTRIDGE)];
         [emuMenu addItem:make_action_item(
             @"Eject Cartridge", @"e", NSEventModifierFlagCommand, OXIDE_ACTION_CLOSE_TO_METAOS)];
         [emuMenu addItem:[NSMenuItem separatorItem]];
         [emuMenu addItem:make_action_item(
-            @"Save Screenshot", @"s", NSEventModifierFlagCommand, OXIDE_ACTION_SAVE_SCREENSHOT)];
+            @"Save Screenshot",
+            @"P",
+            (NSEventModifierFlagCommand | NSEventModifierFlagShift),
+            OXIDE_ACTION_SAVE_SCREENSHOT)];
         [emuMenuItem setSubmenu:emuMenu];
         [mainMenu addItem:emuMenuItem];
 

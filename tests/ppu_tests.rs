@@ -277,3 +277,44 @@ fn ppu_data_read_write_roundtrip() {
         "Palette data should round-trip through PPU registers"
     );
 }
+
+#[test]
+fn ppu_left_column_blanked_tracks_ppumask_clipping() {
+    let mut ppu = Ppu::new();
+    let mut cart = make_cart();
+
+    // PPUMASK = $18: background + sprites enabled, left 8 pixels clipped
+    ppu.cpu_write(0x2001, 0x18, &mut cart);
+    let mut completed = false;
+    for _ in 0..100_000 {
+        ppu.tick(&mut cart);
+        if ppu.frame_complete() {
+            completed = true;
+            break;
+        }
+    }
+    assert!(completed, "PPU should complete a frame within 100k ticks");
+    assert!(
+        ppu.left_column_blanked,
+        "PPUMASK=$18 with visible background should latch left_column_blanked"
+    );
+
+    // PPUMASK = $1E: background + sprites enabled, left 8 pixels visible
+    ppu.cpu_write(0x2001, 0x1E, &mut cart);
+    let mut completed_unclipped = false;
+    for _ in 0..100_000 {
+        ppu.tick(&mut cart);
+        if ppu.frame_complete() {
+            completed_unclipped = true;
+            break;
+        }
+    }
+    assert!(
+        completed_unclipped,
+        "PPU should complete a second frame within 100k ticks"
+    );
+    assert!(
+        !ppu.left_column_blanked,
+        "PPUMASK=$1E showing left 8 pixels should clear left_column_blanked"
+    );
+}
