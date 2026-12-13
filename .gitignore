@@ -12,6 +12,8 @@
 *.sav[0-9]
 *.sram
 screenshots/
+!docs/screenshots/
+!docs/screenshots/*.png
 config.json
 
 # IDE / Editor

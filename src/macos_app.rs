@@ -20,6 +20,8 @@ pub enum DesktopMenuAction {
     ToggleHelp = 12,
     ScanRomLibrary = 13,
     RevealRomLibrary = 14,
+    QuickSaveState = 15,
+    QuickLoadLastState = 16,
 }
 
 impl DesktopMenuAction {
@@ -39,6 +41,8 @@ impl DesktopMenuAction {
             12 => Some(Self::ToggleHelp),
             13 => Some(Self::ScanRomLibrary),
             14 => Some(Self::RevealRomLibrary),
+            15 => Some(Self::QuickSaveState),
+            16 => Some(Self::QuickLoadLastState),
             _ => None,
         }
     }

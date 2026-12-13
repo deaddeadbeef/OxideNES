@@ -53,6 +53,8 @@ pub enum HeadlessMenuEvent {
     Pause,
     Eject,
     Scan,
+    QuickSave,
+    QuickLoad,
     TypeText(String),
 }
 
@@ -248,6 +250,8 @@ fn parse_actions(actions_raw: &str) -> Result<HeadlessFrameInput, String> {
                 "pause" => HeadlessMenuEvent::Pause,
                 "eject" | "close" => HeadlessMenuEvent::Eject,
                 "scan" | "f5" => HeadlessMenuEvent::Scan,
+                "quicksave" | "save" => HeadlessMenuEvent::QuickSave,
+                "quickload" | "load" | "loadlast" => HeadlessMenuEvent::QuickLoad,
                 other => return Err(format!("unknown menu action 'menu:{other}'")),
             };
             input.menu_events.push(ev);
@@ -537,9 +541,10 @@ mod tests {
             vec![HeadlessMenuEvent::TypeText("Runner".to_string())]
         );
 
-        let pause_eject =
-            HeadlessInputScript::parse("0:menu:pause; 2:menu:eject; 4:menu:link; 6:menu:scan")
-                .unwrap();
+        let pause_eject = HeadlessInputScript::parse(
+            "0:menu:pause; 2:menu:eject; 4:menu:link; 6:menu:scan; 8:menu:quicksave; 10:menu:quickload",
+        )
+        .unwrap();
         assert_eq!(
             pause_eject.frame_input(0).menu_events,
             vec![HeadlessMenuEvent::Pause]
@@ -555,6 +560,14 @@ mod tests {
         assert_eq!(
             pause_eject.frame_input(6).menu_events,
             vec![HeadlessMenuEvent::Scan]
+        );
+        assert_eq!(
+            pause_eject.frame_input(8).menu_events,
+            vec![HeadlessMenuEvent::QuickSave]
+        );
+        assert_eq!(
+            pause_eject.frame_input(10).menu_events,
+            vec![HeadlessMenuEvent::QuickLoad]
         );
     }
 

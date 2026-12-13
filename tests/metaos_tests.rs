@@ -1073,3 +1073,85 @@ fn metaos_virtual_keyboard_controller_only_filters_and_launches_rom() {
 
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn headless_quicksave_quickload_and_pause_eject_work() {
+    let root = temp_dir("quicksave-pause-eject");
+    let saves_dir = root.join("saves");
+    let vault = root.join("vault");
+    let empty_roots = root.join("empty_roots");
+    fs::create_dir_all(&saves_dir).unwrap();
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&empty_roots).unwrap();
+    let config_path = root.join("config.json");
+    write_test_config(&config_path, None);
+
+    // 1. Boot OXIDE RUNNER, move right, quick save, keep moving right, quick load back, and verify
+    //    both quick-save file creation and successful load + state transition.
+    let save_report_path = root.join("quicksave_report.json");
+    let out_qs = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .env("OXIDENES_LIBRARY_DIR", &vault)
+        .env("OXIDENES_DISCOVERY_ROOTS", &empty_roots)
+        .args(["--headless", "--test-game", "--config"])
+        .arg(&config_path)
+        .args([
+            "--frames",
+            "40",
+            "--input-script",
+            "wait:15; tap:start; wait:4; hold:6:right; tap:menu:quicksave; hold:6:right; tap:menu:quickload; wait:5",
+            "--report-json",
+        ])
+        .arg(&save_report_path)
+        .output()
+        .expect("run headless quicksave/quickload test");
+    assert!(
+        out_qs.status.success(),
+        "headless quicksave/quickload failed: stderr={}",
+        String::from_utf8_lossy(&out_qs.stderr)
+    );
+    let qs_report: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&save_report_path).unwrap()).unwrap();
+    assert_eq!(qs_report.final_ui_state, "game");
+    assert_eq!(
+        oxidenes::metaos::discover_save_slots(&saves_dir, TEST_GAME_VIRTUAL_PATH),
+        vec![1],
+        "expected quick save to create slot 1 for TEST_GAME_VIRTUAL_PATH"
+    );
+    let slot1 = oxidenes::metaos::save_state_slot_path(&saves_dir, TEST_GAME_VIRTUAL_PATH, 1)
+        .expect("slot 1 path");
+    assert!(
+        slot1.exists(),
+        "expected slot 1 .state file at {}",
+        slot1.display()
+    );
+
+    // 2. Open Pause Menu -> Up wraps to Eject Cartridge (last item) -> Confirm returns to MetaOS Home
+    let eject_report_path = root.join("pause_eject_report.json");
+    let out_eject = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .env("OXIDENES_LIBRARY_DIR", &vault)
+        .env("OXIDENES_DISCOVERY_ROOTS", &empty_roots)
+        .args(["--headless", "--test-game", "--config"])
+        .arg(&config_path)
+        .args([
+            "--frames",
+            "20",
+            "--input-script",
+            "wait:4; tap:menu:pause; wait:1; tap:menu:up; wait:1; tap:menu:enter; wait:2",
+            "--report-json",
+        ])
+        .arg(&eject_report_path)
+        .output()
+        .expect("run headless pause eject test");
+    assert!(
+        out_eject.status.success(),
+        "headless pause eject failed: stderr={}",
+        String::from_utf8_lossy(&out_eject.stderr)
+    );
+    let eject_report: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&eject_report_path).unwrap()).unwrap();
+    assert_eq!(eject_report.final_ui_state, "menu:home");
+
+    let _ = fs::remove_dir_all(root);
+}

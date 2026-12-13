@@ -1612,11 +1612,19 @@ pub fn apply_gamma_brightness_contrast(
 // ── Simple scaler ────────────────────────────────────────────────────────────
 
 pub fn scale_simple(input: &[u32], output: &mut Vec<u32>) {
+    scale_simple_cropped(input, output, false);
+}
+
+pub fn scale_simple_cropped(input: &[u32], output: &mut Vec<u32>, crop_left_8: bool) {
     output.resize(SCREEN_W * SCREEN_H, 0);
     for y in 0..SCREEN_H {
         let src_y = y * 240 / SCREEN_H;
         for x in 0..SCREEN_W {
-            let src_x = x * 256 / SCREEN_W;
+            let src_x = if crop_left_8 {
+                8 + x * 248 / SCREEN_W
+            } else {
+                x * 256 / SCREEN_W
+            };
             output[y * SCREEN_W + x] = input[src_y * 256 + src_x.min(255)];
         }
     }

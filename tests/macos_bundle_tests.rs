@@ -148,3 +148,26 @@ fn desktop_menu_action_queue_and_updater_platform_parity() {
         .expect("windows update");
     assert!(win.download_url.ends_with(".msi"));
 }
+
+#[test]
+fn macos_bundle_defines_quick_save_load_actions_and_shortcuts() {
+    assert_eq!(
+        DesktopMenuAction::from_tag(15),
+        Some(DesktopMenuAction::QuickSaveState)
+    );
+    assert_eq!(
+        DesktopMenuAction::from_tag(16),
+        Some(DesktopMenuAction::QuickLoadLastState)
+    );
+
+    let objc = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/macos/oxidenes_macos.m"
+    ))
+    .expect("read oxidenes_macos.m");
+    assert!(objc.contains("OXIDE_ACTION_QUICK_SAVE_STATE"));
+    assert!(objc.contains("OXIDE_ACTION_QUICK_LOAD_STATE"));
+    assert!(objc.contains("Quick Save State"));
+    assert!(objc.contains("Load Last Saved State"));
+    assert!(objc.contains("Save Screenshot"));
+}

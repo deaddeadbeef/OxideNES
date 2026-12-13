@@ -81,6 +81,16 @@ PROBLEM_TEXT_PATTERNS = [
 ]
 
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+ALLOWED_TRACKED_SCREENSHOTS = {
+    "docs/screenshots/01_crt_gameplay.png",
+    "docs/screenshots/02_metaos_vkb.png",
+    "docs/screenshots/03_pause_quick_actions.png",
+    "docs/screenshots/04_90s_tv_osd.png",
+}
+
+
 class AuditFailure(Exception):
     pass
 
@@ -100,7 +110,20 @@ def fail(message: str) -> None:
 
 
 def check_suffixes(paths: list[Path]) -> None:
-    offenders = [path.as_posix() for path in paths if path.suffix.lower() in FORBIDDEN_TRACKED_SUFFIXES]
+    offenders: list[str] = []
+    for path in paths:
+        rel = path.as_posix()
+        if rel in ALLOWED_TRACKED_SCREENSHOTS:
+            full = REPO_ROOT / path
+            try:
+                header = full.read_bytes()[:8]
+            except OSError as exc:
+                fail(f"unable to inspect allowlisted screenshot {rel}: {exc}")
+            if header != b"\x89PNG\r\n\x1a\n":
+                fail(f"allowlisted screenshot is not a valid PNG: {rel}")
+            continue
+        if path.suffix.lower() in FORBIDDEN_TRACKED_SUFFIXES:
+            offenders.append(rel)
     if offenders:
         fail("forbidden tracked asset type(s): " + ", ".join(offenders))
 

@@ -1,274 +1,204 @@
-# OxideNES
+<div align="center">
 
-[![CI](https://github.com/deaddeadbeef/OxideNES/actions/workflows/ci.yml/badge.svg)](https://github.com/deaddeadbeef/OxideNES/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Rust](https://img.shields.io/badge/rust-2021-orange.svg)](https://www.rust-lang.org/)
-
-A feature-rich NES-compatible emulator written in Rust.
-
-> **Note:** This emulator does not include any game ROMs. You must provide your own legally obtained .nes ROM files.
-
-> *Screenshot placeholder: launch the emulator with a homebrew or other legally usable `.nes` file to capture product screenshots.*
-
-## Features
-
-- **20 mapper support** (0, 1, 2, 3, 4, 5, 7, 9, 10, 11, 19, 24, 26, 34, 66, 69, 71, 79, 85, 206)
-- **CRT simulation** — Scanlines, phosphor warmth, barrel distortion, shadow mask, aperture grille, glass reflections with chromatic aberration
-- **Full input remapping** — Keyboard and controller for P1/P2, in-app rebinding UI
-- **Save states** with thumbnail previews (5 slots)
-- **Rewind** — Hold Backspace to rewind with VHS tape effect
-- **Netplay** — Local network multiplayer via UDP
-- **Lua scripting** — Write scripts to read memory, draw overlays
-- **Achievement system** — Local achievement definitions with unlock notifications
-- **Input recording** — Record and playback with FM2 export for TAS
-- **ROM database** — CRC-based compatibility metadata with user overrides for mapper, mirroring, and battery fixes
-- **Enriched NES MetaOS** — Zero-setup Home launcher with 1-click `OXIDE RUNNER`, relevance-ranked ROM Shelf with separator-insensitive fuzzy search, acronym matching, structured query filters (`m:4`, `is:fav`, `has:save`, `has:sram`, `link`, `copy`, `broken`, folder names), `Right`-arrow quick-play, `[L]`/`[C]`/`[!]` vault status badges, Cartridge Inspector with `64x60` save-slot thumbnail resume, and native OS file/folder pickers
-- **Autonomous ROM discovery & symlink vault** — Enabled out of the box on fresh installs, managing `.nes` files in `~/.nes-emulator/roms` via native symlinks (with Windows `.nes.link` fallback), `.library_index.json` v2 incremental size/mtime/CRC32 metadata caching, background nested-subdirectory watching, automatic symlinking when opening/dropping external ROMs or folders, CRC32 deduplication, instant on-demand moved-file self-healing, `DEL`/Inspector unlinking that respects user removals (`dismissed`), and `Consolidate Copy` / recursive `Import` controls
-- **Game Genie cheats** — Enter cheat codes in the pause menu
-- **Battery save** — Automatic SRAM persistence for cartridges that use SRAM
-- **Auto-updater** — Checks GitHub Releases for new versions
-- **CRT settings** — Real-time adjustable scanlines, phosphor, vignette, blur, curvature, glass intensity
-- **Fullscreen** — Toggle with F11
-
-## Quick Start
-
-### Install via Homebrew (Recommended — macOS & Linux)
-```bash
-# Install OxideNES.app (Apple Silicon macOS, Gatekeeper quarantine automatically cleared) + `oxidenes` CLI
-brew install --cask deaddeadbeef/tap/oxidenes
+```
+================================================================================
+   OXIDENES // MODEL OX-90   8-BIT ENTERTAINMENT TELEVISION & METASYSTEM OS
+================================================================================
+  [ 1990s CURVED CRT CABINET ]   [ AUTO OVERSCAN FRAMING ]   [ PRECISION AUDIO ]
 ```
 
-To upgrade later with `brew upgrade`, trust the tap once:
+# OxideNES — 8-Bit Entertainment Television System
+
+[![Release](https://img.shields.io/github/v/release/deaddeadbeef/OxideNES?style=flat-square&color=00b84f)](https://github.com/deaddeadbeef/OxideNES/releases/latest)
+[![Homebrew Tap](https://img.shields.io/badge/Homebrew-deaddeadbeef%2Ftap-f59e0b?style=flat-square)](https://github.com/deaddeadbeef/homebrew-tap)
+[![License: MIT](https://img.shields.io/badge/License-MIT-3b82f6?style=flat-square)](LICENSE)
+[![Built with Rust](https://img.shields.io/badge/Engine-Pure%20Rust-ea580c?style=flat-square)](Cargo.toml)
+
+**A clean-room NES-compatible console & 1990s curved-glass CRT television cabinet engineered in Rust.**  
+Designed for couch-first gamepad play, instant state switching, precision 1-unit audio/picture tuning, and zero-hassle `.nes` / `.zip` vault management.
+
+[**01 Showroom**](#-01--showroom--product-tour) · [**02 Setup**](#-02--quick-setup--distribution-channels) · [**03 Quick-Action Controls**](#-03--front-panel--dual-input-quick-reference) · [**04 MetaOS Vault**](#-04--metaos-vault--virtual-keyboard) · [**05 Technical Specs**](#-05--hardware--system-specifications) · [**06 Support & Legal**](#-06--support--legal)
+
+</div>
+
+---
+
+## :: 01 // SHOWROOM & PRODUCT TOUR
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/01_crt_gameplay.png" alt="OxideNES 1990s CRT gameplay with curved glass, phosphor halation, bezel glow, and automatic overscan framing" width="100%" />
+      <br />
+      <b>CHANNEL 03 · TRINITRON-CLASS CRT TUBE</b><br />
+      <sub>Curved glass glare, phosphor bloom, halation glow, bezel reflections & automatic left-8 overscan framing (`OXIDE RUNNER`).</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/02_metaos_vkb.png" alt="MetaOS Centralized ROM Library displaying symlinked .nes and .zip cartridges with the 1980s virtual keyboard open" width="100%" />
+      <br />
+      <b>METAOS · VAULT &amp; 1980s VIRTUAL KEYBOARD</b><br />
+      <sub>Centralized `.nes` + `.zip` symlink vault with full D-pad character entry — zero physical keyboard required.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/03_pause_quick_actions.png" alt="In-game Pause Menu displaying Quick Actions, live slot thumbnail, last-saved indicator, and Eject Cartridge" width="100%" />
+      <br />
+      <b>SYSTEM MENU · QUICK ACTIONS &amp; EJECT</b><br />
+      <sub>Live 64×60 slot preview, one-tap Quick Save, Load Last Saved State, Screenshot, ±1 Volume, CRT toggle &amp; Eject to MetaOS.</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/04_90s_tv_osd.png" alt="1990s lime-green TV Volume OSD bar incremented by single units over Settings" width="100%" />
+      <br />
+      <b>TELEVISION OSD · PRECISION 1-UNIT TUNING</b><br />
+      <sub>Authentic 1990s phosphor-green 32-pipe OSD bars with fine `±1` volume control from keyboard, menus, or TV bezel buttons.</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## :: 02 // QUICK SETUP & DISTRIBUTION CHANNELS
+
+### Option A — macOS Homebrew Tap (Recommended)
+
 ```bash
 brew tap deaddeadbeef/tap
-brew trust deaddeadbeef/tap
-brew upgrade --cask oxidenes
+brew install --cask oxidenes
 ```
 
-### Direct Releases (Windows / macOS / Linux)
-Download pre-built binaries and installers (`.msi`, `.dmg`, `.app.zip`, Linux ELF) from the [Releases](../../releases) page. If macOS blocks a browser-downloaded `.dmg`, prefer Homebrew above or clear quarantine once: `xattr -dr com.apple.quarantine ~/Downloads/OxideNES-macos-arm64.dmg`. See the [user guide](docs/USER_GUIDE.md) for platform support, first-run setup, Linux dependencies, and data locations.
-
-### Build from Source
-```bash
-# Prerequisites: Rust toolchain (https://rustup.rs)
-cargo build --release
-
-# Optional on macOS: package OxideNES.app, OxideNES.icns, .app.zip, and .dmg
-python3 scripts/build_macos_bundle.py \
-  --binary target/release/oxidenes \
-  --output-dir target/macos-bundle \
-  --arch arm64 \
-  --build-dmg \
-  --verify
-```
-
-### Run
-```bash
-# With a ROM file or archive (supports .nes, .zip, symlinks, and .nes.link pointers)
-./target/release/oxidenes path/to/game.nes
-./target/release/oxidenes path/to/game.zip
-
-# Or launch directly into the MetaOS Home screen
-./target/release/oxidenes
-
-# Scan configured/user folders and link discovered .nes and .zip ROMs into ~/.nes-emulator/roms
-./target/release/oxidenes --discover-roms
-./target/release/oxidenes --discover-roms path/to/rom-folder
-
-# Remove dangling symlinks or re-allow previously unlinked ROMs
-./target/release/oxidenes --clean-broken-links
-./target/release/oxidenes --restore-dismissed-roms
-
-# Import a folder of .nes / .zip ROMs recursively into the default library
-./target/release/oxidenes --import-roms path/to/rom-folder --import-mode copy
-
-# Or leave ROMs in place and symlink them into the default library
-./target/release/oxidenes --import-roms path/to/rom-folder --import-mode symlink
-```
-
-On first launch, OxideNES opens directly to the MetaOS **Home** screen with 1-click access to the built-in `OXIDE RUNNER` cartridge, **ROM Shelf / Search** (central vault `~/.nes-emulator/roms` + recursive folder indexing + fuzzy/ranked live search), **Open ROM / .ZIP...** (native OS picker or `Ctrl+O` / `Cmd+O`), **Browse & Link** (`L` links the highlighted `.nes`, `.zip`, or folder directly into the vault), **Settings**, and **Scan & Link ROMs** (triggers an immediate scan of `.nes` and `.zip` files and opens the shelf with status feedback) — no mandatory folder setup wizard required. Drag and drop or open any `.nes`, `.zip` archive (single-ROM symlinks or multi-ROM pack `.nes.link` virtual pointers), `.nes.link` pointer, or ROM folder at any time (Home, menus, CLI, or active gameplay) to auto-symlink/watch it (when auto-discovery is enabled) and load or browse it immediately.
-
-Autonomous discovery is enabled on fresh user configurations and can be toggled in **Settings > ROM Library > Auto-Discover ROMs** (or triggered immediately via **Scan & Link ROMs** on Home, **Scan & Link ROMs Now**, or `Ctrl+Shift+R` / `Cmd+Shift+R`). OxideNES caches `(size, mtime, CRC32, iNES header)` entries inside `.library_index.json` v2 (including `.zip` archive member listings) to avoid re-reading unchanged files, monitors nested subdirectories off the main render loop, heals moved files on the spot when launching or inspecting a broken link, and remembers user unlinks (`Del` on ROM Shelf, `Unlink (Keep ROM)` in Cartridge Inspector, or deleting a symlink in Finder/Explorer) so dismissed ROMs stay hidden without touching your source `.nes` or `.zip` files.
-
-## Controls
-
-The table below lists default gameplay bindings. Menu controls, save slots, screenshots, recording, CRT hotkeys, and troubleshooting are covered in the [user guide](docs/USER_GUIDE.md).
-
-| Action | Keyboard (P1) | Keyboard (P2) | Controller |
-|--------|---------------|---------------|------------|
-| D-Pad | WASD | Arrow Keys | D-Pad / Left Stick |
-| A | K | Period | South Button |
-| B | J | Comma | West Button |
-| Start | Enter | Slash | Start |
-| Select | Right Shift | Right Ctrl | Select |
-| Turbo A | Z | Semicolon | East Button |
-| Turbo B | X | Apostrophe | North Button |
-
-### Desktop & System Shortcuts (Windows / macOS / Linux)
-| Shortcut | Action |
-|----------|--------|
-| Escape | Pause Menu (`Eject Cartridge` to return to MetaOS) |
-| Ctrl+E / Cmd+E | Eject Cartridge to MetaOS Home (auto-saves SRAM) |
-| Ctrl+W / Cmd+W | Eject / Close ROM to MetaOS Home (auto-saves SRAM) |
-| Ctrl+O / Cmd+O | Open ROM File (`.nes` / `.zip`, Native Picker) |
-| Ctrl+Shift+O / Cmd+Shift+O | Open ROM Folder (Native Picker) |
-| Ctrl+T / Cmd+T | Play Built-in `OXIDE RUNNER` |
-| Ctrl+L / Cmd+L | Open ROM Shelf / Search |
-| Ctrl+Shift+L / Cmd+Shift+L | Show ROM Library Folder (`~/.nes-emulator/roms`) |
-| Ctrl+Shift+R / Cmd+Shift+R | Scan & Link ROMs into Library |
-| Ctrl+P / Cmd+P | Toggle Pause / Resume |
-| Ctrl+R / Cmd+R / F7 | Reset Cartridge |
-| Ctrl+S / Cmd+S / F8 | Save PNG Screenshot |
-| Ctrl+, / Cmd+, | Open Settings |
-| F11 / Alt+Enter / Ctrl+Cmd+F | Toggle Fullscreen |
-| Ctrl+Q / Cmd+Q | Quit (auto-saves SRAM) |
-| F5 / F9 | Quick Save / Quick Load (Slots 1–5) |
-| Backspace | Rewind (hold) |
-| Tab | Fast Forward (hold) |
-| Shift+R / Shift+P | Toggle Recording / Playback |
-| F10 | Performance Overlay (Off → Basic → Detailed) |
-| Start+Select (hold ~1s) / L+R | Controller Eject / Quick Menu |
-
-> **MetaOS & Pause Navigation:** Use Arrow keys or `WASD` to move, `Enter` or `K` to confirm, and `Esc`, `J`, or Right-Click to go back. You can also hover/click rows with the mouse and click the CRT TV front-panel buttons (`POWER` to eject/back, `AV` to open Shelf / Pause / Eject, `VOL -/+` for volume, `CH v/^` for save slots or cursor movement).
-
-## Configuration
-
-Settings are stored in `%USERPROFILE%\.nes-emulator\config.json` on Windows and `~/.nes-emulator/config.json` on Linux/macOS. They can be edited in-app via the Settings menu.
-
-See [docs/USER_GUIDE.md](docs/USER_GUIDE.md) for save-state, SRAM, screenshot, recording, cheat, achievement, and user metadata paths.
-
-### ROM Metadata
-
-OxideNES includes a small built-in compatibility metadata table and loads user overrides from `~/.nes-emulator/romdb.json`. Metadata is limited to factual cartridge fields used for compatibility, such as mapper, mirroring, PRG/CHR sizes, region, and battery-backed RAM.
-
-User metadata is loaded after the built-in table, so matching CRC entries override built-in entries:
-
-```json
-{
-  "1234ABCD": {
-    "title": "Homebrew Test",
-    "region": "US",
-    "mapper": 0,
-    "mirroring": "horizontal",
-    "prg_size": 32768,
-    "chr_size": 8192,
-    "battery": false
-  }
-}
-```
-
-See [docs/ROM_METADATA_POLICY.md](docs/ROM_METADATA_POLICY.md) before adding or sharing metadata.
-
-## Lua Scripting
-
-Load `.lua` scripts via the `--script` flag:
-```bash
-oxidenes game.nes --script myscript.lua
-```
-
-### API
-```lua
-nes.read(addr)        -- Read byte from CPU memory
-nes.framecount()      -- Current frame number
-nes.message(text)     -- Show HUD message
-nes.pixel(x, y, color) -- Draw overlay pixel
-nes.log(text)         -- Print to stderr
-```
-
-## Headless Diagnostics & Automation
-
-OxideNES supports headless ROM execution, MetaOS menu scripting, PNG validation screenshots, and JSON telemetry reports directly from `oxidenes`:
+Upgrade whenever a new release ships:
 
 ```bash
-# Run built-in diagnostic cartridge headlessly and capture raw + CRT cabinet PNGs
-oxidenes --headless --diagnostic-rom --frames 20 --render-mode both \
-  --screenshot target/val/final.png --report-json target/val/report.json
-
-# Script MetaOS menu navigation and capture intermediate cabinet frames
-oxidenes --headless --headless-menu --frames 25 \
-  --input-script "wait:2; tap:menu:down; tap:menu:down; tap:menu:down; tap:menu:down; tap:menu:enter; wait:5" \
-  --screenshot-frames 1,10,25 --screenshot-dir target/val/menu --render-mode cabinet
-
-# Play or verify the built-in OXIDE RUNNER test game cartridge (or export a .nes copy)
-oxidenes --test-game
-oxidenes --headless --test-game --frames 62 \
-  --input-script "wait:8; tap:start; wait:8; hold:28:right; hold:4:a+right; hold:6:right" \
-  --render-mode cabinet --screenshot target/val/oxide_runner.png --watch-ram 0x0010..=0x0024
-oxidenes --export-test-rom /tmp/oxide_runner.nes
+brew update && brew upgrade --cask oxidenes
 ```
 
-See [docs/TEST_GAME_CARTRIDGE.md](docs/TEST_GAME_CARTRIDGE.md) for the test cartridge controls, modes, zero-page telemetry map, and Battery SRAM contract.
+> **macOS First-Run Note:** Unsigned open-source builds installed from Homebrew cask remove quarantine automatically on cask install. If running a standalone `.dmg` directly, control-click `OxideNES.app` -> **Open** once.
 
-OxideNES can also generate and run the full diagnostic cartridge telemetry suite:
+### Option B — Windows & Linux Binaries
 
-```powershell
-cargo run --bin oxidenes-diagnostic -- --bundle-dir target/diagnostics/latest-bundle --no-stdout
-```
+Grab the latest native installer or executable from [GitHub Releases](https://github.com/deaddeadbeef/OxideNES/releases/latest):
 
-The generated cartridge exercises CPU, bus, PPU, APU, DMA, joypad, and frame/NMI paths, then emits an AI-ready bundle with telemetry JSON, Markdown report, generated cartridge, and a manifest with artifact hashes. See [docs/DIAGNOSTIC_CARTRIDGE.md](docs/DIAGNOSTIC_CARTRIDGE.md).
+| Platform | Package | Highlights |
+| :--- | :--- | :--- |
+| **macOS** (Apple Silicon & Intel) | `OxideNES-macos-*.dmg` / Homebrew Cask | Native `.app` bundle, Emulation menu shortcuts, CoreAudio output |
+| **Linux** (x86_64) | `oxidenes-linux-x64` | Single static-linked executable, ALSA/PulseAudio + gamepad auto-detect |
+| **Windows** (x86_64) | `oxidenes-windows-x64.msi` | Standard MSI installer with Start Menu shortcut |
 
-## Achievements
+### Option C — Build From Source
 
-Place achievement JSON files in `~/.nes-emulator/achievements/{rom_md5}.json`:
-```json
-{
-    "game_title": "Game Name",
-    "achievements": [
-        {"id": 1, "title": "Achievement", "description": "Do the thing", "points": 10, "conditions": "0xH0075>0"}
-    ]
-}
-```
-
-## Netplay
-
-1. Player 1: Pause → Netplay → Host
-2. Player 2: Pause → Netplay → Join → Enter IP:Port
-3. Both players must load the same ROM
-
-## Building
-
-### Prerequisites
-- Rust 1.70+ (install via [rustup](https://rustup.rs))
-- Linux: `sudo apt-get install libudev-dev pkg-config libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev`
-- Windows/macOS: No additional dependencies
-
-### Commands
 ```bash
-cargo build --release    # Build
-cargo test               # Run tests
-cargo run --release -- game.nes  # Run
+git clone https://github.com/deaddeadbeef/OxideNES.git
+cd OxideNES
+cargo run --release
 ```
 
-### Windows Installer
-Requires [WiX Toolset](https://wixtoolset.org/):
+On first launch with zero external cartridges, **MetaOS** boots cleanly inside the CRT television and includes the built-in original homebrew demo cartridge **OXIDE RUNNER** plus a 4-room hardware verification cartridge (`--diagnostic-rom`).
+
+---
+
+## :: 03 // FRONT PANEL & DUAL-INPUT QUICK REFERENCE
+
+```
++-----------------------------------------------------------------------------+
+|  INSTANT STATE & SYSTEM COMMANDS (ACTIVE GAMEPLAY OR PAUSE OVERLAY)         |
++---------------------------+------------------------+------------------------+
+|  FUNCTION                 |  KEYBOARD COMBO        |  CONTROLLER COMBO      |
++---------------------------+------------------------+------------------------+
+|  Quick Save Current Slot  |  Ctrl/Cmd + S  or  F5  |  R + Select            |
+|  Load Last Saved State    |  Ctrl/Cmd+Shift+S / F9 |  L + Select            |
+|  Select Save Slot (1..5)  |  Ctrl/Cmd+1..5 / F2-F6 |  Pause L/R or TV CH-/+ |
+|  Pause & Quick Actions    |  Esc  or  Ctrl/Cmd + P |  L+R / Home / Tap ST+SL|
+|  Eject Cartridge -> Menu  |  Ctrl/Cmd + E / Pause  |  Hold Start+Select(1s) |
+|  Save PNG Screenshot      |  Ctrl/Cmd + Shift + P  |  Pause > SCREENSHOT    |
+|  Volume Down / Up (±1)    |  Shift + - / Shift + = |  TV Bezel VOL - / +    |
+|  Mute / Restore Audio     |  M                     |  Pause > VOL (Confirm) |
+|  CRT Shader On / Off      |  F1                    |  Pause > CRT: ON/OFF   |
+|  Fast Forward / Rewind    |  Tab / Backspace       |  —                     |
++---------------------------+------------------------+------------------------+
+```
+
+> **Smart Slot Memory:** Each cartridge automatically remembers its most recently saved slot (`last_saved_slot`). Pressing `L + Select` or `Ctrl/Cmd + Shift + S` (`F9`) restores the last saved state right away—even after browsing other slots—and holds `L`/`R` cleanly mask `Select` so combos never trigger unwanted in-game actions.
+
+### 1990s TV Bezel Controls
+
+Every physical button along the bottom television grille is live and clickable:
+- **`PWR`** — Instant power-off / cartridge eject back to **MetaOS Home** (auto-saves battery SRAM).
+- **`AV`** — Toggles **In-Game Pause & Quick Actions** during gameplay, or opens **MetaOS ROM Library**.
+- **`VOL -` / `VOL +`** — Fine **1-unit** (`±1`) audio step per click, or hold to ramp smoothly with the lime-green 32-pipe OSD.
+- **`CH -` / `CH +`** — Cycles Save Slots `1..5` during gameplay or navigates menu cursors.
+
+### Gamepad Layouts (`Settings > Input`)
+
+| Function | Standard / Switch-Style (Default) | Alternative (Super-Style) | Keyboard Player 1 | Keyboard Player 2 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Confirm / Cancel** | `A` / `B` (Switch convention) | `A` / `B` | `K` / `J` | `PgDn` / `Del` |
+| **NES A / NES B** | `A` / `B` face buttons | `B` / `Y` face buttons | `K` / `J` | `O` / `U` |
+| **Turbo A / Turbo B** | `R2` / `L2` (~15 Hz) | `A` / `X` (~15 Hz) | `Z` / `X` | `End` / `Home` |
+| **Start / Select** | `Start` / `Select` | `Start` / `Select` | `Enter` / `Right Shift` | `Ctrl` / `\` |
+| **D-Pad / Stick** | D-Pad or Analog Stick | D-Pad or Analog Stick | `WASD` or `Arrows` | `IJKL` |
+
+---
+
+## :: 04 // METAOS VAULT & VIRTUAL KEYBOARD
+
+1. **Centralized Symlink Library (`~/.nes-emulator/roms/`)**
+   - Point OxideNES at a folder once—or drop `.nes` / `.zip` files into watched directories—and a single background scan (`F5` or `[SCAN]`) indexes every cartridge cleanly via symlinks (`[L]` badge) without duplicating files on disk.
+   - Multi-cartridge `.zip` archives are cataloged transparently (`[Z]` badge) and broken symlinks self-heal automatically if you reorganize folders.
+2. **Cartridge Inspector**
+   - Displays iNES mapper ID, PRG/CHR ROM sizes, mirroring mode, battery SRAM status, and live **64×60 save-slot thumbnails** for all 5 slots so you can resume straight into an exact moment.
+3. **1980s Full-Screen Virtual Keyboard**
+   - Press `Left` (or `X`/`North`) in **ROM Library** or Game Genie entry to summon the CRT-styled virtual keyboard (`A-Z`, `0-9`, `SPC`, `RUB`, `CLR`, `QWE`/`ABC` layout toggle, and `END`) navigable solely by gamepad D-pad.
+4. **Clean-Room In-Game Pause Menu**
+   - Organized into a dedicated **Quick Actions** column (`Resume Game`, `Quick Save <N>`, `Load Last [N]`, `Screenshot`, `VOL ±1%`, `CRT On/Off`, `Reset Game`), side-by-side **Save-Slot Thumbnail Card**, **Tools & Extras** (Game Genie Cheats, LAN Netplay, Achievements, Lua Scripts, `.nrec`/FM2 Input Recording), **Controls & Shortcuts**, and gold **Eject Cartridge** back to MetaOS.
+
+---
+
+## :: 05 // HARDWARE & SYSTEM SPECIFICATIONS
+
+| Subsystem | Specification |
+| :--- | :--- |
+| **CPU** | Ricoh 2A03 / MOS 6502 clean-room core, official + documented unofficial opcodes, cycle-stepped DMA |
+| **PPU** | Cycle-accurate 2C02 renderer, NTSC & PAL timing, automatic left-8-pixel overscan blanking detection (`PPUMASK` clip framing with zero black left edge stripe) |
+| **Audio (APU)** | 5 hardware channels (`Pulse 1`, `Pulse 2`, `Triangle`, `Noise`, `DMC`), high-precision resampling clock sync, mute restore & `1%` granularity mixer |
+| **CRT Cabinet & Glow** | Curved 4:3 glass tube with subtle vignette, RGB aperture/slot mask, chromatic aberration, phosphor bloom, asymmetric halation, and ambient bezel bounce light |
+| **Mapper Support** | iNES 1.0 / NES 2.0: `NROM (0)`, `MMC1 (1)`, `UxROM (2)`, `CNROM (3)`, `MMC3 (4)` with scanline IRQ, `AxROM (7)`, `MMC2 (9)`, `Color Dreams (11)`, `GxROM (66)`, `Camerica (71)` |
+| **Extras & Tooling** | Live Rewind (~600-frame ring buffer), TCP Peer-to-Peer Netplay, Embedded Lua 5.4 Scripting (`mlua`), Hardware Diagnostic Cartridge, Headless CI Runner (`--headless`) |
+
+### Headless & Scripting CLI
+
 ```bash
-# Build MSI installer
-cargo build --release
-# Then use WiX to compile wix/main.wxs
+# Run built-in OXIDE RUNNER headlessly and capture CRT cabinet output
+oxidenes --headless --test-game --frames 60 --render-mode cabinet --screenshot frame.png
+
+# Run built-in CPU/PPU/APU hardware self-test cartridge
+oxidenes --headless --diagnostic-rom --report-json report.json
+
+# Script MetaOS menu navigation, Quick Save/Load, and Pause -> Eject
+oxidenes --headless --test-game --frames 40 \
+  --input-script "wait:15; tap:start; wait:10; tap:menu:quicksave; wait:5; tap:menu:pause"
 ```
 
-## Support
+---
 
-For installation help, first-run setup, troubleshooting, and the support matrix, read [docs/USER_GUIDE.md](docs/USER_GUIDE.md) and [SUPPORT.md](SUPPORT.md).
+## :: 06 // SUPPORT & LEGAL
 
-Public issues must not include ROMs, BIOS files, save files from commercial games, copyrighted screenshots, box art, manuals, music, logos, or recordings containing proprietary content. Provide the ROM name only when compatibility context is needed.
+### Documentation & Guides
 
-## Credits & Acknowledgments
+- Owner's Handbook & First-Run Walkthrough: [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
+- Troubleshooting & Compatibility Notes: [SUPPORT.md](SUPPORT.md)
+- Public Repo Hygiene & Metadata Rules: [docs/IP_COMPLIANCE.md](docs/IP_COMPLIANCE.md) · [docs/ROM_METADATA_POLICY.md](docs/ROM_METADATA_POLICY.md)
+- Developer Guidelines: [CONTRIBUTING.md](CONTRIBUTING.md)
 
-- **Synthetic test fixtures** — Generated in `tests/common/synthetic_rom.rs` from deterministic byte patterns, with no bundled ROM content
-- **NESdev Wiki** — Invaluable hardware documentation at [nesdev.org](https://www.nesdev.org/wiki/)
-- **Rust Crates** — [minifb](https://crates.io/crates/minifb) (windowing), [cpal](https://crates.io/crates/cpal) (audio), [gilrs](https://crates.io/crates/gilrs) (gamepad), [serde](https://crates.io/crates/serde) (config)
+### Legal Notice
 
-## Legal
+This is an original, clean-room NES-compatible emulator implementation written from public hardware documentation. No proprietary Nintendo source code, BIOS images, commercial ROMs, copyrighted screenshots, artwork, manuals, or audio assets are included in this repository. Users supply their own legally owned cartridge backups or homebrew `.nes` / `.zip` files.
 
-This is a clean-room NES-compatible emulator implementation. No proprietary Nintendo code, ROMs, BIOS files, artwork, screenshots, logos, manuals, or music are included. Users must supply their own legally obtained `.nes` ROM files.
+Public issues and pull requests must never attach commercial ROM images, BIOS dumps, saves from copyrighted software, or proprietary screenshots.
 
-See [docs/IP_COMPLIANCE.md](docs/IP_COMPLIANCE.md) and [docs/ROM_METADATA_POLICY.md](docs/ROM_METADATA_POLICY.md) for contributor and release rules that keep the public repository safe to distribute.
+### Credits
 
-## License
-
-This project is licensed under the MIT License — see [LICENSE](LICENSE) for details.
-
-## Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
+- **Original Built-In Cartridges & Screenshots** — `OXIDE RUNNER`, Diagnostic ROM, and synthetic homebrew test suites generated cleanly from source.
+- **Hardware Reference** — [NESdev Wiki](https://www.nesdev.org/wiki/)
+- **Ecosystem Crates** — [minifb](https://crates.io/crates/minifb), [cpal](https://crates.io/crates/cpal), [gilrs](https://crates.io/crates/gilrs), [mlua](https://crates.io/crates/mlua), [serde](https://crates.io/crates/serde)
+- **License** — [MIT License](LICENSE)
