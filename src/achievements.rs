@@ -73,22 +73,29 @@ impl AchievementEngine {
     pub fn load_for_rom(rom_md5: &str) -> Self {
         let mut engine = Self::new();
 
-        let base = match dirs_base() {
-            Some(p) => p.join("achievements"),
-            None => return engine,
-        };
-        let path = base.join(format!("{}.json", rom_md5));
+        let base = dirs_base().map(|p| p.join("achievements"));
+        let disk_load = base.as_ref().and_then(|dir| {
+            let path = dir.join(format!("{}.json", rom_md5));
+            std::fs::read_to_string(&path).ok().map(|data| (path, data))
+        });
 
-        let data = match std::fs::read_to_string(&path) {
-            Ok(d) => d,
-            Err(_) => return engine,
-        };
-
-        let file: AchievementFile = match serde_json::from_str(&data) {
-            Ok(f) => f,
-            Err(e) => {
-                eprintln!("[achievements] Failed to parse {}: {}", path.display(), e);
-                return engine;
+        let (file, state_path) = match disk_load {
+            Some((path, data)) => match serde_json::from_str::<AchievementFile>(&data) {
+                Ok(f) => (
+                    f,
+                    base.map(|b| b.join(format!("{}_unlocked.json", rom_md5))),
+                ),
+                Err(e) => {
+                    eprintln!("[achievements] Failed to parse {}: {}", path.display(), e);
+                    return engine;
+                }
+            },
+            None => {
+                if let Some(builtin) = builtin_test_game_file(rom_md5) {
+                    (builtin, None)
+                } else {
+                    return engine;
+                }
             }
         };
 
@@ -106,14 +113,15 @@ impl AchievementEngine {
             })
             .collect();
 
-        // Load unlock state from separate cache file
-        let state_path = base.join(format!("{}_unlocked.json", rom_md5));
-        if let Ok(state_data) = std::fs::read_to_string(&state_path) {
-            if let Ok(unlocked_ids) = serde_json::from_str::<Vec<u32>>(&state_data) {
-                let set: std::collections::HashSet<u32> = unlocked_ids.into_iter().collect();
-                for ach in &mut engine.achievements {
-                    if set.contains(&ach.id) {
-                        ach.unlocked = true;
+        // Load unlock state from separate cache file if disk-backed
+        if let Some(ref spath) = state_path {
+            if let Ok(state_data) = std::fs::read_to_string(spath) {
+                if let Ok(unlocked_ids) = serde_json::from_str::<Vec<u32>>(&state_data) {
+                    let set: std::collections::HashSet<u32> = unlocked_ids.into_iter().collect();
+                    for ach in &mut engine.achievements {
+                        if set.contains(&ach.id) {
+                            ach.unlocked = true;
+                        }
                     }
                 }
             }
@@ -127,7 +135,7 @@ impl AchievementEngine {
             .map(|a| a.points)
             .sum();
         engine.enabled = !engine.achievements.is_empty();
-        engine.cache_path = Some(state_path);
+        engine.cache_path = state_path;
         engine
     }
 
@@ -300,6 +308,85 @@ fn evaluate_single(cond: &str, ram: &[u8], prev_ram: &[u8]) -> bool {
     } else {
         false // Unsupported condition type, skip gracefully
     }
+}
+
+/// Return built-in achievements for the bundled `OXIDE RUNNER` test cartridge.
+pub fn builtin_test_game_achievements() -> Vec<Achievement> {
+    vec![
+        Achievement {
+            id: 1,
+            title: "FIRST SPARK".to_string(),
+            description: "Collect a coin in OXIDE RUNNER".to_string(),
+            points: 10,
+            conditions: "0xH0010=1_S_0xH001E>0".to_string(),
+            unlocked: false,
+        },
+        Achievement {
+            id: 2,
+            title: "DRONE CRUSHER".to_string(),
+            description: "Stomp a patrol drone in gameplay".to_string(),
+            points: 15,
+            conditions: "0xH0010=1_S_0xH003C>0".to_string(),
+            unlocked: false,
+        },
+        Achievement {
+            id: 3,
+            title: "CYBER CAVERN".to_string(),
+            description: "Reach Stage 2 Cyber Cavern".to_string(),
+            points: 20,
+            conditions: "0xH0010=1_S_0xH003B>0".to_string(),
+            unlocked: false,
+        },
+        Achievement {
+            id: 4,
+            title: "CO-OP SIGNAL".to_string(),
+            description: "Activate Player 2 co-op spark".to_string(),
+            points: 15,
+            conditions: "0xH0010=1_S_0xH0025>0".to_string(),
+            unlocked: false,
+        },
+        Achievement {
+            id: 5,
+            title: "DPCM BASSLINE".to_string(),
+            description: "Trigger DMC DPCM sample DMA in APU Lab".to_string(),
+            points: 15,
+            conditions: "0xH0010=4_S_0xH0041>0".to_string(),
+            unlocked: false,
+        },
+        Achievement {
+            id: 6,
+            title: "SILICON VERIFIED".to_string(),
+            description: "Pass all 8 subsystems in Full Hardware Suite".to_string(),
+            points: 25,
+            conditions: "0xH0010=6_S_0xH002F=0xFF".to_string(),
+            unlocked: false,
+        },
+    ]
+}
+
+fn builtin_test_game_md5() -> &'static str {
+    static MD5: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    MD5.get_or_init(|| md5_hex(&crate::test_game::build_test_game_rom()))
+        .as_str()
+}
+
+fn builtin_test_game_file(rom_md5: &str) -> Option<AchievementFile> {
+    if !rom_md5.eq_ignore_ascii_case(builtin_test_game_md5()) {
+        return None;
+    }
+    Some(AchievementFile {
+        game_title: crate::test_game::TEST_GAME_TITLE.to_string(),
+        achievements: builtin_test_game_achievements()
+            .into_iter()
+            .map(|a| AchievementDef {
+                id: a.id,
+                title: a.title,
+                description: a.description,
+                points: a.points,
+                conditions: a.conditions,
+            })
+            .collect(),
+    })
 }
 
 /// Return base config directory: ~/.nes-emulator

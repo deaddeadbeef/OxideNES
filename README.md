@@ -93,7 +93,7 @@ cd OxideNES
 cargo run --release
 ```
 
-On first launch with zero external cartridges, **MetaOS** boots cleanly inside the CRT television and includes the built-in original homebrew demo cartridge **OXIDE RUNNER** plus a 4-room hardware verification cartridge (`--diagnostic-rom`).
+On first launch with zero external cartridges, **MetaOS** boots cleanly inside the CRT television and includes the built-in original MMC3 (`Mapper 4`) cartridge **OXIDE RUNNER** — a 3-stage playable platformer (stationary IRQ-split HUD, 2-player co-op spark, 5-channel + DPCM soundtrack, built-in achievements, and Battery SRAM) paired with an 8-subsystem self-verifying Hardware Suite — alongside a headless diagnostic cartridge (`--diagnostic-rom`).
 
 ---
 
@@ -198,7 +198,7 @@ Public issues and pull requests must never attach commercial ROM images, BIOS du
 
 ### Credits
 
-- **Original Built-In Cartridges & Screenshots** — `OXIDE RUNNER`, Diagnostic ROM, and synthetic homebrew test suites generated cleanly from source.
+- **Original Built-In Cartridges & Screenshots** — `OXIDE RUNNER` (`Mapper 4` multi-bank playable game & 8-subsystem hardware suite), Diagnostic ROM, and synthetic homebrew test suites generated cleanly from source.
 - **Hardware Reference** — [NESdev Wiki](https://www.nesdev.org/wiki/)
 - **Ecosystem Crates** — [minifb](https://crates.io/crates/minifb), [cpal](https://crates.io/crates/cpal), [gilrs](https://crates.io/crates/gilrs), [mlua](https://crates.io/crates/mlua), [serde](https://crates.io/crates/serde)
 - **License** — [MIT License](LICENSE)

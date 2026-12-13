@@ -412,8 +412,8 @@ fn build_shelf_entry(
             existing_slots,
             mapper: summary.as_ref().map(|s| s.mapper),
             mirroring: summary.as_ref().map(|s| s.mirroring.clone()),
-            prg_kb: summary.as_ref().map_or(32, |s| s.prg_kb),
-            chr_kb: summary.as_ref().map_or(8, |s| s.chr_kb),
+            prg_kb: summary.as_ref().map_or(64, |s| s.prg_kb),
+            chr_kb: summary.as_ref().map_or(32, |s| s.chr_kb),
             has_battery: summary.as_ref().is_none_or(|s| s.has_battery),
         });
     }
@@ -1462,9 +1462,9 @@ mod tests {
         let info = CartridgeInspectorInfo::inspect(TEST_GAME_VIRTUAL_PATH, &cfg, &db, &saves)
             .expect("inspect builtin test game");
         assert!(info.is_builtin);
-        assert_eq!(info.mapper, Some(0));
-        assert_eq!(info.prg_kb, 32);
-        assert_eq!(info.chr_kb, 8);
+        assert_eq!(info.mapper, Some(4));
+        assert_eq!(info.prg_kb, 64);
+        assert_eq!(info.chr_kb, 32);
         assert!(info.has_battery);
         assert_eq!(info.existing_slots, vec![2]);
         assert!(load_rom_slot_thumbnail(&saves, TEST_GAME_VIRTUAL_PATH, 2).is_some());
