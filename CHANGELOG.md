@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.3.60] - 2026-12-13
+
+### Added
+- **Enriched `OXIDE RUNNER` MMC3 Cartridge & 8-Subsystem Hardware Suite**: Upgraded the built-in original test cartridge (`src/test_game.rs`) from Mapper 0 (NROM) to **MMC3 (Mapper 4)** with 64 KB PRG-ROM (`8` × 8 KB banks), 32 KB CHR-ROM (`32` × 1 KB banks), and 8 KB Battery PRG-RAM (`$6000..$7FFF`), featuring a 3-stage playable platformer (stationary scanline-IRQ top HUD split, animated `R1` CHR strips, Stage 2 left-8 overscan clipping showcase, spring pad, patrol drone stomp + DPCM kick, and Player 2 `$4017` co-op spark).
+- **Interactive Hardware Labs & Automated Verification Mode (`MODE_SYSTEM_SUITE = 6`)**: Expanded PPU Lab (`$A000` Vertical/Horizontal mirroring, left-8 clip / greyscale / RGB emphasis masks, scanline split + Sprite-0 Hit), Sprite Lab (64-sprite OAM DMA, H/V flip, 9-sprite overflow `0x60`, BG priority, and `8x16` mode), APU Lab (5 channels including DMC DPCM sample DMA at `$FC00`, short metallic noise mode, and `$4017` Frame Counter IRQ), P1/P2 + 8 KB SRAM + Game Genie `$FF00` Cheat Probe Lab, and the 8-check self-verifying System Suite (`ZP_SUITE_PASS_MASK = 0xFF`) covering official + 14 unofficial 6502 opcodes, 2 KB RAM mirroring & 8 KB PRG-RAM, MMC3 PRG Modes 0/1, CHR + `chr_inversion`, dynamic V/H mirroring, Sprite-0 Hit + Overflow, Scanline IRQ, and 5-channel APU + DMC DMA.
+- **Built-In `OXIDE RUNNER` Achievements & End-to-End Integration Tests**: Added 6 hermetic built-in achievements for `OXIDE RUNNER` (`src/achievements.rs`), expanded `tests/test_game_cartridge_tests.rs` across Game Genie cheats, Lua 5.4 `ScriptEngine`, `.nrec`/`.fm2` dual-controller recording, mid-IRQ MMC3 save states, and hardware suites, and refreshed `docs/screenshots/` + `README.md`.
+
 ## [0.3.59] - 2026-12-12
 
 ### Fixed
