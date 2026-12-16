@@ -423,7 +423,7 @@ fn headless_metaos_consolidates_and_unlinks_discovered_roms() {
             "--frames",
             "14",
             "--input-script",
-            "wait:1; tap:menu:down; tap:menu:enter; tap:menu:down; tap:menu:enter; tap:menu:down; tap:menu:down; tap:menu:enter; wait:2",
+            "wait:1; tap:menu:down; tap:menu:enter; tap:menu:down; tap:menu:right; tap:menu:down; tap:menu:down; tap:menu:enter; wait:2",
             "--report-json",
         ])
         .arg(&report2)
