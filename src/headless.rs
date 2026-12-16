@@ -55,6 +55,9 @@ pub enum HeadlessMenuEvent {
     Scan,
     QuickSave,
     QuickLoad,
+    ToggleVkb,
+    PanelPower,
+    PanelAv,
     TypeText(String),
 }
 
@@ -252,6 +255,9 @@ fn parse_actions(actions_raw: &str) -> Result<HeadlessFrameInput, String> {
                 "scan" | "f5" => HeadlessMenuEvent::Scan,
                 "quicksave" | "save" => HeadlessMenuEvent::QuickSave,
                 "quickload" | "load" | "loadlast" => HeadlessMenuEvent::QuickLoad,
+                "vkb" | "x" | "keyboard" => HeadlessMenuEvent::ToggleVkb,
+                "pwr" | "power" | "panel_pwr" => HeadlessMenuEvent::PanelPower,
+                "av" | "panel_av" => HeadlessMenuEvent::PanelAv,
                 other => return Err(format!("unknown menu action 'menu:{other}'")),
             };
             input.menu_events.push(ev);

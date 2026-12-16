@@ -34,9 +34,9 @@ Designed for couch-first gamepad play, instant state switching, precision 1-unit
       <sub>Curved glass glare, phosphor bloom, halation glow, bezel reflections & automatic left-8 overscan framing (`OXIDE RUNNER`).</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/screenshots/02_metaos_vkb.png" alt="MetaOS Centralized ROM Library displaying symlinked .nes and .zip cartridges with the 1980s virtual keyboard open" width="100%" />
+      <img src="docs/screenshots/02_metaos_vkb.png" alt="MetaOS ALL GAMES shelf displaying symlinked .nes and .zip cartridges with the 1980s virtual keyboard open" width="100%" />
       <br />
-      <b>METAOS · VAULT &amp; 1980s VIRTUAL KEYBOARD</b><br />
+      <b>METAOS · ALL GAMES &amp; 1980s VIRTUAL KEYBOARD</b><br />
       <sub>Centralized `.nes` + `.zip` symlink vault with full D-pad character entry — zero physical keyboard required.</sub>
     </td>
   </tr>
@@ -123,8 +123,8 @@ On first launch with zero external cartridges, **MetaOS** boots cleanly inside t
 ### 1990s TV Bezel Controls
 
 Every physical button along the bottom television grille is live and clickable:
-- **`PWR`** — Instant power-off / cartridge eject back to **MetaOS Home** (auto-saves battery SRAM).
-- **`AV`** — Toggles **In-Game Pause & Quick Actions** during gameplay, or opens **MetaOS ROM Library**.
+- **`PWR`** — Powers off an active cartridge back to **MetaOS Home** (auto-saving battery SRAM), or toggles **CRT Standby** (phosphor beam collapse + red standby LED; press any button to wake) from Home.
+- **`AV`** — Toggles **In-Game Pause & Quick Actions** on and off during gameplay, or switches between **Home** and **All Games** in MetaOS.
 - **`VOL -` / `VOL +`** — Fine **1-unit** (`±1`) audio step per click, or hold to ramp smoothly with the lime-green 32-pipe OSD.
 - **`CH -` / `CH +`** — Cycles Save Slots `1..5` during gameplay or navigates menu cursors.
 
@@ -140,16 +140,17 @@ Every physical button along the bottom television grille is live and clickable:
 
 ---
 
-## :: 04 // METAOS VAULT & VIRTUAL KEYBOARD
+## :: 04 // METAOS GAME SHELF & VIRTUAL KEYBOARD
 
-1. **Centralized Symlink Library (`~/.nes-emulator/roms/`)**
-   - Point OxideNES at a folder once—or drop `.nes` / `.zip` files into watched directories—and a single background scan (`F5` or `[SCAN]`) indexes every cartridge cleanly via symlinks (`[L]` badge) without duplicating files on disk.
-   - Multi-cartridge `.zip` archives are cataloged transparently (`[Z]` badge) and broken symlinks self-heal automatically if you reorganize folders.
-2. **Cartridge Inspector**
-   - Displays iNES mapper ID, PRG/CHR ROM sizes, mirroring mode, battery SRAM status, and live **64×60 save-slot thumbnails** for all 5 slots so you can resume straight into an exact moment.
-3. **1980s Full-Screen Virtual Keyboard**
-   - Press `Left` (or `X`/`North`) in **ROM Library** or Game Genie entry to summon the CRT-styled virtual keyboard (`A-Z`, `0-9`, `SPC`, `RUB`, `CLR`, `QWE`/`ABC` layout toggle, and `END`) navigable solely by gamepad D-pad.
-4. **Clean-Room In-Game Pause Menu**
+1. **Intuitive 1980s Console Navigation**
+   - Point at any game on **Home** or **All Games** and press **`A` / `Start`** to launch right away (or pick **Continue Save** / **Start Over** when saves exist). Press **`Select`** to step downward or wrap cleanly around top/bottom edges with zero dead ends.
+2. **Centralized Symlink Library (`~/.nes-emulator/roms/`)**
+   - Pick **Find My Games** once—or drop `.nes` / `.zip` files onto the TV—and a background scan indexes every cartridge cleanly via symlinks without duplicating files on disk.
+3. **Game Info (`►`)**
+   - Press **`D-Pad Right`** on any cartridge to inspect iNES mapper ID, PRG/CHR ROM sizes, mirroring mode, battery status, and live **64×60 save-slot thumbnails** across all 5 slots.
+4. **1980s Full-Screen Virtual Keyboard**
+   - Push **`Up`** onto the **`SEARCH:`** bar and press **`A`** (or press **`X`/`North`**, or click **`SEARCH:`**) in **All Games** or Game Genie entry to summon the CRT-styled virtual keyboard (`A-Z`, `0-9`, `SPC`, `RUB`, `CLR`, `QWE`/`ABC` layout toggle, and `END`) navigable solely by gamepad D-pad.
+5. **Clean-Room In-Game Pause Menu**
    - Organized into a dedicated **Quick Actions** column (`Resume Game`, `Quick Save <N>`, `Load Last [N]`, `Screenshot`, `VOL ±1%`, `CRT On/Off`, `Reset Game`), side-by-side **Save-Slot Thumbnail Card**, **Tools & Extras** (Game Genie Cheats, LAN Netplay, Achievements, Lua Scripts, `.nrec`/FM2 Input Recording), **Controls & Shortcuts**, and gold **Eject Cartridge** back to MetaOS.
 
 ---

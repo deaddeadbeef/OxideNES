@@ -201,7 +201,7 @@ fn metaos_rom_shelf_recursive_scan_type_filter_and_cartridge_inspector() {
     assert_eq!(inspector.prg_kb, 16);
     assert_eq!(inspector.chr_kb, 8);
 
-    // End-to-end CLI navigation: Home -> Down (RomShelf) -> Enter -> type:beta -> Enter -> Inspector
+    // End-to-end CLI navigation: Home -> Down (RomShelf) -> Enter -> type:beta -> Right -> Inspector
     let config_path = root.join("config.json");
     write_test_config(&config_path, Some(&roms_dir));
     let inspector_png = root.join("inspector_raw.png");
@@ -215,7 +215,7 @@ fn metaos_rom_shelf_recursive_scan_type_filter_and_cartridge_inspector() {
             "--frames",
             "20",
             "--input-script",
-            "wait:2; tap:menu:down; tap:menu:enter; wait:2; tap:menu:type:beta; wait:2; tap:menu:enter; wait:3",
+            "wait:2; tap:menu:down; tap:menu:enter; wait:2; tap:menu:type:beta; wait:2; tap:menu:right; wait:3",
             "--render-mode",
             "raw",
             "--screenshot",
@@ -239,7 +239,7 @@ fn metaos_rom_shelf_recursive_scan_type_filter_and_cartridge_inspector() {
     assert_eq!((rw, rh), (256, 240));
     assert!(raw_pixels.iter().any(|&p| (p & 0x00FF_FFFF) != 0));
 
-    // Confirm from Inspector launches beta_blocks.nes
+    // Confirm directly from RomShelf launches beta_blocks.nes in 1 press
     let launch_report_path = root.join("launch_beta.json");
     let launch_out = Command::new(oxidenes_binary())
         .env("OXIDENES_SAVES_DIR", &saves_dir)
@@ -247,9 +247,9 @@ fn metaos_rom_shelf_recursive_scan_type_filter_and_cartridge_inspector() {
         .arg(&config_path)
         .args([
             "--frames",
-            "26",
+            "24",
             "--input-script",
-            "wait:2; tap:menu:down; tap:menu:enter; wait:2; tap:menu:type:beta; wait:2; tap:menu:enter; wait:2; tap:menu:enter; wait:4",
+            "wait:2; tap:menu:down; tap:menu:enter; wait:2; tap:menu:type:beta; wait:2; tap:menu:enter; wait:4",
             "--watch-ram",
             "0x0010",
             "--report-json",
@@ -898,7 +898,7 @@ fn centralized_rom_library_auto_links_stragglers_shows_origins_filters_by_origin
             "--frames",
             "20",
             "--input-script",
-            "wait:1; tap:menu:down; tap:menu:enter; wait:2; tap:menu:type:bravo; wait:2; tap:menu:right; wait:4",
+            "wait:1; tap:menu:down; tap:menu:enter; wait:2; tap:menu:type:bravo; wait:2; tap:menu:enter; wait:4",
             "--watch-ram",
             "0x0010",
             "--report-json",
@@ -948,7 +948,7 @@ fn centralized_rom_library_auto_links_stragglers_shows_origins_filters_by_origin
             "--frames",
             "22",
             "--input-script",
-            "wait:1; tap:menu:down; tap:menu:enter; wait:1; tap:menu:scan; wait:2; tap:menu:type:delta; wait:2; tap:menu:right; wait:4",
+            "wait:1; tap:menu:down; tap:menu:enter; wait:1; tap:menu:scan; wait:2; tap:menu:type:delta; wait:2; tap:menu:enter; wait:4",
             "--watch-ram",
             "0x0010",
             "--report-json",
@@ -1004,8 +1004,8 @@ fn metaos_virtual_keyboard_controller_only_filters_and_launches_rom() {
     let config_path = root.join("config.json");
     write_test_config(&config_path, Some(&roms_dir));
 
-    // 1. Open ROM LIBRARY, press Left to open 1980s VKB, D-Pad to 'Z' (row 2, col 5), tap Confirm,
-    //    and capture cabinet PNG with the 1980s virtual keyboard open.
+    // 1. Open ALL GAMES, press Up + Enter on SEARCH: to open 1980s VKB, D-Pad to 'Z' (row 2, col 5),
+    //    tap Confirm, and capture cabinet PNG with the 1980s virtual keyboard open.
     let vkb_png = root.join("vkb_cabinet.png");
     let out_vkb = Command::new(oxidenes_binary())
         .env("OXIDENES_SAVES_DIR", &saves_dir)
@@ -1015,9 +1015,9 @@ fn metaos_virtual_keyboard_controller_only_filters_and_launches_rom() {
         .arg(&config_path)
         .args([
             "--frames",
-            "28",
+            "32",
             "--input-script",
-            "wait:2; tap:menu:down; tap:menu:enter; wait:1; tap:menu:left; tap:menu:down; tap:menu:down; tap:menu:right; tap:menu:right; tap:menu:right; tap:menu:right; tap:menu:right; tap:menu:enter; wait:2",
+            "wait:2; tap:menu:down; tap:menu:enter; wait:1; tap:menu:up; tap:menu:enter; tap:menu:down; tap:menu:down; tap:menu:right; tap:menu:right; tap:menu:right; tap:menu:right; tap:menu:right; tap:menu:enter; wait:2",
             "--render-mode",
             "cabinet",
             "--screenshot",
@@ -1045,9 +1045,9 @@ fn metaos_virtual_keyboard_controller_only_filters_and_launches_rom() {
         .arg(&config_path)
         .args([
             "--frames",
-            "45",
+            "50",
             "--input-script",
-            "wait:2; tap:menu:down; tap:menu:enter; wait:1; tap:menu:left; tap:menu:down; tap:menu:down; tap:menu:right; tap:menu:right; tap:menu:right; tap:menu:right; tap:menu:right; tap:menu:enter; tap:menu:down; tap:menu:down; tap:menu:right; tap:menu:right; tap:menu:enter; wait:1; tap:menu:right; wait:4",
+            "wait:2; tap:menu:down; tap:menu:enter; wait:1; tap:menu:up; tap:menu:enter; tap:menu:down; tap:menu:down; tap:menu:right; tap:menu:right; tap:menu:right; tap:menu:right; tap:menu:right; tap:menu:enter; tap:menu:down; tap:menu:down; tap:menu:right; tap:menu:right; tap:menu:enter; wait:1; tap:menu:enter; wait:4",
             "--watch-ram",
             "0x0010",
             "--report-json",
@@ -1152,6 +1152,324 @@ fn headless_quicksave_quickload_and_pause_eject_work() {
     let eject_report: HeadlessRunReport =
         serde_json::from_str(&fs::read_to_string(&eject_report_path).unwrap()).unwrap();
     assert_eq!(eject_report.final_ui_state, "menu:home");
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn dumb_kid_six_year_old_intuitive_navigation_and_tv_buttons_suite() {
+    let root = temp_dir("dumb-kid-suite");
+    let roms_dir = root.join("roms");
+    let saves_dir = root.join("saves");
+    let vault = root.join("vault");
+    let empty_roots = root.join("empty_roots");
+    fs::create_dir_all(&roms_dir).unwrap();
+    fs::create_dir_all(&saves_dir).unwrap();
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&empty_roots).unwrap();
+
+    fs::write(
+        roms_dir.join("galaxy_kid.nes"),
+        make_zero_page_marker_rom(1, 0, 0x5A),
+    )
+    .unwrap();
+    let cfg_path = root.join("config.json");
+    write_test_config(&cfg_path, Some(&roms_dir));
+
+    // A. 2-button SELECT + A only flow:
+    //    Home(0: OXIDE RUNNER) -> SELECT -> Home(1: ALL GAMES) -> A ->
+    //    Shelf(0: OXIDE RUNNER) -> SELECT -> Shelf(1: galaxy_kid) -> A -> launches straight into game!
+    let r_sel_play = root.join("sel_play.json");
+    let out_a = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .env("OXIDENES_LIBRARY_DIR", &vault)
+        .env("OXIDENES_DISCOVERY_ROOTS", &empty_roots)
+        .args(["--headless", "--headless-menu", "--config"])
+        .arg(&cfg_path)
+        .args([
+            "--frames",
+            "20",
+            "--input-script",
+            "wait:2; tap:menu:select; tap:menu:a; wait:2; tap:menu:select; tap:menu:a; wait:4",
+            "--watch-ram",
+            "0x0010",
+            "--report-json",
+        ])
+        .arg(&r_sel_play)
+        .output()
+        .expect("run 2-button SELECT+A flow");
+    assert!(
+        out_a.status.success(),
+        "2-button SELECT+A flow failed: {}",
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+    let rep_a: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&r_sel_play).unwrap()).unwrap();
+    assert_eq!(rep_a.final_ui_state, "game");
+    assert_eq!(rep_a.watched_memory.get("0x0010"), Some(&0x5A));
+    assert!(rep_a.rom_label.contains("galaxy_kid"));
+
+    // B. No accidental VKB on D-Pad Left; X (menu:vkb) toggles VKB cleanly open and closed
+    write_test_config(&cfg_path, Some(&roms_dir));
+    let r_no_left_vkb = root.join("no_left_vkb.json");
+    let out_b = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .env("OXIDENES_LIBRARY_DIR", &vault)
+        .env("OXIDENES_DISCOVERY_ROOTS", &empty_roots)
+        .args(["--headless", "--headless-menu", "--config"])
+        .arg(&cfg_path)
+        .args([
+            "--frames",
+            "26",
+            "--input-script",
+            "wait:2; tap:menu:down; tap:menu:a; wait:2; tap:menu:select; tap:menu:left; tap:menu:vkb; tap:menu:vkb; tap:menu:a; wait:4",
+            "--watch-ram",
+            "0x0010",
+            "--report-json",
+        ])
+        .arg(&r_no_left_vkb)
+        .output()
+        .expect("run no accidental Left VKB test");
+    assert!(
+        out_b.status.success(),
+        "no accidental Left VKB failed: {}",
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+    let rep_b: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&r_no_left_vkb).unwrap()).unwrap();
+    assert_eq!(rep_b.final_ui_state, "game");
+    assert_eq!(rep_b.watched_memory.get("0x0010"), Some(&0x5A));
+
+    // C. Smart Save-Resume: create save state -> PWR eject -> reopen ALL GAMES ->
+    //    first A opens Ready-to-Play Resume screen, second A resumes into game
+    write_test_config(&cfg_path, Some(&roms_dir));
+    let r_create_save = root.join("create_save.json");
+    let out_c1 = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .env("OXIDENES_LIBRARY_DIR", &vault)
+        .env("OXIDENES_DISCOVERY_ROOTS", &empty_roots)
+        .args(["--headless", "--headless-menu", "--config"])
+        .arg(&cfg_path)
+        .args([
+            "--frames",
+            "24",
+            "--input-script",
+            "wait:1; tap:menu:select; tap:menu:a; wait:2; tap:menu:select; tap:menu:a; wait:4; tap:menu:quicksave; wait:1; tap:menu:pwr; wait:2",
+            "--report-json",
+        ])
+        .arg(&r_create_save)
+        .output()
+        .expect("create save and PWR eject");
+    assert!(out_c1.status.success());
+    let rep_c1: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&r_create_save).unwrap()).unwrap();
+    assert_eq!(rep_c1.final_ui_state, "menu:home");
+
+    write_test_config(&cfg_path, Some(&roms_dir));
+    let r_resume_prompt = root.join("resume_prompt.json");
+    let out_c2 = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .env("OXIDENES_LIBRARY_DIR", &vault)
+        .env("OXIDENES_DISCOVERY_ROOTS", &empty_roots)
+        .args(["--headless", "--headless-menu", "--config"])
+        .arg(&cfg_path)
+        .args([
+            "--frames",
+            "20",
+            "--input-script",
+            "wait:1; tap:menu:down; tap:menu:a; wait:2; tap:menu:down; tap:menu:a; wait:2",
+            "--report-json",
+        ])
+        .arg(&r_resume_prompt)
+        .output()
+        .expect("verify A opens Resume screen when save exists");
+    assert!(out_c2.status.success());
+    let rep_c2: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&r_resume_prompt).unwrap()).unwrap();
+    assert_eq!(rep_c2.final_ui_state, "menu:cartridge_inspector");
+
+    write_test_config(&cfg_path, Some(&roms_dir));
+    let r_resume_go = root.join("resume_go.json");
+    let out_c3 = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .env("OXIDENES_LIBRARY_DIR", &vault)
+        .env("OXIDENES_DISCOVERY_ROOTS", &empty_roots)
+        .args(["--headless", "--headless-menu", "--config"])
+        .arg(&cfg_path)
+        .args([
+            "--frames",
+            "24",
+            "--input-script",
+            "wait:1; tap:menu:down; tap:menu:a; wait:2; tap:menu:down; tap:menu:a; wait:2; tap:menu:a; wait:3",
+            "--watch-ram",
+            "0x0010",
+            "--report-json",
+        ])
+        .arg(&r_resume_go)
+        .output()
+        .expect("verify second A resumes saved game");
+    assert!(out_c3.status.success());
+    let rep_c3: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&r_resume_go).unwrap()).unwrap();
+    assert_eq!(rep_c3.final_ui_state, "game");
+    assert_eq!(rep_c3.watched_memory.get("0x0010"), Some(&0x5A));
+
+    // D. Wrap-around Up/Down across Home and Settings
+    write_test_config(&cfg_path, Some(&roms_dir));
+    let r_wrap = root.join("wrap.json");
+    let out_d = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .env("OXIDENES_LIBRARY_DIR", &vault)
+        .env("OXIDENES_DISCOVERY_ROOTS", &empty_roots)
+        .args(["--headless", "--headless-menu", "--config"])
+        .arg(&cfg_path)
+        .args([
+            "--frames",
+            "20",
+            "--input-script",
+            "wait:1; tap:menu:up; tap:menu:a; wait:1; tap:menu:up; tap:menu:a; wait:1; tap:menu:down; tap:menu:up; tap:menu:a; wait:2",
+            "--report-json",
+        ])
+        .arg(&r_wrap)
+        .output()
+        .expect("run wrap-around navigation test");
+    assert!(out_d.status.success());
+    let rep_d: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&r_wrap).unwrap()).unwrap();
+    assert_eq!(rep_d.final_ui_state, "menu:settings");
+
+    // E. Quick-tap Start+Select opens Pause menu (and Up+A ejects to Home)
+    let r_tap_pause = root.join("tap_pause.json");
+    let out_e = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .env("OXIDENES_LIBRARY_DIR", &vault)
+        .env("OXIDENES_DISCOVERY_ROOTS", &empty_roots)
+        .args(["--headless", "--test-game", "--config"])
+        .arg(&cfg_path)
+        .args([
+            "--frames",
+            "20",
+            "--input-script",
+            "wait:4; hold:4:start+select; wait:2; tap:menu:up; tap:menu:a; wait:2",
+            "--report-json",
+        ])
+        .arg(&r_tap_pause)
+        .output()
+        .expect("run quick-tap Start+Select pause test");
+    assert!(out_e.status.success());
+    let rep_e: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&r_tap_pause).unwrap()).unwrap();
+    assert_eq!(rep_e.final_ui_state, "menu:home");
+
+    // F1. Physical TV AV button in-game toggles pause on and off (never ejects!)
+    let r_av_toggle = root.join("av_toggle.json");
+    let out_f1 = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .env("OXIDENES_LIBRARY_DIR", &vault)
+        .env("OXIDENES_DISCOVERY_ROOTS", &empty_roots)
+        .args(["--headless", "--test-game", "--config"])
+        .arg(&cfg_path)
+        .args([
+            "--frames",
+            "16",
+            "--input-script",
+            "wait:4; tap:menu:av; wait:2; tap:menu:av; wait:2",
+            "--report-json",
+        ])
+        .arg(&r_av_toggle)
+        .output()
+        .expect("run TV AV toggle pause test");
+    assert!(out_f1.status.success());
+    let rep_f1: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&r_av_toggle).unwrap()).unwrap();
+    assert_eq!(rep_f1.final_ui_state, "game");
+
+    // F2. Physical TV PWR on Home enters CRT Standby (dark screen + ruby-red LED at 529,824),
+    //     and pressing A wakes back to Home (green LED restored, does not accidentally launch game)
+    write_test_config(&cfg_path, Some(&roms_dir));
+    let standby_png = root.join("tv_standby.png");
+    let r_standby = root.join("tv_standby.json");
+    let out_f2 = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .env("OXIDENES_LIBRARY_DIR", &vault)
+        .env("OXIDENES_DISCOVERY_ROOTS", &empty_roots)
+        .args(["--headless", "--headless-menu", "--config"])
+        .arg(&cfg_path)
+        .args([
+            "--frames",
+            "20",
+            "--input-script",
+            "wait:2; tap:menu:pwr",
+            "--render-mode",
+            "cabinet",
+            "--screenshot",
+        ])
+        .arg(&standby_png)
+        .arg("--report-json")
+        .arg(&r_standby)
+        .output()
+        .expect("run TV PWR standby screenshot test");
+    assert!(out_f2.status.success());
+    let (sw, sh, spx) = decode_png_rgb(&fs::read(&standby_png).unwrap()).unwrap();
+    assert_eq!((sw, sh), (1092, 880));
+    let center_px = spx[440 * 1092 + 546];
+    let center_sum = ((center_px >> 16) & 0xFF) + ((center_px >> 8) & 0xFF) + (center_px & 0xFF);
+    assert!(
+        center_sum < 40,
+        "expected dark CRT center after collapse in standby, got 0x{center_px:06X}"
+    );
+    let red_led = spx[824 * 1092 + 529];
+    let (lr, lg, lb) = (
+        (red_led >> 16) & 0xFF,
+        (red_led >> 8) & 0xFF,
+        red_led & 0xFF,
+    );
+    assert!(
+        lr > lg + 80 && lr > lb + 80,
+        "expected ruby-red standby LED at (529,824), got 0x{red_led:06X}"
+    );
+
+    write_test_config(&cfg_path, Some(&roms_dir));
+    let wake_png = root.join("tv_wake.png");
+    let r_wake = root.join("tv_wake.json");
+    let out_f3 = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .env("OXIDENES_LIBRARY_DIR", &vault)
+        .env("OXIDENES_DISCOVERY_ROOTS", &empty_roots)
+        .args(["--headless", "--headless-menu", "--config"])
+        .arg(&cfg_path)
+        .args([
+            "--frames",
+            "26",
+            "--input-script",
+            "wait:2; tap:menu:pwr; wait:14; tap:menu:a; wait:3",
+            "--render-mode",
+            "cabinet",
+            "--screenshot",
+        ])
+        .arg(&wake_png)
+        .arg("--report-json")
+        .arg(&r_wake)
+        .output()
+        .expect("run TV standby wake test");
+    assert!(out_f3.status.success());
+    let rep_f3: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&r_wake).unwrap()).unwrap();
+    assert_eq!(
+        rep_f3.final_ui_state, "menu:home",
+        "waking from standby with A must consume wake press and keep Home open"
+    );
+    let (_, _, wpx) = decode_png_rgb(&fs::read(&wake_png).unwrap()).unwrap();
+    let green_led = wpx[824 * 1092 + 529];
+    let (wr, wg, _wb) = (
+        (green_led >> 16) & 0xFF,
+        (green_led >> 8) & 0xFF,
+        green_led & 0xFF,
+    );
+    assert!(
+        wg > wr + 60,
+        "expected green power LED restored on wake at (529,824), got 0x{green_led:06X}"
+    );
 
     let _ = fs::remove_dir_all(root);
 }
