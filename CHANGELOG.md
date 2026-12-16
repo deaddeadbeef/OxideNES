@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.3.61] - 2026-12-16
+
+### Added
+- **Smart Save-Resume & Play-First Navigation**: Confirming (`A`, `START`, `Enter`, or row click) in **ALL GAMES** launches clean games immediately and opens **READY TO PLAY** with the saved state highlighted first whenever a save exists; `D-Pad Right` consistently opens **GAME INFO**.
+- **2-Button Kid-First MetaOS Controls**: `SELECT` steps cursor forward like classic 1980s consoles, `Up`/`Down`/`SELECT` wrap cleanly across Home, All Games, Game Info, Settings, CRT Settings, Vault & Sync, Pause (`None`, `Tools`, `Cheats`), and Quick Overlay, and a quick `Start+Select` tap (`1..=30` frames) opens the Pause Menu while holding `Start+Select` ejects back to MetaOS.
+- **Physical CRT TV Panel `AV` & `PWR` + CRT Standby**: In-game `AV` toggles Pause cleanly on/off; in-game `PWR` saves SRAM and ejects to Home; on Home, `PWR` triggers **CRT Standby** (12-frame phosphor beam collapse to dark tube glass and ruby-red standby LED) with single-press wake on any controller, keyboard, panel, or screen click back to Home.
+- **1990s Channel OSD Cues**: Launching a game displays a non-intrusive `CH 03 / START+SEL:MENU` tuner banner, and waking from CRT standby flashes `CH 03 / VIDEO 1`.
+
+### Changed
+- **No Accidental Keyboard Interruptions**: Removed `D-Pad Left` auto-popup of the 1980s Virtual Keyboard on game rows; open the VKB deliberately via `Up` -> Search + `A`/`START`, `X`/`North`, clicking `SEARCH:`, or typing.
+- **Kid-Friendly UI Labels & Manual**: Simplified technical jargon across MetaOS screens (`ALL GAMES`, `FIND MY GAMES`, `OPEN GAME FILE...`, `TV & CONTROLS`, `[SAVE]`/`[LOST]` badges, `A/ENT:OK   B/ESC:PLAY`), refreshed [README.md](README.md) with regenerated `02_metaos_vkb.png` and `03_pause_quick_actions.png` captures, and added an end-to-end 1980s kid navigation & TV button integration test suite.
+
 ## [0.3.60] - 2026-12-13
 
 ### Added
