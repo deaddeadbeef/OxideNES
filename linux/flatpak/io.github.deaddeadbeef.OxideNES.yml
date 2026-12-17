@@ -1,0 +1,39 @@
+app-id: io.github.deaddeadbeef.OxideNES
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+command: oxidenes
+finish-args:
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --socket=pulseaudio
+  - --share=ipc
+  - --share=network
+  - --device=all
+  - --filesystem=home
+modules:
+  - name: oxidenes
+    buildsystem: simple
+    build-commands:
+      - tar -xzf OxideNES-linux-x86_64.tar.gz --strip-components=1
+      - install -Dm755 oxidenes /app/bin/oxidenes
+      - install -Dm644 io.github.deaddeadbeef.OxideNES.desktop /app/share/applications/io.github.deaddeadbeef.OxideNES.desktop
+      - install -Dm644 io.github.deaddeadbeef.OxideNES.metainfo.xml /app/share/metainfo/io.github.deaddeadbeef.OxideNES.metainfo.xml
+      - install -Dm644 io.github.deaddeadbeef.OxideNES.mime.xml /app/share/mime/packages/io.github.deaddeadbeef.OxideNES.xml
+      - install -Dm644 icons/64/io.github.deaddeadbeef.OxideNES.png /app/share/icons/hicolor/64x64/apps/io.github.deaddeadbeef.OxideNES.png
+      - install -Dm644 icons/128/io.github.deaddeadbeef.OxideNES.png /app/share/icons/hicolor/128x128/apps/io.github.deaddeadbeef.OxideNES.png
+      - install -Dm644 icons/256/io.github.deaddeadbeef.OxideNES.png /app/share/icons/hicolor/256x256/apps/io.github.deaddeadbeef.OxideNES.png
+      - install -Dm644 icons/512/io.github.deaddeadbeef.OxideNES.png /app/share/icons/hicolor/512x512/apps/io.github.deaddeadbeef.OxideNES.png
+      - install -Dm644 LICENSE /app/share/licenses/io.github.deaddeadbeef.OxideNES/LICENSE
+    sources:
+      - type: file
+        url: https://github.com/deaddeadbeef/OxideNES/releases/download/v0.3.62/OxideNES-linux-x86_64.tar.gz
+        sha256: REPLACE_WITH_RELEASE_TARBALL_SHA256
+        dest-filename: OxideNES-linux-x86_64.tar.gz
+        x-checker-data:
+          type: json
+          url: https://api.github.com/repos/deaddeadbeef/OxideNES/releases/latest
+          version-query: .tag_name | sub("^v"; "")
+          url-query: .assets[] | select(.name == "OxideNES-linux-x86_64.tar.gz") | .browser_download_url
+          timestamp-query: .published_at
+          is-main-source: true

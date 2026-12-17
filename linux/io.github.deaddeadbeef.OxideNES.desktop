@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=OxideNES
+GenericName=NES Emulator
+Comment=Clean-room NES-compatible console and 1990s curved CRT television
+Exec=oxidenes %f
+TryExec=oxidenes
+Icon=io.github.deaddeadbeef.OxideNES
+Terminal=false
+Categories=Game;Emulator;
+MimeType=application/x-nes-rom;application/zip;
+Keywords=NES;Emulator;CRT;Retro;8-bit;
+StartupNotify=true
+StartupWMClass=OxideNES

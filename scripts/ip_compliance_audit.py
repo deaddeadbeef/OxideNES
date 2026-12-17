@@ -44,6 +44,7 @@ TEXT_SUFFIXES = {
     ".bat",
     ".cfg",
     ".css",
+    ".desktop",
     ".h",
     ".html",
     ".in",
@@ -58,10 +59,12 @@ TEXT_SUFFIXES = {
     ".py",
     ".rs",
     ".rtf",
+    ".sh",
     ".toml",
     ".txt",
     ".wxs",
     ".xml",
+    ".yaml",
     ".yml",
 }
 

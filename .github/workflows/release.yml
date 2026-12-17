@@ -159,7 +159,7 @@ jobs:
 
       - name: Install Linux dependencies
         if: matrix.os == 'ubuntu-latest'
-        run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev flatpak squashfs-tools desktop-file-utils appstream
 
       - name: Build release
         run: cargo build --release --target ${{ matrix.target }}
@@ -196,6 +196,33 @@ jobs:
       - name: Validate staged binary artifact
         run: python scripts/check_release_assets.py --asset-dir target/release-assets --expected-asset-name ${{ matrix.asset_name }}
 
+      - name: Build and smoke Linux packages (.AppImage, .deb, .flatpak, .tar.gz)
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/appimagetool-x86_64.AppImage" \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x "$RUNNER_TEMP/appimagetool-x86_64.AppImage"
+          python3 scripts/build_linux_packages.py \
+            --binary "target/${{ matrix.target }}/release/${{ matrix.artifact_name }}" \
+            --output-dir target/linux-packages \
+            --arch x86_64 \
+            --build-appimage \
+            --appimagetool "$RUNNER_TEMP/appimagetool-x86_64.AppImage" \
+            --build-flatpak \
+            --verify
+          python3 scripts/check_release_assets.py --asset-dir target/release-assets --expected-asset-name ${{ matrix.asset_name }} --installer-glob "target/linux-packages/*.deb"
+          python3 scripts/check_release_assets.py --asset-dir target/release-assets --expected-asset-name ${{ matrix.asset_name }} --installer-glob "target/linux-packages/*.AppImage"
+          python3 scripts/check_release_assets.py --asset-dir target/release-assets --expected-asset-name ${{ matrix.asset_name }} --installer-glob "target/linux-packages/*.flatpak"
+          sudo dpkg -i target/linux-packages/oxidenes_*_amd64.deb
+          /usr/bin/oxidenes --version
+          sudo dpkg -r oxidenes
+
+      - name: Generate Windows CRT icon for MSI
+        if: matrix.os == 'windows-latest'
+        run: python scripts/build_windows_packages.py --emit-ico target/wix-assets/oxidenes.ico --verify
+
       - name: Build Windows installer
         if: matrix.os == 'windows-latest'
         run: |
@@ -212,6 +239,14 @@ jobs:
         if: matrix.os == 'windows-latest'
         shell: pwsh
         run: .\scripts\smoke_windows_installer.ps1
+
+      - name: Build Windows portable archive, Scoop, and Winget manifests
+        if: matrix.os == 'windows-latest'
+        run: python scripts/build_windows_packages.py --binary "target/${{ matrix.target }}/release/${{ matrix.artifact_name }}" --msi-glob "target/wix/*.msi" --output-dir target/windows-packages --arch x64 --verify
+
+      - name: Validate Windows portable zip package
+        if: matrix.os == 'windows-latest'
+        run: python scripts/check_release_assets.py --asset-dir target/release-assets --expected-asset-name ${{ matrix.asset_name }} --installer-glob "target/windows-packages/*.zip" --wix-source wix/main.wxs
 
       - name: Build macOS app bundle and DMG
         if: matrix.os == 'macos-latest'
@@ -240,6 +275,31 @@ jobs:
           name: oxidenes-windows-installer
           path: target/wix/*.msi
 
+      - name: Upload Windows portable zip
+        if: matrix.os == 'windows-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: oxidenes-windows-packages
+          path: target/windows-packages/OxideNES-windows-x64.zip
+
+      - name: Upload Winget manifests
+        if: matrix.os == 'windows-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: oxidenes-winget-manifests
+          path: target/windows-packages/winget/**
+
+      - name: Upload Linux desktop packages
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: oxidenes-linux-packages
+          path: |
+            target/linux-packages/*.AppImage
+            target/linux-packages/*.deb
+            target/linux-packages/*.flatpak
+            target/linux-packages/*.tar.gz
+
       - name: Upload macOS bundle and DMG
         if: matrix.os == 'macos-latest'
         uses: actions/upload-artifact@v4
@@ -266,6 +326,8 @@ jobs:
             artifacts/oxidenes-linux-x64/*
             artifacts/oxidenes-macos-arm64/*
             artifacts/oxidenes-windows-installer/*
+            artifacts/oxidenes-windows-packages/*
+            artifacts/oxidenes-linux-packages/*
             artifacts/oxidenes-macos-installer/*
 
       - name: Notify Homebrew tap
@@ -282,4 +344,20 @@ jobs:
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${HOMEBREW_TAP_TOKEN}" \
             https://api.github.com/repos/deaddeadbeef/homebrew-tap/dispatches \
+            -d '{"event_type":"oxidenes-release","client_payload":{"tag":"'"${GITHUB_REF_NAME}"'"}}'
+
+      - name: Notify Scoop bucket
+        continue-on-error: true
+        env:
+          DISPATCH_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN || secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DISPATCH_TOKEN:-}" ]; then
+            echo "SCOOP_BUCKET_TOKEN/HOMEBREW_TAP_TOKEN not set; skipping dispatch (bucket hourly cron syncs automatically)."
+            exit 0
+          fi
+          curl -fsSL -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${DISPATCH_TOKEN}" \
+            https://api.github.com/repos/deaddeadbeef/scoop-bucket/dispatches \
             -d '{"event_type":"oxidenes-release","client_payload":{"tag":"'"${GITHUB_REF_NAME}"'"}}'

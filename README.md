@@ -11,6 +11,7 @@
 
 [![Release](https://img.shields.io/github/v/release/deaddeadbeef/OxideNES?style=flat-square&color=00b84f)](https://github.com/deaddeadbeef/OxideNES/releases/latest)
 [![Homebrew Tap](https://img.shields.io/badge/Homebrew-deaddeadbeef%2Ftap-f59e0b?style=flat-square)](https://github.com/deaddeadbeef/homebrew-tap)
+[![Scoop Bucket](https://img.shields.io/badge/Scoop-deaddeadbeef%2Fscoop--bucket-0ea5e9?style=flat-square)](https://github.com/deaddeadbeef/scoop-bucket)
 [![License: MIT](https://img.shields.io/badge/License-MIT-3b82f6?style=flat-square)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/Engine-Pure%20Rust-ea580c?style=flat-square)](Cargo.toml)
 
@@ -75,17 +76,35 @@ brew update && brew upgrade --cask oxidenes
 
 > **macOS First-Run Note:** Unsigned open-source builds installed from Homebrew cask remove quarantine automatically on cask install. If running a standalone `.dmg` directly, control-click `OxideNES.app` -> **Open** once.
 
-### Option B — Windows & Linux Binaries
+### Option B — Windows (`Scoop`, `.msi`, & Portable `.zip`)
 
-Grab the latest native installer or executable from [GitHub Releases](https://github.com/deaddeadbeef/OxideNES/releases/latest):
+Install in user space with no admin prompt and Start Menu integration via [`deaddeadbeef/scoop-bucket`](https://github.com/deaddeadbeef/scoop-bucket):
 
-| Platform | Package | Highlights |
+```powershell
+scoop bucket add deaddeadbeef https://github.com/deaddeadbeef/scoop-bucket
+scoop install oxidenes
+```
+
+Upgrade any time:
+
+```powershell
+scoop update && scoop update oxidenes
+```
+
+Prefer a traditional installer or portable folder? Grab `oxidenes-<version>-x86_64.msi` (Desktop + Start Menu shortcuts, CRT icon, `.nes` association) or `OxideNES-windows-x64.zip` from [GitHub Releases](https://github.com/deaddeadbeef/OxideNES/releases/latest).
+
+### Option C — Linux & Steam Deck (`.AppImage`, `.flatpak`, `.deb`, `.tar.gz`, Homebrew)
+
+Every release ships desktop-ready packages with full icon, launcher, and `.nes` MIME registration on [GitHub Releases](https://github.com/deaddeadbeef/OxideNES/releases/latest):
+
+| Channel | Command / File | Highlights |
 | :--- | :--- | :--- |
-| **macOS** (Apple Silicon & Intel) | `OxideNES-macos-*.dmg` / Homebrew Cask | Native `.app` bundle, Emulation menu shortcuts, CoreAudio output |
-| **Linux** (x86_64) | `oxidenes-linux-x64` | Single static-linked executable, ALSA/PulseAudio + gamepad auto-detect |
-| **Windows** (x86_64) | `oxidenes-windows-x64.msi` | Standard MSI installer with Start Menu shortcut |
+| **AppImage** (Universal / SteamOS) | `chmod +x OxideNES-linux-x86_64.AppImage && ./OxideNES-linux-x86_64.AppImage` | Single portable executable for Ubuntu, Fedora, Arch, and Steam Deck |
+| **Flatpak** (Steam Deck / Sandboxed) | `flatpak install --user OxideNES-linux-x86_64.flatpak` | Sandboxed desktop app (`io.github.deaddeadbeef.OxideNES`) for GUI stores & Steam Deck |
+| **Debian / Ubuntu / Mint / Pop!_OS** | `sudo apt install ./oxidenes_<ver>_amd64.deb` | Native system install with desktop entry, AppStream metadata & `.nes` association |
+| **Portable Tarball / Linuxbrew** | `OxideNES-linux-x86_64.tar.gz` or `brew install --cask deaddeadbeef/tap/oxidenes` | Includes `./install-desktop.sh` (`~/.local`) or standalone `oxidenes-linux-x64` CLI binary |
 
-### Option C — Build From Source
+### Option D — Build From Source
 
 ```bash
 git clone https://github.com/deaddeadbeef/OxideNES.git

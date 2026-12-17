@@ -27,17 +27,32 @@ brew uninstall --cask oxidenes
 brew uninstall --cask --zap oxidenes
 ```
 
+### Windows Scoop Bucket (Recommended on Windows)
+
+Install cleanly into user space with automatic Start Menu shortcuts and upgrades via [`deaddeadbeef/scoop-bucket`](https://github.com/deaddeadbeef/scoop-bucket):
+
+```powershell
+scoop bucket add deaddeadbeef https://github.com/deaddeadbeef/scoop-bucket
+scoop install oxidenes
+```
+
+To upgrade later:
+
+```powershell
+scoop update && scoop update oxidenes
+```
+
 ### Pre-built Releases
 
-Download the latest release from the GitHub Releases page. Current release artifact names are:
+Grab the latest release from the GitHub Releases page. Current release artifact names are:
 
-| Platform | Artifact |
+| Platform | Artifacts |
 | --- | --- |
-| Windows x64 | `oxidenes-windows-x64.exe` and `oxidenes-windows-installer` (`.msi`) |
-| Linux x64 | `oxidenes-linux-x64` |
+| Windows x64 | `oxidenes-<version>-x86_64.msi` (Desktop + Start Menu shortcuts, CRT icon, `.nes` handler), `OxideNES-windows-x64.zip` (portable), and `oxidenes-windows-x64.exe` |
+| Linux x64 | `OxideNES-linux-x86_64.AppImage`, `oxidenes_<version>_amd64.deb`, `OxideNES-linux-x86_64.flatpak`, `OxideNES-linux-x86_64.tar.gz`, and standalone `oxidenes-linux-x64` |
 | macOS Apple Silicon | `OxideNES-macos-arm64.dmg`, `OxideNES-macos-arm64.app.zip`, and standalone `oxidenes-macos-arm64` |
 
-If macOS Gatekeeper warns on a manually downloaded `.dmg` from your browser, install via Homebrew above instead or run `xattr -dr com.apple.quarantine ~/Downloads/OxideNES-macos-arm64.dmg` once before mounting.
+If macOS Gatekeeper warns on a manually fetched `.dmg` from your browser, install via Homebrew above instead or run `xattr -dr com.apple.quarantine ~/Downloads/OxideNES-macos-arm64.dmg` once before mounting.
 
 ### Build From Source
 

@@ -76,8 +76,16 @@ def check_installer_glob(installer_glob: str) -> None:
         fail(f"installer glob matched no files: {installer_glob}")
 
     for installer in installers:
-        if installer.suffix.lower() not in {".msi", ".dmg"}:
-            fail(f"installer artifact is not an MSI or DMG: {installer}")
+        if installer.suffix.lower() not in {
+            ".msi",
+            ".dmg",
+            ".deb",
+            ".appimage",
+            ".flatpak",
+            ".zip",
+            ".gz",
+        }:
+            fail(f"unsupported installer/package artifact suffix: {installer}")
         if installer.stat().st_size == 0:
             fail(f"installer artifact is empty: {installer}")
         print(f"installer artifact OK: {installer}")
