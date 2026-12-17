@@ -135,10 +135,25 @@
                         Name='OxideNES'
                         Description='A cycle-accurate NES emulator with CRT simulation'
                         Target='[Bin]oxidenes.exe'
-                        WorkingDirectory='Bin' />
+                        WorkingDirectory='Bin'
+                        Icon='OxideNES.exe' />
                     <RemoveFolder Id='RemoveDesktopShortcut' Directory='DesktopFolder' On='uninstall' />
                     <RegistryValue Root='HKCU' Key='Software\OxideNES' Name='DesktopShortcut' Type='integer' Value='1' KeyPath='yes' />
                 </Component>
+            </Directory>
+            <Directory Id='ProgramMenuFolder'>
+                <Directory Id='ApplicationProgramsFolder' Name='OxideNES'>
+                    <Component Id='StartMenuShortcut' Guid='*'>
+                        <Shortcut Id='StartMenuShortcutLink'
+                            Name='OxideNES'
+                            Description='A cycle-accurate NES emulator with CRT simulation'
+                            Target='[Bin]oxidenes.exe'
+                            WorkingDirectory='Bin'
+                            Icon='OxideNES.exe' />
+                        <RemoveFolder Id='RemoveStartMenuFolder' Directory='ApplicationProgramsFolder' On='uninstall' />
+                        <RegistryValue Root='HKCU' Key='Software\OxideNES' Name='StartMenuShortcut' Type='integer' Value='1' KeyPath='yes' />
+                    </Component>
+                </Directory>
             </Directory>
         </Directory>
 
@@ -169,6 +184,15 @@
             </Feature>
 
             <Feature
+                Id='StartMenuShortcutFeature'
+                Title='Start Menu Shortcut'
+                Description='Add a shortcut to OxideNES in the Windows Start Menu.'
+                Level='1'
+                Absent='allow'>
+                <ComponentRef Id='StartMenuShortcut'/>
+            </Feature>
+
+            <Feature
                 Id='Environment'
                 Title='PATH Environment Variable'
                 Description='Add the install location of the [ProductName] executable to the PATH system environment variable. This allows the [ProductName] executable to be called from any location.'
@@ -180,15 +204,8 @@
 
         <SetProperty Id='ARPINSTALLLOCATION' Value='[APPLICATIONFOLDER]' After='CostFinalize'/>
 
-        
-        <!--
-          Uncomment the following `Icon` and `Property` tags to change the product icon.
-
-          The product icon is the graphic that appears in the Add/Remove
-          Programs control panel for the application.
-        -->
-        <!--<Icon Id='ProductICO' SourceFile='wix\Product.ico'/>-->
-        <!--<Property Id='ARPPRODUCTICON' Value='ProductICO' />-->
+        <Icon Id='OxideNES.exe' SourceFile='target\wix-assets\oxidenes.ico'/>
+        <Property Id='ARPPRODUCTICON' Value='OxideNES.exe' />
 
         <Property Id='ARPHELPLINK' Value='https://github.com/deaddeadbeef/OxideNES'/>
         

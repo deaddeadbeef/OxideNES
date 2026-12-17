@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.deaddeadbeef.OxideNES</id>
+  <name>OxideNES</name>
+  <summary>Cycle-accurate NES-compatible emulator with 1990s CRT simulation</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="io.github.deaddeadbeef">
+    <name>OxideNES Contributors</name>
+  </developer>
+  <description>
+    <p>
+      OxideNES is a clean-room NES-compatible console and 1990s curved-glass CRT television
+      cabinet built in Rust. It is designed for couch-first gamepad play, intuitive MetaOS
+      navigation, precision audio tuning, and instant save-state resume using legally owned
+      cartridge backups or homebrew .nes and .zip files.
+    </p>
+    <p>
+      Includes the built-in original OXIDE RUNNER platformer and hardware verification suite
+      alongside full controller, virtual keyboard, and CRT shader customization.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.deaddeadbeef.OxideNES.desktop</launchable>
+  <provides>
+    <binary>oxidenes</binary>
+    <mediatype>application/x-nes-rom</mediatype>
+  </provides>
+  <url type="homepage">https://github.com/deaddeadbeef/OxideNES</url>
+  <url type="bugtracker">https://github.com/deaddeadbeef/OxideNES/issues</url>
+  <content_rating type="oars-1.1" />
+  <screenshots>
+    <screenshot type="default">
+      <caption>Channel 03 Trinitron-class CRT gameplay and automatic overscan framing</caption>
+      <image>https://raw.githubusercontent.com/deaddeadbeef/OxideNES/main/docs/screenshots/01_crt_gameplay.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>MetaOS All Games shelf with 1980s virtual keyboard</caption>
+      <image>https://raw.githubusercontent.com/deaddeadbeef/OxideNES/main/docs/screenshots/02_metaos_vkb.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>In-game pause menu with quick actions and slot preview</caption>
+      <image>https://raw.githubusercontent.com/deaddeadbeef/OxideNES/main/docs/screenshots/03_pause_quick_actions.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>1990s lime-green TV OSD volume and CRT controls</caption>
+      <image>https://raw.githubusercontent.com/deaddeadbeef/OxideNES/main/docs/screenshots/04_90s_tv_osd.png</image>
+    </screenshot>
+  </screenshots>
+  <releases>
+    <release version="@VERSION@" date="@RELEASE_DATE@" />
+  </releases>
+</component>

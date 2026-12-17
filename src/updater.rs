@@ -126,7 +126,11 @@ fn select_asset_url_for_platform<'a>(urls: &[&'a str], target_os: &str) -> Optio
             .or_else(|| find_matching(|u| u.ends_with(".app.zip")))
             .or_else(|| find_matching(|u| u.contains("macos")))
             .or_else(|| urls.first().copied()),
-        "linux" => find_matching(|u| u.contains("linux")).or_else(|| urls.first().copied()),
+        "linux" => find_matching(|u| u.ends_with(".appimage"))
+            .or_else(|| find_matching(|u| u.ends_with(".deb")))
+            .or_else(|| find_matching(|u| u.ends_with(".flatpak")))
+            .or_else(|| find_matching(|u| u.contains("linux")))
+            .or_else(|| urls.first().copied()),
         _ => urls.first().copied(),
     }
 }
@@ -205,5 +209,22 @@ mod tests {
         let lin = Updater::parse_latest_release_for_platform(body, "0.3.52", "linux")
             .expect("linux update");
         assert!(lin.download_url.ends_with("oxidenes-linux-x64"));
+    }
+
+    #[test]
+    fn parse_latest_release_for_linux_prefers_appimage_over_bare_binary() {
+        let body = r#"{
+            "tag_name":"v0.4.0",
+            "body":"multi-package linux release",
+            "assets":[
+                {"browser_download_url":"https://github.com/deaddeadbeef/OxideNES/releases/download/v0.4.0/oxidenes-linux-x64"},
+                {"browser_download_url":"https://github.com/deaddeadbeef/OxideNES/releases/download/v0.4.0/oxidenes_0.4.0_amd64.deb"},
+                {"browser_download_url":"https://github.com/deaddeadbeef/OxideNES/releases/download/v0.4.0/OxideNES-linux-x86_64.AppImage"}
+            ]
+        }"#;
+
+        let lin = Updater::parse_latest_release_for_platform(body, "0.3.52", "linux")
+            .expect("linux update");
+        assert!(lin.download_url.ends_with("OxideNES-linux-x86_64.AppImage"));
     }
 }

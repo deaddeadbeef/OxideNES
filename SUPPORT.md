@@ -6,9 +6,9 @@ This project accepts public issue reports that can be discussed without uploadin
 
 | Platform | Status | Notes |
 | --- | --- | --- |
-| Windows x64 | Supported | CI builds `oxidenes.exe`; Windows installer work is tracked separately. |
-| Linux x64 | Supported | CI builds on Ubuntu. Users may need distro-specific audio, input, X11, Wayland, and cursor packages. |
-| macOS Apple Silicon | Supported | CI builds `aarch64-apple-darwin`. |
+| Windows x64 | Supported | CI builds `oxidenes-<ver>-x86_64.msi`, `OxideNES-windows-x64.zip` (`deaddeadbeef/scoop-bucket`), and `oxidenes-windows-x64.exe`. |
+| Linux x64 | Supported | CI builds `OxideNES-linux-x86_64.AppImage`, `oxidenes_<ver>_amd64.deb`, `OxideNES-linux-x86_64.flatpak`, `OxideNES-linux-x86_64.tar.gz`, and `oxidenes-linux-x64` (Homebrew Cask). |
+| macOS Apple Silicon | Supported | CI builds `aarch64-apple-darwin` (`.dmg`, `.app.zip`, and `deaddeadbeef/homebrew-tap`). |
 | macOS Intel | Best effort | Not currently published as a release artifact. |
 | Other targets | Best effort | Build reports are welcome, but they are not release-blocking. |
 

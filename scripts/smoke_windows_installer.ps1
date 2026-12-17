@@ -24,6 +24,10 @@ if ($installers.Count -ne 1) {
 
 $installer = $installers[0].FullName
 $installedExe = Join-Path $InstallRoot "bin\oxidenes.exe"
+$startMenuCandidates = @(
+    (Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\OxideNES\OxideNES.lnk"),
+    (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\OxideNES\OxideNES.lnk")
+)
 
 Write-Host "Installing $installer"
 Invoke-Msi @("/i", $installer, "/qn", "/norestart") "Install"
@@ -31,6 +35,13 @@ Invoke-Msi @("/i", $installer, "/qn", "/norestart") "Install"
 if (-not (Test-Path $installedExe)) {
     Fail "Installed executable was not found at $installedExe"
 }
+
+$installedShortcut = $startMenuCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $installedShortcut) {
+    Invoke-Msi @("/x", $installer, "/qn", "/norestart") "Uninstall"
+    Fail "Start Menu shortcut was not created in any expected location"
+}
+Write-Host "Verified Start Menu shortcut: $installedShortcut"
 
 Write-Host "Launching installed executable with --version"
 & $installedExe --version
@@ -46,6 +57,11 @@ Invoke-Msi @("/x", $installer, "/qn", "/norestart") "Uninstall"
 
 if (Test-Path $installedExe) {
     Fail "Installed executable still exists after uninstall: $installedExe"
+}
+foreach ($candidate in $startMenuCandidates) {
+    if (Test-Path $candidate) {
+        Fail "Start Menu shortcut still exists after uninstall: $candidate"
+    }
 }
 
 Write-Host "Windows installer smoke check passed"
