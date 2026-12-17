@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.3.62] - 2026-12-17
+
+### Added
+- **Windows Scoop Bucket & MSI Upgrade**: Launched the automated [`deaddeadbeef/scoop-bucket`](https://github.com/deaddeadbeef/scoop-bucket) channel (`scoop bucket add deaddeadbeef https://github.com/deaddeadbeef/scoop-bucket && scoop install oxidenes`), upgraded [wix/main.wxs](wix/main.wxs) with the procedural 1990s CRT `.ico` and a **Windows Start Menu shortcut**, and added portable `OxideNES-windows-x64.zip` + Winget v1.6 release manifests via [scripts/build_windows_packages.py](scripts/build_windows_packages.py).
+- **Linux & Steam Deck Desktop Packaging**: Added Freedesktop desktop entry, shared-MIME `.nes` definition, AppStream metainfo, and Flathub manifest under `linux/`, plus [scripts/build_linux_packages.py](scripts/build_linux_packages.py) producing `OxideNES-linux-x86_64.AppImage`, `oxidenes_0.3.62_amd64.deb`, `OxideNES-linux-x86_64.flatpak`, and `OxideNES-linux-x86_64.tar.gz` (with user-local `install-desktop.sh` / `uninstall-desktop.sh`).
+
+### Changed
+- **Updater & Release CI Pipeline**: Updated [src/updater.rs](src/updater.rs) to prefer Linux desktop packages (`.AppImage` / `.deb` / `.flatpak`), updated [README.md](README.md) / [docs/USER_GUIDE.md](docs/USER_GUIDE.md) / [SUPPORT.md](SUPPORT.md), and configured [release.yml](.github/workflows/release.yml) to publish all multi-platform installers and automatically sync both `deaddeadbeef/homebrew-tap` and `deaddeadbeef/scoop-bucket`.
+
 ## [0.3.61] - 2026-12-16
 
 ### Added
