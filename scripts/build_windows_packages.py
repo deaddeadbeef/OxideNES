@@ -101,7 +101,7 @@ def build_scoop_manifest(version: str, arch: str, zip_name: str, zip_sha256: str
         "version": version,
         "description": "Cycle-accurate NES-compatible emulator with 1990s CRT simulation",
         "homepage": "https://github.com/deaddeadbeef/OxideNES",
-        "license": "MIT",
+        "license": "GPL-3.0-or-later",
         "architecture": {
             "64bit": {
                 "url": f"https://github.com/deaddeadbeef/OxideNES/releases/download/v{version}/{zip_name}",
@@ -174,7 +174,7 @@ def emit_winget_manifests(winget_dir: Path, version: str, msi_path: Path) -> lis
         "PublisherSupportUrl: https://github.com/deaddeadbeef/OxideNES/issues\n"
         "PackageName: OxideNES\n"
         "PackageUrl: https://github.com/deaddeadbeef/OxideNES\n"
-        "License: MIT\n"
+        "License: GPL-3.0-or-later\n"
         "LicenseUrl: https://github.com/deaddeadbeef/OxideNES/blob/main/LICENSE\n"
         "ShortDescription: Clean-room NES-compatible console and 1990s curved CRT television.\n"
         "Description: >-\n"
@@ -237,6 +237,7 @@ def verify_windows_outputs(
 
     scoop = json.loads(scoop_path.read_text(encoding="utf-8"))
     assert scoop["version"] == version
+    assert scoop["license"] == "GPL-3.0-or-later"
     assert scoop["architecture"]["64bit"]["hash"] == sha256_file(zip_path)
     assert scoop["bin"] == "oxidenes.exe"
     assert scoop["shortcuts"] == [["oxidenes.exe", "OxideNES"]]

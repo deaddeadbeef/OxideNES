@@ -72,6 +72,7 @@ fn linux_packaging_script_assembles_verifies_deb_appdir_and_tarball() {
 
     let metainfo_text = fs::read_to_string(&metainfo).unwrap();
     assert!(metainfo_text.contains(&format!("version=\"{version}\"")));
+    assert!(metainfo_text.contains("<project_license>GPL-3.0-or-later</project_license>"));
     assert!(!metainfo_text.contains("@VERSION@"));
     assert!(fs::read(&deb_path).unwrap().starts_with(b"!<arch>\n"));
 
@@ -160,7 +161,14 @@ fn windows_packaging_script_assembles_verifies_ico_zip_scoop_and_winget() {
     let scoop_json: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&scoop_path).unwrap()).unwrap();
     assert_eq!(scoop_json["version"], version);
+    assert_eq!(scoop_json["license"], "GPL-3.0-or-later");
     assert_eq!(scoop_json["bin"], "oxidenes.exe");
+
+    let loc_text = fs::read_to_string(&winget_loc).unwrap();
+    assert!(loc_text.contains("License: GPL-3.0-or-later"));
+    assert!(fs::read_to_string("wix/License.rtf")
+        .unwrap()
+        .contains("GNU GENERAL PUBLIC LICENSE"));
 
     let inst_text = fs::read_to_string(&winget_inst).unwrap();
     assert!(inst_text.contains(&format!("PackageVersion: {version}")));
