@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.3.63] - 2026-12-20
+
+### Changed
+- **License Updated to GNU GPLv3 (`GPL-3.0-or-later`)**: Replaced [LICENSE](LICENSE) with the verbatim GNU General Public License v3.0 text and synchronized `Cargo.toml`, `wix/License.rtf`, AppStream/Flatpak metadata, Scoop (`deaddeadbeef/scoop-bucket`), Winget manifests, [README.md](README.md), and packaging tests. All runtime and transitive crate dependencies are permissive and GPLv3-compatible.
+
 ## [0.3.62] - 2026-12-17
 
 ### Added
