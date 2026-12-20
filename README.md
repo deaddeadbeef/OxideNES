@@ -12,7 +12,7 @@
 [![Release](https://img.shields.io/github/v/release/deaddeadbeef/OxideNES?style=flat-square&color=00b84f)](https://github.com/deaddeadbeef/OxideNES/releases/latest)
 [![Homebrew Tap](https://img.shields.io/badge/Homebrew-deaddeadbeef%2Ftap-f59e0b?style=flat-square)](https://github.com/deaddeadbeef/homebrew-tap)
 [![Scoop Bucket](https://img.shields.io/badge/Scoop-deaddeadbeef%2Fscoop--bucket-0ea5e9?style=flat-square)](https://github.com/deaddeadbeef/scoop-bucket)
-[![License: MIT](https://img.shields.io/badge/License-MIT-3b82f6?style=flat-square)](LICENSE)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-3b82f6?style=flat-square)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/Engine-Pure%20Rust-ea580c?style=flat-square)](Cargo.toml)
 
 **A clean-room NES-compatible console & 1990s curved-glass CRT television cabinet engineered in Rust.**  
@@ -221,4 +221,4 @@ Public issues and pull requests must never attach commercial ROM images, BIOS du
 - **Original Built-In Cartridges & Screenshots** — `OXIDE RUNNER` (`Mapper 4` multi-bank playable game & 8-subsystem hardware suite), Diagnostic ROM, and synthetic homebrew test suites generated cleanly from source.
 - **Hardware Reference** — [NESdev Wiki](https://www.nesdev.org/wiki/)
 - **Ecosystem Crates** — [minifb](https://crates.io/crates/minifb), [cpal](https://crates.io/crates/cpal), [gilrs](https://crates.io/crates/gilrs), [mlua](https://crates.io/crates/mlua), [serde](https://crates.io/crates/serde)
-- **License** — [MIT License](LICENSE)
+- **License** — [GNU General Public License v3.0 (GPL-3.0-or-later)](LICENSE)
