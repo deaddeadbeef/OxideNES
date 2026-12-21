@@ -26,6 +26,7 @@ pub mod romdb;
 pub mod scripting;
 pub mod state_io;
 pub mod test_game;
+pub mod three_d_demo;
 pub mod updater;
 pub mod virtual_keyboard;
 pub mod zip_rom;

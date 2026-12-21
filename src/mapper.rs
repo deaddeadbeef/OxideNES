@@ -455,6 +455,7 @@ impl MapperEnum {
 pub struct Mapper000 {
     prg_rom: Vec<u8>,
     chr_rom: Vec<u8>,
+    has_chr_ram: bool,
     prg_ram: Vec<u8>,
     mirroring: crate::cartridge::Mirroring,
     prg_banks: usize,
@@ -471,6 +472,7 @@ impl Mapper000 {
             } else {
                 chr_rom
             },
+            has_chr_ram,
             prg_ram: vec![0; 0x2000],
             mirroring,
             prg_banks,
@@ -508,8 +510,7 @@ impl Mapper for Mapper000 {
 
     #[inline]
     fn write_chr(&mut self, addr: u16, data: u8) {
-        // CHR RAM (when no CHR ROM on cart)
-        if self.chr_rom.len() == 0x2000 {
+        if self.has_chr_ram && addr < 0x2000 {
             self.chr_rom[addr as usize] = data;
         }
     }
@@ -534,12 +535,36 @@ impl Mapper for Mapper000 {
         let len = data.len().min(self.prg_ram.len());
         self.prg_ram[..len].copy_from_slice(&data[..len]);
     }
+
+    fn save_state_into(&self, data: &mut Vec<u8>) {
+        if self.has_chr_ram {
+            data.extend_from_slice(&self.chr_rom);
+        }
+    }
+
+    fn save_state(&self) -> Vec<u8> {
+        let mut data = Vec::with_capacity(if self.has_chr_ram {
+            self.chr_rom.len()
+        } else {
+            0
+        });
+        self.save_state_into(&mut data);
+        data
+    }
+
+    fn load_state(&mut self, data: &[u8]) {
+        let chr_len = self.chr_rom.len();
+        if self.has_chr_ram && data.len() >= chr_len {
+            self.chr_rom.copy_from_slice(&data[..chr_len]);
+        }
+    }
 }
 
 #[allow(dead_code)]
 pub struct Mapper004 {
     prg_rom: Vec<u8>,
     chr_rom: Vec<u8>,
+    has_chr_ram: bool,
     prg_ram: Vec<u8>,
 
     // Bank select
@@ -584,6 +609,7 @@ impl Mapper004 {
         let mut mapper = Mapper004 {
             prg_rom,
             chr_rom: chr_data,
+            has_chr_ram,
             prg_ram: vec![0; 0x2000],
             bank_select: 0,
             prg_bank_mode: false,
@@ -748,9 +774,12 @@ impl Mapper for Mapper004 {
 
     #[inline]
     fn write_chr(&mut self, addr: u16, data: u8) {
-        // Only write if CHR RAM
-        if addr < 0x2000 && self.chr_rom.len() <= 0x2000 {
-            self.chr_rom[addr as usize] = data;
+        if self.has_chr_ram && addr < 0x2000 {
+            let slot = (addr >> 10) as usize;
+            let offset = self.chr_offsets[slot] + (addr & 0x03FF) as usize;
+            if offset < self.chr_rom.len() {
+                self.chr_rom[offset] = data;
+            }
         }
     }
 
@@ -809,10 +838,18 @@ impl Mapper for Mapper004 {
         data.push(if self.irq_reload_flag { 1 } else { 0 });
         data.push(self.mirror_mode);
         data.extend_from_slice(&self.prg_ram);
+        if self.has_chr_ram {
+            data.extend_from_slice(&self.chr_rom);
+        }
     }
 
     fn save_state(&self) -> Vec<u8> {
-        let mut data = Vec::with_capacity(17 + self.prg_ram.len());
+        let chr_extra = if self.has_chr_ram {
+            self.chr_rom.len()
+        } else {
+            0
+        };
+        let mut data = Vec::with_capacity(17 + self.prg_ram.len() + chr_extra);
         self.save_state_into(&mut data);
         data
     }
@@ -835,6 +872,12 @@ impl Mapper for Mapper004 {
             if data.len() >= 17 + prg_ram_len {
                 self.prg_ram.copy_from_slice(&data[17..17 + prg_ram_len]);
             }
+            let chr_start = 17 + prg_ram_len;
+            let chr_len = self.chr_rom.len();
+            if self.has_chr_ram && data.len() >= chr_start + chr_len {
+                self.chr_rom
+                    .copy_from_slice(&data[chr_start..chr_start + chr_len]);
+            }
             self.refresh_bank_offsets();
         }
     }
@@ -843,6 +886,7 @@ impl Mapper for Mapper004 {
 pub struct Mapper002 {
     prg_rom: Vec<u8>,
     chr_rom: Vec<u8>,
+    has_chr_ram: bool,
     prg_ram: Vec<u8>,
     mirroring: crate::cartridge::Mirroring,
     prg_banks: usize,
@@ -860,6 +904,7 @@ impl Mapper002 {
             } else {
                 chr_rom
             },
+            has_chr_ram,
             prg_ram: vec![0; 0x2000],
             mirroring,
             prg_banks,
@@ -906,7 +951,9 @@ impl Mapper for Mapper002 {
 
     #[inline]
     fn write_chr(&mut self, addr: u16, data: u8) {
-        self.chr_rom[addr as usize] = data;
+        if self.has_chr_ram && addr < 0x2000 {
+            self.chr_rom[addr as usize] = data;
+        }
     }
 
     #[inline]
@@ -929,10 +976,20 @@ impl Mapper for Mapper002 {
 
     fn save_state_into(&self, data: &mut Vec<u8>) {
         data.push(self.bank_select);
+        if self.has_chr_ram {
+            data.extend_from_slice(&self.chr_rom);
+        }
     }
 
     fn save_state(&self) -> Vec<u8> {
-        vec![self.bank_select]
+        let chr_extra = if self.has_chr_ram {
+            self.chr_rom.len()
+        } else {
+            0
+        };
+        let mut data = Vec::with_capacity(1 + chr_extra);
+        self.save_state_into(&mut data);
+        data
     }
 
     fn load_state(&mut self, data: &[u8]) {
@@ -942,6 +999,10 @@ impl Mapper for Mapper002 {
             } else {
                 self.bank_select = 0;
             }
+            let chr_len = self.chr_rom.len();
+            if self.has_chr_ram && data.len() > chr_len {
+                self.chr_rom.copy_from_slice(&data[1..1 + chr_len]);
+            }
         }
     }
 }
@@ -950,6 +1011,7 @@ impl Mapper for Mapper002 {
 pub struct Mapper001 {
     prg_rom: Vec<u8>,
     chr_rom: Vec<u8>,
+    has_chr_ram: bool,
     prg_ram: Vec<u8>,
 
     shift_register: u8,
@@ -974,16 +1036,17 @@ impl Mapper001 {
         _mirroring: crate::cartridge::Mirroring,
     ) -> Self {
         let prg_banks = prg_rom.len() / 0x4000;
-        let chr_size = chr_rom.len();
         let has_chr_ram = chr_rom.is_empty();
-        let chr_banks = if has_chr_ram { 0 } else { chr_size / 0x1000 };
+        let chr_data = if has_chr_ram {
+            vec![0; 0x2000]
+        } else {
+            chr_rom
+        };
+        let chr_banks = chr_data.len() / 0x1000;
         let mut mapper = Mapper001 {
             prg_rom,
-            chr_rom: if has_chr_ram {
-                vec![0; 0x2000]
-            } else {
-                chr_rom
-            },
+            chr_rom: chr_data,
+            has_chr_ram,
             prg_ram: vec![0; 0x2000],
             shift_register: 0x10,
             write_count: 0,
@@ -1117,8 +1180,12 @@ impl Mapper for Mapper001 {
 
     #[inline]
     fn write_chr(&mut self, addr: u16, data: u8) {
-        if self.chr_banks == 0 {
-            self.chr_rom[addr as usize] = data;
+        if self.has_chr_ram && addr < 0x2000 {
+            let slot = ((addr >> 12) & 1) as usize;
+            let offset = self.chr_offsets[slot] + (addr & 0x0FFF) as usize;
+            if offset < self.chr_rom.len() {
+                self.chr_rom[offset] = data;
+            }
         }
     }
 
@@ -1155,17 +1222,20 @@ impl Mapper for Mapper001 {
             self.chr_bank_1,
             self.prg_bank,
         ]);
+        if self.has_chr_ram {
+            data.extend_from_slice(&self.chr_rom);
+        }
     }
 
     fn save_state(&self) -> Vec<u8> {
-        vec![
-            self.shift_register,
-            self.write_count,
-            self.control,
-            self.chr_bank_0,
-            self.chr_bank_1,
-            self.prg_bank,
-        ]
+        let chr_extra = if self.has_chr_ram {
+            self.chr_rom.len()
+        } else {
+            0
+        };
+        let mut data = Vec::with_capacity(6 + chr_extra);
+        self.save_state_into(&mut data);
+        data
     }
 
     fn load_state(&mut self, data: &[u8]) {
@@ -1176,6 +1246,10 @@ impl Mapper for Mapper001 {
             self.chr_bank_0 = data[3];
             self.chr_bank_1 = data[4];
             self.prg_bank = data[5];
+            let chr_len = self.chr_rom.len();
+            if self.has_chr_ram && data.len() >= 6 + chr_len {
+                self.chr_rom.copy_from_slice(&data[6..6 + chr_len]);
+            }
             self.refresh_bank_offsets();
         }
     }

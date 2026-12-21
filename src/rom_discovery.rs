@@ -9,6 +9,7 @@ use crate::rom_library::{
 };
 use crate::romdb::RomDatabase;
 use crate::test_game::is_builtin_test_game_path;
+use crate::three_d_demo::is_builtin_3d_demo_path;
 use crate::zip_rom::{
     extract_all_valid_zip_nes_roms, has_zip_magic, is_zip_path, list_zip_nes_members,
     read_zip_nes_rom, MAX_ZIP_ARCHIVE_BYTES,
@@ -291,7 +292,10 @@ fn effective_discovery_roots_with_options(
         .chain(config.recent_games.iter())
     {
         let trimmed = entry.trim();
-        if trimmed.is_empty() || is_builtin_test_game_path(trimmed) {
+        if trimmed.is_empty()
+            || is_builtin_test_game_path(trimmed)
+            || is_builtin_3d_demo_path(trimmed)
+        {
             continue;
         }
         let p = Path::new(trimmed);

@@ -369,7 +369,7 @@ fn headless_metaos_consolidates_and_unlinks_discovered_roms() {
     fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
 
     // Step 1: Launch MetaOS with auto-discovery enabled, open ROM Shelf,
-    // navigate down twice (0=OXIDE RUNNER, 1=alpha_brew, 2=zeta_brew), press DEL to unlink zeta_brew.
+    // navigate down three times (0=OXIDE 3D, 1=OXIDE RUNNER, 2=alpha_brew, 3=zeta_brew), press DEL to unlink zeta_brew.
     let out1 = Command::new(oxidenes_binary())
         .args([
             "--headless",
@@ -379,9 +379,9 @@ fn headless_metaos_consolidates_and_unlinks_discovered_roms() {
         .arg(&cfg_path)
         .args([
             "--frames",
-            "12",
+            "14",
             "--input-script",
-            "wait:1; tap:menu:down; tap:menu:enter; tap:menu:down; tap:menu:down; tap:menu:del; wait:2",
+            "wait:1; tap:menu:down; tap:menu:enter; tap:menu:down; tap:menu:down; tap:menu:down; tap:menu:del; wait:2",
             "--report-json",
         ])
         .arg(&report1)
@@ -410,7 +410,7 @@ fn headless_metaos_consolidates_and_unlinks_discovered_roms() {
         "alpha_brew link should still exist in vault"
     );
 
-    // Step 2: Re-open ROM Shelf, open CartridgeInspector on alpha_brew (row 1),
+    // Step 2: Re-open ROM Shelf, open CartridgeInspector on alpha_brew (row 2),
     // select Consolidate Copy (action index 2: StartFresh, ToggleFavorite, ConsolidateCopy).
     let out2 = Command::new(oxidenes_binary())
         .args([
@@ -421,9 +421,9 @@ fn headless_metaos_consolidates_and_unlinks_discovered_roms() {
         .arg(&cfg_path)
         .args([
             "--frames",
-            "14",
+            "16",
             "--input-script",
-            "wait:1; tap:menu:down; tap:menu:enter; tap:menu:down; tap:menu:right; tap:menu:down; tap:menu:down; tap:menu:enter; wait:2",
+            "wait:1; tap:menu:down; tap:menu:enter; tap:menu:down; tap:menu:down; tap:menu:right; tap:menu:down; tap:menu:down; tap:menu:enter; wait:2",
             "--report-json",
         ])
         .arg(&report2)
