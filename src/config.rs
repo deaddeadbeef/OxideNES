@@ -253,6 +253,25 @@ pub struct EmulatorConfig {
     pub controller_ab_default_applied: bool,
     #[serde(default)]
     pub tv_cabinet_theme: TvCabinetTheme,
+    /// When `--tv-theme` overrides the cabinet in memory, stores the persisted
+    /// theme so unrelated saves never overwrite disk until the user explicitly
+    /// changes the theme in UI.
+    #[serde(skip)]
+    pub unsaved_tv_theme_persisted: Option<TvCabinetTheme>,
+}
+
+impl EmulatorConfig {
+    pub fn apply_cli_tv_theme_override(&mut self, theme: TvCabinetTheme) {
+        if self.unsaved_tv_theme_persisted.is_none() {
+            self.unsaved_tv_theme_persisted = Some(self.tv_cabinet_theme);
+        }
+        self.tv_cabinet_theme = theme;
+    }
+
+    pub fn set_tv_cabinet_theme_persisted(&mut self, theme: TvCabinetTheme) {
+        self.tv_cabinet_theme = theme;
+        self.unsaved_tv_theme_persisted = None;
+    }
 }
 
 impl Default for KeyBindings {
@@ -339,6 +358,7 @@ impl Default for EmulatorConfig {
             tv_curved_default_applied: true,
             controller_ab_default_applied: true,
             tv_cabinet_theme: TvCabinetTheme::default(),
+            unsaved_tv_theme_persisted: None,
         }
     }
 }
@@ -457,7 +477,18 @@ pub fn save_config_to_path(cfg: &EmulatorConfig, path: &Path) {
     if let Some(dir) = path.parent() {
         let _ = fs::create_dir_all(dir);
     }
-    if let Ok(data) = serde_json::to_string_pretty(cfg) {
+    let persisted_copy;
+    let to_write = if let Some(persisted) = cfg.unsaved_tv_theme_persisted {
+        persisted_copy = EmulatorConfig {
+            tv_cabinet_theme: persisted,
+            unsaved_tv_theme_persisted: None,
+            ..cfg.clone()
+        };
+        &persisted_copy
+    } else {
+        cfg
+    };
+    if let Ok(data) = serde_json::to_string_pretty(to_write) {
         let _ = fs::write(path, data);
     }
 }
@@ -921,6 +952,47 @@ mod tests {
             let reloaded = load_config_from_path(&path);
             assert_eq!(reloaded.tv_cabinet_theme, theme);
         }
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cli_tv_theme_override_preserves_persisted_theme_until_user_changes_it() {
+        let path = temp_config_path("cli_tv_override");
+        let dir = path.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = EmulatorConfig {
+            tv_cabinet_theme: TvCabinetTheme::WalnutSilver1987,
+            audio_volume: 65,
+            ..EmulatorConfig::default()
+        };
+        save_config_to_path(&cfg, &path);
+
+        // Apply CLI override and save an unrelated setting (volume change).
+        cfg.apply_cli_tv_theme_override(TvCabinetTheme::Stereo91Wings);
+        assert_eq!(cfg.tv_cabinet_theme, TvCabinetTheme::Stereo91Wings);
+        cfg.audio_volume = 40;
+        save_config_to_path(&cfg, &path);
+
+        let after_unrelated = load_config_from_path(&path);
+        assert_eq!(after_unrelated.audio_volume, 40);
+        assert_eq!(
+            after_unrelated.tv_cabinet_theme,
+            TvCabinetTheme::WalnutSilver1987,
+            "unrelated save must keep persisted tv_cabinet_theme untouched"
+        );
+        assert_eq!(cfg.tv_cabinet_theme, TvCabinetTheme::Stereo91Wings);
+
+        // Explicit user TV theme change clears override and persists new theme.
+        cfg.set_tv_cabinet_theme_persisted(TvCabinetTheme::RosewoodBrass1988);
+        save_config_to_path(&cfg, &path);
+
+        let after_explicit = load_config_from_path(&path);
+        assert_eq!(
+            after_explicit.tv_cabinet_theme,
+            TvCabinetTheme::RosewoodBrass1988
+        );
 
         let _ = fs::remove_dir_all(dir);
     }

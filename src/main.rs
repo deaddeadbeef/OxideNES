@@ -1542,7 +1542,7 @@ struct CrtTableRefs<'a> {
 }
 
 const BEZEL_GLOW_ZONES: usize = 32;
-const UNIVERSAL_BEZEL_RASTER_RGB: [u16; 3] = [88, 96, 112];
+const UNIVERSAL_BEZEL_RASTER_RGB: [u16; 3] = [76, 86, 104];
 
 struct BezelGlowCell {
     dst_idx: u32,
@@ -1602,25 +1602,25 @@ fn build_bezel_glow_table() -> BezelGlowTable {
             // Universal CRT phosphor aura: subdued on matte rubber gasket, soft peak on funnel.
             let base_profile = if tube_d < 4.5 {
                 let gt = (tube_d - 1.0) / 3.5;
-                0.10 + 0.16 * gt
-            } else if tube_d < 10.5 {
-                let ramp = (tube_d - 4.5) / 6.0;
-                0.26 + 0.36 * ramp
+                0.08 + 0.14 * gt
+            } else if tube_d < 11.0 {
+                let ramp = (tube_d - 4.5) / 6.5;
+                0.22 + 0.34 * ramp
             } else {
-                let falloff = (1.0 - (tube_d - 10.5) / 19.0).clamp(0.0, 1.0);
-                0.62 * falloff * falloff
+                let falloff = (1.0 - (tube_d - 11.0) / 18.5).clamp(0.0, 1.0);
+                0.56 * falloff * falloff
             };
 
-            // Grazing-angle satin Fresnel reflection peaking along curved inner funnel (4.5..15px).
+            // Grazing-angle satin Fresnel reflection bathing curved inner bezel funnel (4.5..24px).
             let refl_profile = if tube_d < 4.5 {
                 let gt = (tube_d - 1.0) / 3.5;
-                0.14 + 0.24 * gt
-            } else if tube_d < 15.0 {
-                let mid = (tube_d - 4.5) / 10.5;
-                0.78 + 0.22 * (1.0 - (mid - 0.35).abs().min(1.0))
+                0.18 + 0.30 * gt
+            } else if tube_d < 18.0 {
+                let mid = (tube_d - 4.5) / 13.5;
+                0.86 + 0.14 * (1.0 - (mid - 0.38).abs().min(1.0))
             } else {
-                let falloff = (1.0 - (tube_d - 15.0) / 14.5).clamp(0.0, 1.0);
-                0.86 * falloff.powf(1.35)
+                let falloff = (1.0 - (tube_d - 18.0) / 11.5).clamp(0.0, 1.0);
+                0.92 * falloff.powf(1.2)
             };
 
             let rx = (win_x - gx * (tube_d * 1.15 + 2.0) - SCREEN_X as f32)
@@ -1643,18 +1643,25 @@ fn build_bezel_glow_table() -> BezelGlowTable {
         }
     }
 
-    // Precompute near-edge CRT samples (-54.0 <= tube_d <= -2.0, weighted 2x near tube edge).
+    // Precompute near-edge CRT samples (-96.0 <= tube_d <= -2.0) weighted toward tube edge
+    // so both full-bleed skies/ground and centered wireframes (OXIDE 3D) gently color the funnel.
     let mut zone_samples = Vec::new();
     for sy in (0..SCREEN_H).step_by(3) {
         let win_y = (SCREEN_Y + sy) as f32 + 0.5;
         for sx in (0..SCREEN_W).step_by(3) {
             let win_x = (SCREEN_X + sx) as f32 + 0.5;
             let tube_d = crt_tube_sdf_px(win_x, win_y);
-            if !(-54.0..=-2.0).contains(&tube_d) {
+            if !(-96.0..=-2.0).contains(&tube_d) {
                 continue;
             }
             let (zone, _, _) = bezel_zone_and_lerp(win_x, win_y);
-            let weight = if tube_d >= -20.0 { 2u8 } else { 1u8 };
+            let weight = if tube_d >= -24.0 {
+                3u8
+            } else if tube_d >= -54.0 {
+                2u8
+            } else {
+                1u8
+            };
             zone_samples.push(BezelZoneSample {
                 src_idx: (sy * SCREEN_W + sx) as u32,
                 zone,
@@ -1758,8 +1765,8 @@ fn apply_bezel_ambient_glow(
 
         // Soft-knee luminance compression preserves vivid sky-blue and warm-amber hues.
         let lum = (r * 77 + g * 150 + b * 29) >> 8;
-        if lum > 140 {
-            let compressed = 140 + (((lum - 140) * 96) >> 8);
+        if lum > 152 {
+            let compressed = 152 + (((lum - 152) * 108) >> 8);
             r = (r * compressed / lum).min(255);
             g = (g * compressed / lum).min(255);
             b = (b * compressed / lum).min(255);
@@ -1779,8 +1786,8 @@ fn apply_bezel_ambient_glow(
         }
     }
 
-    // 4. Composite 65% zone + 35% local mirrored 3-tap cross + universal raster aura.
-    let eff_i = ((glow_intensity.min(100) as u32) * 240) / 100;
+    // 4. Composite 65% zone + 35% local mirrored cross + universal raster aura with Fresnel boost.
+    let eff_i = ((glow_intensity.min(100) as u32) * 255) / 100;
     let screen_w = SCREEN_W;
     for cell in &table.cells {
         let s0 = state[cell.zone0 as usize];
@@ -1822,8 +1829,8 @@ fn apply_bezel_ambient_glow(
         let bg = (base >> 8) & 0xFF;
         let bb = base & 0xFF;
         let base_luma = (br * 77 + bg * 150 + bb * 29) >> 8;
-        // Subtle grain contrast modulation so satin pebble texture catches reflected light.
-        let grain_mod = (196 + ((base_luma * 96) >> 8)).min(288);
+        // Satin grain sheen modulation lets micro-textured bezel walls catch vivid specular color.
+        let grain_mod = (204 + ((base_luma * 108) >> 8)).min(312);
 
         let bw = (cell.base_weight as u32 * eff_i) >> 8;
         let rw = (cell.refl_weight as u32 * eff_i) >> 8;
@@ -1832,9 +1839,9 @@ fn apply_bezel_ambient_glow(
         let base_g = (UNIVERSAL_BEZEL_RASTER_RGB[1] as u32 * bw) >> 11;
         let base_b = (UNIVERSAL_BEZEL_RASTER_RGB[2] as u32 * bw) >> 11;
 
-        let refl_r = (((rr * rw) >> 10) * grain_mod) >> 8;
-        let refl_g = (((rg * rw) >> 10) * grain_mod) >> 8;
-        let refl_b = (((rb * rw) >> 10) * grain_mod) >> 8;
+        let refl_r = (((rr * rw) >> 9) * grain_mod) >> 8;
+        let refl_g = (((rg * rw) >> 9) * grain_mod) >> 8;
+        let refl_b = (((rb * rw) >> 9) * grain_mod) >> 8;
 
         let ar = (base_r + refl_r).min(255);
         let ag = (base_g + refl_g).min(255);
@@ -1940,6 +1947,25 @@ struct CabinetCompositor {
     osd_type: OsdType,
     osd_value: i32,
     osd_timer: u32,
+    overlay_message: Option<String>,
+    overlay_timer: u32,
+}
+
+fn draw_overlay_message_toast(composite_buffer: &mut [u32], msg: &str) {
+    let text_w = crt_hud_text_width(msg);
+    let ox = SCREEN_X + SCREEN_W.saturating_sub(text_w) / 2;
+    let oy = SCREEN_Y + 26;
+    for y in oy.saturating_sub(4)..=(oy + CRT_HUD_LINE_H + 3) {
+        for x in ox.saturating_sub(8)..=(ox + text_w + 8) {
+            if y < WINDOW_HEIGHT && x < WINDOW_WIDTH && hud_box_in_crt(x, y) {
+                let idx = y * WINDOW_WIDTH + x;
+                if idx < composite_buffer.len() {
+                    composite_buffer[idx] = 0x222222;
+                }
+            }
+        }
+    }
+    draw_crt_hud_text(composite_buffer, msg, ox, oy, 0x44FF44, 255);
 }
 
 impl CabinetCompositor {
@@ -2008,6 +2034,8 @@ impl CabinetCompositor {
             osd_type: OsdType::None,
             osd_value: 0,
             osd_timer: 0,
+            overlay_message: None,
+            overlay_timer: 0,
         }
     }
 
@@ -2174,6 +2202,15 @@ impl CabinetCompositor {
                 0
             },
         );
+        if self.overlay_timer > 0 {
+            self.overlay_timer -= 1;
+            if let Some(ref msg) = self.overlay_message {
+                draw_overlay_message_toast(&mut self.composite_buffer, msg);
+            }
+            if self.overlay_timer == 0 {
+                self.overlay_message = None;
+            }
+        }
         if self.osd_timer > 0 {
             render_90s_tv_osd(
                 &mut self.composite_buffer,
@@ -7520,11 +7557,12 @@ fn step_settings_input(
     if input.confirm || input.left || input.right {
         match *selected {
             SETTINGS_IDX_TV_STYLE => {
-                config.tv_cabinet_theme = if input.left {
+                let next_theme = if input.left {
                     config.tv_cabinet_theme.prev()
                 } else {
                     config.tv_cabinet_theme.next()
                 };
+                config.set_tv_cabinet_theme_persisted(next_theme);
                 persist_config_target(config, explicit_config_path, save_default_config);
                 *value_flash = 8;
                 sound = Some(PauseSoundEvent::Confirm);
@@ -9428,6 +9466,8 @@ fn step_pause_ui_interaction(
     current_rom_name: &str,
     current_rom_path: &str,
     saves_dir: &Path,
+    explicit_config_path: Option<&Path>,
+    save_default_config: bool,
 ) -> PauseUiStepResult {
     let mut result = PauseUiStepResult::default();
     let mut submenu = std::mem::replace(&mut ui.submenu, PauseSubMenu::None);
@@ -10220,7 +10260,7 @@ fn step_pause_ui_interaction(
                 if input.right {
                     config.audio_volume = (config.audio_volume + 1).min(100);
                 }
-                save_config(config);
+                persist_config_target(config, explicit_config_path, save_default_config);
                 result.sync_audio_volume = Some(config.audio_volume);
                 result.trigger_osd = Some((
                     OsdType::Volume {
@@ -10233,7 +10273,7 @@ fn step_pause_ui_interaction(
                 && (input.left || input.right)
             {
                 config.crt_enabled = !config.crt_enabled;
-                save_config(config);
+                persist_config_target(config, explicit_config_path, save_default_config);
                 result.sync_crt_enabled = Some(config.crt_enabled);
                 result.overlay_message = Some((
                     if config.crt_enabled {
@@ -10248,12 +10288,13 @@ fn step_pause_ui_interaction(
             } else if ui.pause_selected == PauseMainItem::TvCabinet as usize
                 && (input.left || input.right)
             {
-                config.tv_cabinet_theme = if input.left {
+                let next_theme = if input.left {
                     config.tv_cabinet_theme.prev()
                 } else {
                     config.tv_cabinet_theme.next()
                 };
-                save_config(config);
+                config.set_tv_cabinet_theme_persisted(next_theme);
+                persist_config_target(config, explicit_config_path, save_default_config);
                 result.sync_tv_cabinet_theme = Some(config.tv_cabinet_theme);
                 result.overlay_message =
                     Some((format!("TV: {}", config.tv_cabinet_theme.full_label()), 90));
@@ -10321,7 +10362,7 @@ fn step_pause_ui_interaction(
                     }
                     Some(PauseMainItem::QuickVolume) => {
                         config.audio_volume = if config.audio_volume > 0 { 0 } else { 75 };
-                        save_config(config);
+                        persist_config_target(config, explicit_config_path, save_default_config);
                         result.sync_audio_volume = Some(config.audio_volume);
                         result.trigger_osd = Some((
                             OsdType::Volume {
@@ -10335,7 +10376,7 @@ fn step_pause_ui_interaction(
                     }
                     Some(PauseMainItem::ToggleCrtFilter) => {
                         config.crt_enabled = !config.crt_enabled;
-                        save_config(config);
+                        persist_config_target(config, explicit_config_path, save_default_config);
                         result.sync_crt_enabled = Some(config.crt_enabled);
                         result.overlay_message = Some((
                             if config.crt_enabled {
@@ -10351,8 +10392,8 @@ fn step_pause_ui_interaction(
                         return result;
                     }
                     Some(PauseMainItem::TvCabinet) => {
-                        config.tv_cabinet_theme = config.tv_cabinet_theme.next();
-                        save_config(config);
+                        config.set_tv_cabinet_theme_persisted(config.tv_cabinet_theme.next());
+                        persist_config_target(config, explicit_config_path, save_default_config);
                         result.sync_tv_cabinet_theme = Some(config.tv_cabinet_theme);
                         result.overlay_message =
                             Some((format!("TV: {}", config.tv_cabinet_theme.full_label()), 90));
@@ -10371,7 +10412,11 @@ fn step_pause_ui_interaction(
                     Some(PauseMainItem::ToggleFavorite) => {
                         if !current_rom_path.is_empty() {
                             let added = toggle_favorite(config, current_rom_path);
-                            save_config(config);
+                            persist_config_target(
+                                config,
+                                explicit_config_path,
+                                save_default_config,
+                            );
                             refresh_valid_lists(config, favorites_valid, recents_valid);
                             if added {
                                 result.overlay_message =
@@ -11303,7 +11348,7 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
         config.crt_enabled = false;
     }
     if let Some(theme) = opts.tv_theme {
-        config.tv_cabinet_theme = theme;
+        config.apply_cli_tv_theme_override(theme);
     }
 
     let mut script_spec = String::new();
@@ -11601,6 +11646,9 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                             )
                             .is_ok()
                         {
+                            compositor.overlay_message =
+                                Some(format!("STATE {} SAVED", game_ui.current_save_slot));
+                            compositor.overlay_timer = 90;
                             game_ui.paused = false;
                             game_ui.submenu = PauseSubMenu::None;
                             game_ui.quick_overlay = false;
@@ -11622,6 +11670,11 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                             )
                             .is_ok()
                         {
+                            if let Some(slot) = game_ui.last_saved_slot {
+                                compositor.overlay_message =
+                                    Some(format!("LAST STATE {slot} LOADED"));
+                                compositor.overlay_timer = 90;
+                            }
                             game_ui.paused = false;
                             game_ui.submenu = PauseSubMenu::None;
                             game_ui.quick_overlay = false;
@@ -11693,6 +11746,8 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                                     &current_rom_name,
                                     &current_rom_path,
                                     &saves_dir,
+                                    config_save_path.as_deref(),
+                                    false,
                                 );
                                 if let Some(c) = step_res.sync_crt_enabled {
                                     crt_enabled = c;
@@ -11707,6 +11762,10 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                                     compositor.osd_type = kind;
                                     compositor.osd_value = val;
                                     compositor.osd_timer = 120;
+                                }
+                                if let Some((msg, frames)) = step_res.overlay_message {
+                                    compositor.overlay_message = Some(msg);
+                                    compositor.overlay_timer = frames;
                                 }
                                 if step_res.eject_to_metaos {
                                     let menu = eject_game_to_metaos(
@@ -12174,7 +12233,7 @@ fn main() {
         config.crt_enabled = false;
     }
     if let Some(theme) = cli_opts.tv_theme {
-        config.tv_cabinet_theme = theme;
+        config.apply_cli_tv_theme_override(theme);
     }
     let romdb = RomDatabase::new();
     let updater = Updater::new();
@@ -13694,8 +13753,8 @@ fn main() {
                             value_flash,
                             &input,
                             &mut config,
-                            None,
-                            true,
+                            cli_opts.config_path.as_deref().map(Path::new),
+                            cli_opts.config_path.is_none(),
                             &mut crt_enabled,
                             &mut barrel_distortion,
                             &mut audio_volume,
@@ -15845,6 +15904,8 @@ fn main() {
                                 &current_rom_name,
                                 &current_rom_path,
                                 &saves_dir,
+                                cli_opts.config_path.as_deref().map(Path::new),
+                                cli_opts.config_path.is_none(),
                             );
                             if step_res.clear_rewind {
                                 rewind_buffer.clear();
@@ -16417,7 +16478,8 @@ fn main() {
 
                         if window.is_key_pressed(Key::F1, KeyRepeat::No) {
                             if shift_held {
-                                config.tv_cabinet_theme = config.tv_cabinet_theme.next();
+                                config
+                                    .set_tv_cabinet_theme_persisted(config.tv_cabinet_theme.next());
                                 rebuild_tv_frame_bg(
                                     &mut tv_frame_bg,
                                     &mut composite_buffer,
@@ -17163,12 +17225,12 @@ fn main() {
                     // ── 7. VCR on-screen display: "<< REW" + backward timecode ──
                     if is_rewinding {
                         let fc = frame_counter as u64;
-                        let osd_x = SCREEN_X + SCREEN_W - 142;
-                        let osd_y = SCREEN_Y + SCREEN_H - 54;
-                        // Semi-transparent dark background box
+                        let osd_x = SCREEN_X + SCREEN_W - 156;
+                        let osd_y = SCREEN_Y + SCREEN_H - 60;
+                        // Semi-transparent dark background box clipped inside curved CRT glass
                         for y in osd_y.saturating_sub(4)..=(osd_y + 42) {
                             for x in osd_x.saturating_sub(8)..=(osd_x + 124) {
-                                if y < WINDOW_HEIGHT && x < WINDOW_WIDTH {
+                                if y < WINDOW_HEIGHT && x < WINDOW_WIDTH && hud_box_in_crt(x, y) {
                                     let idx = y * WINDOW_WIDTH + x;
                                     if idx < composite_buffer.len() {
                                         let p = composite_buffer[idx];
@@ -17217,18 +17279,22 @@ fn main() {
 
                     // Achievement notification toasts (top-right, gold background)
                     {
-                        let mut notify_y = SCREEN_Y + 46;
+                        let mut notify_y = achievement_toast_start_y(
+                            has_rewind_bar,
+                            overlay_level != PerfOverlayLevel::Off,
+                        );
                         for notif in achievement_engine.notifications.iter() {
                             if notif.frames_remaining == 0 {
                                 continue;
                             }
                             let text = &notif.cached_text;
                             let text_w = crt_hud_text_width(text);
-                            let nx = (SCREEN_X + SCREEN_W).saturating_sub(text_w + 18);
-                            // Gold background bar
+                            let nx = (SCREEN_X + SCREEN_W).saturating_sub(text_w + 26);
+                            // Gold background bar clipped inside curved CRT glass
                             for y in notify_y.saturating_sub(4)..=(notify_y + CRT_HUD_LINE_H + 3) {
                                 for x in nx.saturating_sub(8)..=(nx + text_w + 8) {
-                                    if y < WINDOW_HEIGHT && x < WINDOW_WIDTH {
+                                    if y < WINDOW_HEIGHT && x < WINDOW_WIDTH && hud_box_in_crt(x, y)
+                                    {
                                         let idx = y * WINDOW_WIDTH + x;
                                         if idx < composite_buffer.len() {
                                             composite_buffer[idx] = 0x886820;
@@ -17257,7 +17323,8 @@ fn main() {
                             let tw = crt_hud_text_width(rec_text);
                             for y in ry.saturating_sub(3)..=(ry + CRT_HUD_LINE_H + 2) {
                                 for x in rx.saturating_sub(5)..=(rx + tw + 5) {
-                                    if y < WINDOW_HEIGHT && x < WINDOW_WIDTH {
+                                    if y < WINDOW_HEIGHT && x < WINDOW_WIDTH && hud_box_in_crt(x, y)
+                                    {
                                         let idx = y * WINDOW_WIDTH + x;
                                         if idx < composite_buffer.len() {
                                             let p = composite_buffer[idx];
@@ -17285,7 +17352,8 @@ fn main() {
                             let tw = crt_hud_text_width(play_text);
                             for y in py.saturating_sub(3)..=(py + CRT_HUD_LINE_H + 2) {
                                 for x in px.saturating_sub(5)..=(px + tw + 5) {
-                                    if y < WINDOW_HEIGHT && x < WINDOW_WIDTH {
+                                    if y < WINDOW_HEIGHT && x < WINDOW_WIDTH && hud_box_in_crt(x, y)
+                                    {
                                         let idx = y * WINDOW_WIDTH + x;
                                         if idx < composite_buffer.len() {
                                             let p = composite_buffer[idx];
@@ -17322,7 +17390,7 @@ fn main() {
                         }
                         if !fps_display.is_empty() {
                             let fx = (SCREEN_X + SCREEN_W)
-                                .saturating_sub(crt_hud_text_width(&fps_display) + 16);
+                                .saturating_sub(crt_hud_text_width(&fps_display) + 26);
                             let fy = perf_basic_overlay_y(has_rewind_bar);
                             draw_crt_hud_text(
                                 &mut composite_buffer,
@@ -17360,7 +17428,7 @@ fn main() {
                         let tw = crt_hud_text_width(&cached_net_text);
                         for y in ny.saturating_sub(3)..=(ny + CRT_HUD_LINE_H + 2) {
                             for x in nx.saturating_sub(5)..=(nx + tw + 5) {
-                                if y < WINDOW_HEIGHT && x < WINDOW_WIDTH {
+                                if y < WINDOW_HEIGHT && x < WINDOW_WIDTH && hud_box_in_crt(x, y) {
                                     let idx = y * WINDOW_WIDTH + x;
                                     if idx < composite_buffer.len() {
                                         let p = composite_buffer[idx];
@@ -17584,20 +17652,7 @@ fn main() {
                     if overlay_timer > 0 {
                         overlay_timer -= 1;
                         if let Some(ref msg) = overlay_message {
-                            let text_w = crt_hud_text_width(msg);
-                            let ox = SCREEN_X + SCREEN_W.saturating_sub(text_w) / 2;
-                            let oy = SCREEN_Y + 26;
-                            for y in oy.saturating_sub(4)..=(oy + CRT_HUD_LINE_H + 3) {
-                                for x in ox.saturating_sub(8)..=(ox + text_w + 8) {
-                                    if y < WINDOW_HEIGHT && x < WINDOW_WIDTH {
-                                        let idx = y * WINDOW_WIDTH + x;
-                                        if idx < composite_buffer.len() {
-                                            composite_buffer[idx] = 0x222222;
-                                        }
-                                    }
-                                }
-                            }
-                            draw_crt_hud_text(&mut composite_buffer, msg, ox, oy, 0x44FF44, 255);
+                            draw_overlay_message_toast(&mut composite_buffer, msg);
                         }
                         if overlay_timer == 0 {
                             overlay_message = None;
@@ -18506,6 +18561,24 @@ fn perf_basic_overlay_y(has_rewind_bar: bool) -> usize {
 /// down one line when that transport HUD is visible.
 fn perf_detail_overlay_y(has_transport_hud: bool) -> usize {
     SCREEN_Y + if has_transport_hud { 58 } else { 34 }
+}
+
+/// Starting y-position for the top-right achievement toast stack.
+/// Shifts below the perf FPS line when both rewind and perf overlays are visible.
+fn achievement_toast_start_y(has_rewind_bar: bool, perf_visible: bool) -> usize {
+    SCREEN_Y
+        + if has_rewind_bar && perf_visible {
+            56
+        } else {
+            46
+        }
+}
+
+/// True when a window pixel falls inside the curved CRT glass aperture so HUD
+/// backing boxes never bleed into the inner bezel corners.
+#[inline]
+fn hud_box_in_crt(x: usize, y: usize) -> bool {
+    crt_tube_sdf_px(x as f32 + 0.5, y as f32 + 0.5) < 0.0
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -19972,6 +20045,8 @@ mod tests {
                 &rom_name,
                 &rom_path,
                 &root,
+                None,
+                false,
             );
             assert!(matches!(ui.submenu, PauseSubMenu::Tools { selected: 0 }));
 
@@ -19993,6 +20068,8 @@ mod tests {
                 &rom_name,
                 &rom_path,
                 &root,
+                None,
+                false,
             );
             assert!(matches!(ui.submenu, PauseSubMenu::Cheats { .. }));
 
@@ -20018,6 +20095,8 @@ mod tests {
                 &rom_name,
                 &rom_path,
                 &root,
+                None,
+                false,
             );
             assert!(matches!(ui.submenu, PauseSubMenu::Tools { .. }));
 
@@ -20039,6 +20118,8 @@ mod tests {
                 &rom_name,
                 &rom_path,
                 &root,
+                None,
+                false,
             );
             assert_eq!(ui.submenu, PauseSubMenu::None);
 
@@ -20066,6 +20147,8 @@ mod tests {
                 &rom_name,
                 &rom_path,
                 &root,
+                None,
+                false,
             );
             assert_eq!(ui.pause_selected, PauseMainItem::EjectCartridge as usize);
 
@@ -20087,6 +20170,8 @@ mod tests {
                 &rom_name,
                 &rom_path,
                 &root,
+                None,
+                false,
             );
             assert!(res.eject_to_metaos && res.save_sram_on_eject);
 
@@ -20323,6 +20408,8 @@ mod tests {
                 &rom_name,
                 &rom_path,
                 &root,
+                Some(&cfg_file),
+                false,
             );
             assert_eq!(cfg.audio_volume, 74);
             assert_eq!(res_up.sync_audio_volume, Some(74));
@@ -20349,6 +20436,8 @@ mod tests {
                 &rom_name,
                 &rom_path,
                 &root,
+                Some(&cfg_file),
+                false,
             );
             assert_eq!(cfg.audio_volume, 73);
             assert_eq!(res_dn.sync_audio_volume, Some(73));
@@ -20372,6 +20461,8 @@ mod tests {
                 &rom_name,
                 &rom_path,
                 &root,
+                Some(&cfg_file),
+                false,
             );
             assert!(!cfg.crt_enabled);
             assert_eq!(res_crt.sync_crt_enabled, Some(false));
@@ -21042,9 +21133,11 @@ mod tests {
             }
             assert_eq!(cfg.tv_cabinet_theme, TvCabinetTheme::AnthraciteVisor1992);
 
-            // PauseMainItem::TvCabinet cycles forward/back and returns sync_tv_cabinet_theme.
+            // PauseMainItem::TvCabinet cycles forward/back and persists strictly to explicit config path.
             let root = ui_temp_dir("pause-tv-theme");
             fs::create_dir_all(&root).unwrap();
+            let cfg_file = root.join("pause_config.json");
+            save_config_to_path(&cfg, &cfg_file);
             let mut ui = GameUiState::new();
             ui.paused = true;
             ui.pause_selected = PauseMainItem::TvCabinet as usize;
@@ -21077,11 +21170,18 @@ mod tests {
                 &rom_name,
                 &rom_path,
                 &root,
+                Some(&cfg_file),
+                false,
             );
             assert_eq!(cfg.tv_cabinet_theme, TvCabinetTheme::Stereo91Wings);
             assert_eq!(
                 res_prev.sync_tv_cabinet_theme,
                 Some(TvCabinetTheme::Stereo91Wings)
+            );
+            assert_eq!(
+                load_config_from_path(&cfg_file).tv_cabinet_theme,
+                TvCabinetTheme::Stereo91Wings,
+                "pause menu must persist TvCabinet change to explicit --config path"
             );
             let res_next = step_pause_ui_interaction(
                 &mut ui,
@@ -21101,13 +21201,32 @@ mod tests {
                 &rom_name,
                 &rom_path,
                 &root,
+                Some(&cfg_file),
+                false,
             );
             assert_eq!(cfg.tv_cabinet_theme, TvCabinetTheme::AnthraciteVisor1992);
             assert_eq!(
                 res_next.sync_tv_cabinet_theme,
                 Some(TvCabinetTheme::AnthraciteVisor1992)
             );
+            assert_eq!(
+                load_config_from_path(&cfg_file).tv_cabinet_theme,
+                TvCabinetTheme::AnthraciteVisor1992
+            );
             assert!(ui.paused);
+
+            // R3 HUD layout checks: toast #0 clears perf FPS line during rewind, corners clip to tube SDF.
+            let fps_bottom = perf_basic_overlay_y(true) + CRT_HUD_LINE_H + 2;
+            let toast_top = achievement_toast_start_y(true, true).saturating_sub(4);
+            assert!(
+                toast_top > fps_bottom,
+                "toast top ({toast_top}) must clear rewind FPS bottom ({fps_bottom})"
+            );
+            assert!(!hud_box_in_crt(SCREEN_X + 2, SCREEN_Y + 2));
+            assert!(hud_box_in_crt(
+                SCREEN_X + SCREEN_W / 2,
+                SCREEN_Y + SCREEN_H / 2
+            ));
 
             let _ = fs::remove_dir_all(root);
         }

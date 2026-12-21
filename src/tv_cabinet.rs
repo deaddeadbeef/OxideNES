@@ -896,6 +896,7 @@ enum EmblemPalette {
     SatinSilver,
     GoldChrome,
     GunmetalChrome,
+    DarkEtched,
 }
 
 fn draw_emblem_badge(
@@ -925,27 +926,32 @@ fn draw_emblem_badge(
         });
     }
 
-    // Crisp drop shadow offset 1px down-right
-    draw_retro_text_with(
-        frame,
-        text,
-        center_x as f32 + 1.5,
-        top_y as f32 + 1.2,
-        cap_h,
-        2.5,
-        2.6,
-        |_| (0x060709, 215),
-    );
+    let stroke = (cap_h * 0.165).clamp(1.85, 2.45);
+    let tracking = (cap_h * 0.175).clamp(2.0, 2.6);
 
-    // Metallic gradient letterforms
+    if !matches!(palette, EmblemPalette::DarkEtched) {
+        // Crisp drop shadow offset 1px down-right for metallic raised badges
+        draw_retro_text_with(
+            frame,
+            text,
+            center_x as f32 + 1.5,
+            top_y as f32 + 1.2,
+            cap_h,
+            stroke + 0.1,
+            tracking,
+            |_| (0x060709, 215),
+        );
+    }
+
+    // Metallic gradient or crisp dark anodized-etched letterforms
     draw_retro_text_with(
         frame,
         text,
         center_x as f32 + 0.5,
         top_y as f32,
         cap_h,
-        2.4,
-        2.6,
+        stroke,
+        tracking,
         |ny| {
             let c = match palette {
                 EmblemPalette::Chrome => {
@@ -982,6 +988,13 @@ fn draw_emblem_badge(
                         0x8E97A4
                     } else {
                         0xAEB7C4
+                    }
+                }
+                EmblemPalette::DarkEtched => {
+                    if ny < 0.5 {
+                        0x1C2027
+                    } else {
+                        0x2C323B
                     }
                 }
             };
@@ -1374,22 +1387,8 @@ fn draw_panel_button(frame: &mut [u32], rect: PixelRect, style: ButtonStyle) {
                 } else {
                     0
                 };
-                let glyph_bump = if (ly >= rect.h / 2 - 1 && ly <= rect.h / 2)
-                    && (lx + 10 >= rect.w / 2 && lx <= rect.w / 2 + 10)
-                {
-                    if (lx as i32 - rect.w as i32 / 2).abs() <= 4 {
-                        16
-                    } else {
-                        0
-                    }
-                } else {
-                    0
-                };
                 let grain = pebble_abs_delta(x, y, 0xB005, 1.8) as i32;
-                adjust_color(
-                    base,
-                    concave + top_hi + bot_sh + split_edge + glyph_bump + grain,
-                )
+                adjust_color(base, concave + top_hi + bot_sh + split_edge + grain)
             });
         }
         ButtonStyle::DualBevel { base } => {
@@ -2115,14 +2114,14 @@ fn decorate_2a_walnut_silver(frame: &mut [u32]) {
     draw_rca_jack(frame, 134, 799, 0xECEFF2, 0xC8CDD4);
     draw_rca_jack(frame, 180, 799, 0xC93232, 0xC8CDD4);
 
-    // Raised dark-chrome OXIDENES badge on silver fascia
+    // Dark anodized-etched OXIDENES badge on silver fascia
     draw_emblem_badge(
         frame,
         "OXIDENES",
         324,
         786,
         16.0,
-        EmblemPalette::GunmetalChrome,
+        EmblemPalette::DarkEtched,
         None,
     );
 
@@ -2233,26 +2232,26 @@ fn decorate_2b_rosewood_brass(frame: &mut [u32]) {
         }
     });
 
-    // Centered raised gold-chrome OXIDENES emblem
+    // Centered raised gold-chrome OXIDENES emblem with clean bezel clearance
     draw_emblem_badge(
         frame,
         "OXIDENES",
         WINDOW_WIDTH / 2,
-        782,
-        14.0,
+        784,
+        12.0,
         EmblemPalette::GoldChrome,
         None,
     );
 
     // Emerald jewel LED + ruby IR window
     draw_led_dome(frame, layout.led_center.0, layout.led_center.1, false);
-    draw_silkscreen_centered(frame, "IR", 336, 800, 0xDEC9A2);
+    draw_silkscreen_centered(frame, "IR", 336, 802, 0xDEC9A2);
     draw_ir_window(frame, PixelRect::new(314, 816, 44, 23), 3);
 
     // Gold-plated RCA jacks
-    draw_silkscreen_centered(frame, "VIDEO", 388, 800, 0xE6D4B2);
-    draw_silkscreen_centered(frame, "L", 434, 800, 0xE6D4B2);
-    draw_silkscreen_centered(frame, "R", 476, 800, 0xE6D4B2);
+    draw_silkscreen_centered(frame, "VIDEO", 388, 802, 0xE6D4B2);
+    draw_silkscreen_centered(frame, "L", 434, 802, 0xE6D4B2);
+    draw_silkscreen_centered(frame, "R", 476, 802, 0xE6D4B2);
     draw_rca_jack(frame, 388, 828, 0xE2B52B, 0xCFAF6A);
     draw_rca_jack(frame, 434, 828, 0xE8E6E0, 0xCFAF6A);
     draw_rca_jack(frame, 476, 828, 0xCC3535, 0xCFAF6A);
@@ -2266,7 +2265,7 @@ fn decorate_2b_rosewood_brass(frame: &mut [u32]) {
         (layout.ch_down, "CH -"),
         (layout.ch_up, "CH +"),
     ] {
-        draw_silkscreen_centered(frame, label, btn.cx(), 800, 0xE8D8B8);
+        draw_silkscreen_centered(frame, label, btn.cx(), 802, 0xE8D8B8);
         draw_panel_button(frame, btn, ButtonStyle::PianoKey { base: 0x625542 });
     }
 }
@@ -2388,6 +2387,23 @@ fn decorate_3a_stereo91_wings(frame: &mut [u32]) {
             is_left: false,
         },
     );
+    for (rect, sym) in [
+        (layout.vol_down, "-"),
+        (layout.vol_up, "+"),
+        (layout.ch_down, "-"),
+        (layout.ch_up, "+"),
+    ] {
+        draw_retro_text_with(
+            frame,
+            sym,
+            rect.cx() as f32 + 0.5,
+            rect.y as f32 + 5.0,
+            9.0,
+            1.5,
+            0.0,
+            |_| (0xCFD6E0, 235),
+        );
+    }
 
     // Emerald dome LED + curved ruby IR window
     draw_led_dome(frame, layout.led_center.0, layout.led_center.1, false);
