@@ -70,6 +70,9 @@ use oxidenes::state_io::StateReader;
 use oxidenes::test_game::{
     build_test_game_rom, is_builtin_test_game_path, TEST_GAME_TITLE, TEST_GAME_VIRTUAL_PATH,
 };
+use oxidenes::three_d_demo::{
+    build_3d_demo_rom, is_builtin_3d_demo_path, THREE_D_DEMO_TITLE, THREE_D_DEMO_VIRTUAL_PATH,
+};
 use oxidenes::updater::Updater;
 use oxidenes::virtual_keyboard::{
     font_glyph_8x8, VirtualKeyboardState, VkbInput, VkbMode, VkbOutcome,
@@ -3313,7 +3316,7 @@ fn render_rom_shelf(
                 draw_text_centered_8x8(fb, "CHECKING YOUR FOLDERS", 11, MENU_DARK_GRAY);
                 draw_text_centered_8x8(fb, "FOR .NES & .ZIP GAMES", 12, MENU_DARK_GRAY);
             } else {
-                draw_text_centered_8x8(fb, "ONLY OXIDE RUNNER SO FAR", 9, MENU_GOLD);
+                draw_text_centered_8x8(fb, "ONLY BUILT-IN GAMES SO FAR", 9, MENU_GOLD);
                 draw_text_centered_8x8(fb, "CLICK [FIND] OR PRESS F5", 11, MENU_DARK_GRAY);
                 draw_text_centered_8x8(fb, "TO ADD YOUR .NES & .ZIP", 12, MENU_LIGHT_BLUE);
                 draw_text_centered_8x8(fb, "OR DROP GAMES ON THE TV", 14, MENU_DARK_GRAY);
@@ -5423,6 +5426,8 @@ fn print_cli_help() {
     println!("    --diagnostic-rom             Boot the built-in diagnostic cartridge");
     println!("    --test-game                  Boot the built-in OXIDE RUNNER test cartridge");
     println!("    --export-test-rom <FILE>     Write the OXIDE RUNNER test cartridge .nes file");
+    println!("    --3d-demo                    Boot the built-in OXIDE 3D engine cartridge");
+    println!("    --export-3d-rom <FILE>       Write the OXIDE 3D engine cartridge .nes file");
     println!("    --frames <N>                 Number of frames to execute in headless mode (default: 60)");
     println!(
         "    --input-script <SPEC>        Inline input script (wait:N; tap:A; hold:N:B; S..E:ACT)"
@@ -5465,6 +5470,8 @@ struct ParsedCliArgs {
     diagnostic_rom: bool,
     test_game: bool,
     export_test_rom: Option<String>,
+    three_d_demo: bool,
+    export_3d_rom: Option<String>,
     frames: u32,
     input_script: Option<String>,
     input_script_file: Option<String>,
@@ -5508,6 +5515,8 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCliArgs, String> {
         diagnostic_rom: false,
         test_game: false,
         export_test_rom: None,
+        three_d_demo: false,
+        export_3d_rom: None,
         frames: 60,
         input_script: None,
         input_script_file: None,
@@ -5553,6 +5562,13 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCliArgs, String> {
             }
             "--export-test-rom" => {
                 parsed.export_test_rom = Some(take_cli_value(args, &mut i, arg)?.to_string());
+            }
+            "--3d-demo" => {
+                parsed.three_d_demo = true;
+                i += 1;
+            }
+            "--export-3d-rom" => {
+                parsed.export_3d_rom = Some(take_cli_value(args, &mut i, arg)?.to_string());
             }
             "--no-crt" => {
                 parsed.no_crt = true;
@@ -5642,10 +5658,12 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCliArgs, String> {
 
     let source_count = (parsed.diagnostic_rom as u8)
         + (parsed.test_game as u8)
+        + (parsed.three_d_demo as u8)
         + (parsed.rom_path.is_some() as u8);
     if source_count > 1 {
         return Err(
-            "specify at most one of --diagnostic-rom, --test-game, or <ROM_FILE>".to_string(),
+            "specify at most one of --diagnostic-rom, --test-game, --3d-demo, or <ROM_FILE>"
+                .to_string(),
         );
     }
 
@@ -10756,8 +10774,11 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
         Ok((bus, cpu, display, m_id, battery))
     }
 
-    let start_in_menu =
-        opts.headless_menu || (!opts.diagnostic_rom && !opts.test_game && opts.rom_path.is_none());
+    let start_in_menu = opts.headless_menu
+        || (!opts.diagnostic_rom
+            && !opts.test_game
+            && !opts.three_d_demo
+            && opts.rom_path.is_none());
     let mode_label = if start_in_menu { "metaos" } else { "game" }.to_string();
 
     if !start_in_menu {
@@ -10773,12 +10794,24 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                 oxidenes::test_game::build_test_game_rom(),
                 TEST_GAME_VIRTUAL_PATH.to_string(),
             )
+        } else if opts.three_d_demo {
+            (
+                THREE_D_DEMO_TITLE.to_string(),
+                build_3d_demo_rom(),
+                THREE_D_DEMO_VIRTUAL_PATH.to_string(),
+            )
         } else if let Some(ref rom_path) = opts.rom_path {
             if oxidenes::test_game::is_builtin_test_game_path(rom_path) {
                 (
                     oxidenes::test_game::TEST_GAME_TITLE.to_string(),
                     oxidenes::test_game::build_test_game_rom(),
                     TEST_GAME_VIRTUAL_PATH.to_string(),
+                )
+            } else if is_builtin_3d_demo_path(rom_path) {
+                (
+                    THREE_D_DEMO_TITLE.to_string(),
+                    build_3d_demo_rom(),
+                    THREE_D_DEMO_VIRTUAL_PATH.to_string(),
                 )
             } else {
                 let bytes = read_rom_bytes(Path::new(rom_path))
@@ -11094,6 +11127,8 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
         if let Some((mut path, resume_slot)) = pending_load_rom {
             let (label, bytes) = if is_builtin_test_game_path(&path) {
                 (TEST_GAME_TITLE.to_string(), build_test_game_rom())
+            } else if is_builtin_3d_demo_path(&path) {
+                (THREE_D_DEMO_TITLE.to_string(), build_3d_demo_rom())
             } else {
                 let bytes = match read_rom_bytes(Path::new(&path)) {
                     Ok(bytes) => bytes,
@@ -11151,6 +11186,8 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
             current_rom_name = display.clone();
             current_rom_path = if is_builtin_test_game_path(&path) {
                 TEST_GAME_VIRTUAL_PATH.to_string()
+            } else if is_builtin_3d_demo_path(&path) {
+                THREE_D_DEMO_VIRTUAL_PATH.to_string()
             } else {
                 path
             };
@@ -11452,6 +11489,38 @@ fn main() {
         }
         if !cli_opts.headless
             && !cli_opts.test_game
+            && !cli_opts.three_d_demo
+            && !cli_opts.diagnostic_rom
+            && cli_opts.rom_path.is_none()
+        {
+            std::process::exit(0);
+        }
+    }
+
+    if let Some(ref export_path) = cli_opts.export_3d_rom {
+        let out_path = Path::new(export_path);
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Err(err) = fs::create_dir_all(parent) {
+                eprintln!("failed to create directory '{}': {err}", parent.display());
+                std::process::exit(1);
+            }
+        }
+        let rom_bytes = build_3d_demo_rom();
+        if let Err(err) = fs::write(out_path, &rom_bytes) {
+            eprintln!("failed to write '{}': {err}", out_path.display());
+            std::process::exit(1);
+        }
+        if !cli_opts.quiet {
+            println!(
+                "Exported {} ROM ({} bytes) to {}",
+                THREE_D_DEMO_TITLE,
+                rom_bytes.len(),
+                out_path.display()
+            );
+        }
+        if !cli_opts.headless
+            && !cli_opts.test_game
+            && !cli_opts.three_d_demo
             && !cli_opts.diagnostic_rom
             && cli_opts.rom_path.is_none()
         {
@@ -11715,11 +11784,23 @@ fn main() {
             oxidenes::test_game::build_test_game_rom(),
             false,
         ))
+    } else if cli_opts.three_d_demo {
+        Some((
+            THREE_D_DEMO_VIRTUAL_PATH.to_string(),
+            build_3d_demo_rom(),
+            false,
+        ))
     } else if let Some(ref rom_path) = cli_opts.rom_path {
         if oxidenes::test_game::is_builtin_test_game_path(rom_path) {
             Some((
                 oxidenes::test_game::TEST_GAME_VIRTUAL_PATH.to_string(),
                 oxidenes::test_game::build_test_game_rom(),
+                false,
+            ))
+        } else if is_builtin_3d_demo_path(rom_path) {
+            Some((
+                THREE_D_DEMO_VIRTUAL_PATH.to_string(),
+                build_3d_demo_rom(),
                 false,
             ))
         } else {
@@ -11785,6 +11866,8 @@ fn main() {
                 let game_name = rom_title.unwrap_or_else(|| {
                     if oxidenes::test_game::is_builtin_test_game_path(&rom_path) {
                         oxidenes::test_game::TEST_GAME_TITLE.to_string()
+                    } else if is_builtin_3d_demo_path(&rom_path) {
+                        THREE_D_DEMO_TITLE.to_string()
                     } else {
                         Path::new(&rom_path)
                             .file_stem()
@@ -13859,6 +13942,8 @@ fn main() {
                     }) => {
                         let loaded_bytes = if is_builtin_test_game_path(&path_str) {
                             Ok(build_test_game_rom())
+                        } else if is_builtin_3d_demo_path(&path_str) {
+                            Ok(build_3d_demo_rom())
                         } else {
                             match read_rom_bytes(Path::new(&path_str)) {
                                 Ok(bytes) => Ok(bytes),
@@ -13991,6 +14076,8 @@ fn main() {
                                         let game_name = rom_title.unwrap_or_else(|| {
                                             if is_builtin_test_game_path(&path_str) {
                                                 TEST_GAME_TITLE.to_string()
+                                            } else if is_builtin_3d_demo_path(&path_str) {
+                                                THREE_D_DEMO_TITLE.to_string()
                                             } else {
                                                 Path::new(&path_str)
                                                     .file_stem()

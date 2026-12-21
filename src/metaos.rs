@@ -19,6 +19,10 @@ use crate::test_game::{
     build_test_game_rom, is_builtin_test_game_path, TEST_GAME_FILE_STEM, TEST_GAME_TITLE,
     TEST_GAME_VIRTUAL_PATH,
 };
+use crate::three_d_demo::{
+    build_3d_demo_rom, is_builtin_3d_demo_path, THREE_D_DEMO_FILE_STEM, THREE_D_DEMO_TITLE,
+    THREE_D_DEMO_VIRTUAL_PATH,
+};
 use crate::zip_rom::is_zip_path;
 
 pub const MAX_SHELF_SCAN_DEPTH: usize = 4;
@@ -149,7 +153,7 @@ fn is_zip_rom_reference(path: &Path) -> bool {
 }
 
 pub fn classify_rom_provenance(rom_path: &str, library_dir: &Path) -> RomProvenance {
-    if is_builtin_test_game_path(rom_path) {
+    if is_builtin_test_game_path(rom_path) || is_builtin_3d_demo_path(rom_path) {
         return RomProvenance::Builtin;
     }
     let p = Path::new(rom_path);
@@ -164,7 +168,7 @@ pub fn classify_rom_provenance(rom_path: &str, library_dir: &Path) -> RomProvena
 }
 
 pub fn is_valid_rom_reference(path: &str) -> bool {
-    if is_builtin_test_game_path(path) {
+    if is_builtin_test_game_path(path) || is_builtin_3d_demo_path(path) {
         return true;
     }
     let p = Path::new(path);
@@ -177,6 +181,8 @@ pub fn is_valid_rom_reference(path: &str) -> bool {
 pub fn rom_save_stem(rom_path: &str) -> Option<String> {
     if is_builtin_test_game_path(rom_path) {
         Some(TEST_GAME_FILE_STEM.to_string())
+    } else if is_builtin_3d_demo_path(rom_path) {
+        Some(THREE_D_DEMO_FILE_STEM.to_string())
     } else {
         Path::new(rom_path)
             .file_name()
@@ -196,6 +202,8 @@ pub fn rom_save_stem(rom_path: &str) -> Option<String> {
 pub fn rom_display_label(rom_path: &str) -> String {
     if is_builtin_test_game_path(rom_path) {
         TEST_GAME_TITLE.to_string()
+    } else if is_builtin_3d_demo_path(rom_path) {
+        THREE_D_DEMO_TITLE.to_string()
     } else {
         let filename = Path::new(rom_path)
             .file_name()
@@ -293,6 +301,9 @@ fn canonical_dedup_key(path: &str) -> String {
     if is_builtin_test_game_path(path) {
         return TEST_GAME_VIRTUAL_PATH.to_string();
     }
+    if is_builtin_3d_demo_path(path) {
+        return THREE_D_DEMO_VIRTUAL_PATH.to_string();
+    }
     let p = Path::new(path);
     if let Some((target, zip_entry, broken)) = resolve_rom_link_spec(p) {
         if !broken && !target.as_os_str().is_empty() {
@@ -382,25 +393,46 @@ fn build_shelf_entry(
     if !seen_keys.insert(key.clone()) {
         return None;
     }
-    let is_builtin = is_builtin_test_game_path(&raw_path);
+    let is_builtin_test = is_builtin_test_game_path(&raw_path);
+    let is_builtin_3d = is_builtin_3d_demo_path(&raw_path);
+    let is_builtin = is_builtin_test || is_builtin_3d;
     let is_favorite = fav_keys.contains(&key)
-        || config
-            .favorite_games
-            .iter()
-            .any(|p| p == &raw_path || (is_builtin && is_builtin_test_game_path(p)));
+        || config.favorite_games.iter().any(|p| {
+            p == &raw_path
+                || (is_builtin_test && is_builtin_test_game_path(p))
+                || (is_builtin_3d && is_builtin_3d_demo_path(p))
+        });
     let is_recent = recent_keys.contains(&key)
-        || config
-            .recent_games
-            .iter()
-            .any(|p| p == &raw_path || (is_builtin && is_builtin_test_game_path(p)));
+        || config.recent_games.iter().any(|p| {
+            p == &raw_path
+                || (is_builtin_test && is_builtin_test_game_path(p))
+                || (is_builtin_3d && is_builtin_3d_demo_path(p))
+        });
     let existing_slots = discover_save_slots(saves_dir, &raw_path);
 
     if is_builtin {
-        let summary = parse_ines_header(&build_test_game_rom());
+        let (path, display_title, file_name, rom_bytes, default_chr_kb) = if is_builtin_3d {
+            (
+                THREE_D_DEMO_VIRTUAL_PATH.to_string(),
+                THREE_D_DEMO_TITLE.to_string(),
+                "OXIDE 3D [BUILT-IN]".to_string(),
+                build_3d_demo_rom(),
+                0,
+            )
+        } else {
+            (
+                TEST_GAME_VIRTUAL_PATH.to_string(),
+                TEST_GAME_TITLE.to_string(),
+                "OXIDE RUNNER [BUILT-IN]".to_string(),
+                build_test_game_rom(),
+                32,
+            )
+        };
+        let summary = parse_ines_header(&rom_bytes);
         return Some(ShelfEntry {
-            path: TEST_GAME_VIRTUAL_PATH.to_string(),
-            display_title: TEST_GAME_TITLE.to_string(),
-            file_name: "OXIDE RUNNER [BUILT-IN]".to_string(),
+            path,
+            display_title,
+            file_name,
             source_folder: String::new(),
             origin_path: String::new(),
             is_builtin: true,
@@ -413,7 +445,7 @@ fn build_shelf_entry(
             mapper: summary.as_ref().map(|s| s.mapper),
             mirroring: summary.as_ref().map(|s| s.mirroring.clone()),
             prg_kb: summary.as_ref().map_or(64, |s| s.prg_kb),
-            chr_kb: summary.as_ref().map_or(32, |s| s.chr_kb),
+            chr_kb: summary.as_ref().map_or(default_chr_kb, |s| s.chr_kb),
             has_battery: summary.as_ref().is_none_or(|s| s.has_battery),
         });
     }
@@ -631,7 +663,10 @@ pub fn scan_rom_shelf(
             .chain(config.recent_games.iter())
         {
             let trimmed = ext_ref.trim();
-            if trimmed.is_empty() || is_builtin_test_game_path(trimmed) {
+            if trimmed.is_empty()
+                || is_builtin_test_game_path(trimmed)
+                || is_builtin_3d_demo_path(trimmed)
+            {
                 continue;
             }
             let p = PathBuf::from(trimmed);
@@ -726,7 +761,10 @@ pub fn scan_rom_shelf(
         }
     }
 
-    let mut candidates: Vec<(String, bool)> = vec![(TEST_GAME_VIRTUAL_PATH.to_string(), false)];
+    let mut candidates: Vec<(String, bool)> = vec![
+        (TEST_GAME_VIRTUAL_PATH.to_string(), false),
+        (THREE_D_DEMO_VIRTUAL_PATH.to_string(), false),
+    ];
 
     // Prioritize central ROM vault (~/.nes-emulator/roms), including broken links so users can clean/heal them
     let mut linked_pack_zips = HashSet::new();
@@ -1247,13 +1285,17 @@ impl CartridgeInspectorInfo {
         romdb: &RomDatabase,
         saves_dir: &Path,
     ) -> Result<Self, String> {
-        let is_builtin = is_builtin_test_game_path(rom_path);
+        let is_builtin_test = is_builtin_test_game_path(rom_path);
+        let is_builtin_3d = is_builtin_3d_demo_path(rom_path);
+        let is_builtin = is_builtin_test || is_builtin_3d;
         let default_lib = default_rom_library_dir();
         let provenance = classify_rom_provenance(rom_path, &default_lib);
         let is_broken_link = matches!(provenance, RomProvenance::Symlink { broken: true, .. });
         let is_zip = !is_builtin && is_zip_rom_reference(Path::new(rom_path));
 
-        let file_name = if is_builtin {
+        let file_name = if is_builtin_3d {
+            "OXIDE 3D [BUILT-IN]".to_string()
+        } else if is_builtin_test {
             "OXIDE_RUNNER [BUILT-IN]".to_string()
         } else {
             Path::new(rom_path)
@@ -1264,7 +1306,8 @@ impl CartridgeInspectorInfo {
         let key = canonical_dedup_key(rom_path);
         let is_favorite = config.favorite_games.iter().any(|p| {
             p == rom_path
-                || (is_builtin && is_builtin_test_game_path(p))
+                || (is_builtin_test && is_builtin_test_game_path(p))
+                || (is_builtin_3d && is_builtin_3d_demo_path(p))
                 || canonical_dedup_key(p) == key
         });
         let existing_slots = discover_save_slots(saves_dir, rom_path);
@@ -1289,7 +1332,9 @@ impl CartridgeInspectorInfo {
             });
         }
 
-        let bytes = if is_builtin {
+        let bytes = if is_builtin_3d {
+            build_3d_demo_rom()
+        } else if is_builtin_test {
             build_test_game_rom()
         } else {
             read_rom_bytes(Path::new(rom_path))
@@ -1305,7 +1350,9 @@ impl CartridgeInspectorInfo {
             .then(|| romdb.lookup(crc32fast::hash(payload)))
             .flatten();
 
-        let display_title = if is_builtin {
+        let display_title = if is_builtin_3d {
+            THREE_D_DEMO_TITLE.to_string()
+        } else if is_builtin_test {
             TEST_GAME_TITLE.to_string()
         } else if let Some(entry) = db_entry {
             entry.title.to_uppercase()
@@ -1339,7 +1386,9 @@ impl CartridgeInspectorInfo {
         };
 
         Ok(Self {
-            path: if is_builtin {
+            path: if is_builtin_3d {
+                THREE_D_DEMO_VIRTUAL_PATH.to_string()
+            } else if is_builtin_test {
                 TEST_GAME_VIRTUAL_PATH.to_string()
             } else {
                 rom_path.to_string()

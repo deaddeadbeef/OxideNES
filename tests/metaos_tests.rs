@@ -1178,7 +1178,7 @@ fn dumb_kid_six_year_old_intuitive_navigation_and_tv_buttons_suite() {
 
     // A. 2-button SELECT + A only flow:
     //    Home(0: OXIDE RUNNER) -> SELECT -> Home(1: ALL GAMES) -> A ->
-    //    Shelf(0: OXIDE RUNNER) -> SELECT -> Shelf(1: galaxy_kid) -> A -> launches straight into game!
+    //    Shelf(0: OXIDE 3D) -> SELECT -> Shelf(1: OXIDE RUNNER) -> SELECT -> Shelf(2: galaxy_kid) -> A -> launches straight into game!
     let r_sel_play = root.join("sel_play.json");
     let out_a = Command::new(oxidenes_binary())
         .env("OXIDENES_SAVES_DIR", &saves_dir)
@@ -1188,9 +1188,9 @@ fn dumb_kid_six_year_old_intuitive_navigation_and_tv_buttons_suite() {
         .arg(&cfg_path)
         .args([
             "--frames",
-            "20",
+            "24",
             "--input-script",
-            "wait:2; tap:menu:select; tap:menu:a; wait:2; tap:menu:select; tap:menu:a; wait:4",
+            "wait:2; tap:menu:select; tap:menu:a; wait:2; tap:menu:select; tap:menu:select; tap:menu:a; wait:4",
             "--watch-ram",
             "0x0010",
             "--report-json",
@@ -1220,9 +1220,9 @@ fn dumb_kid_six_year_old_intuitive_navigation_and_tv_buttons_suite() {
         .arg(&cfg_path)
         .args([
             "--frames",
-            "26",
+            "28",
             "--input-script",
-            "wait:2; tap:menu:down; tap:menu:a; wait:2; tap:menu:select; tap:menu:left; tap:menu:vkb; tap:menu:vkb; tap:menu:a; wait:4",
+            "wait:2; tap:menu:down; tap:menu:a; wait:2; tap:menu:select; tap:menu:select; tap:menu:left; tap:menu:vkb; tap:menu:vkb; tap:menu:a; wait:4",
             "--watch-ram",
             "0x0010",
             "--report-json",
@@ -1252,9 +1252,9 @@ fn dumb_kid_six_year_old_intuitive_navigation_and_tv_buttons_suite() {
         .arg(&cfg_path)
         .args([
             "--frames",
-            "24",
+            "28",
             "--input-script",
-            "wait:1; tap:menu:select; tap:menu:a; wait:2; tap:menu:select; tap:menu:a; wait:4; tap:menu:quicksave; wait:1; tap:menu:pwr; wait:2",
+            "wait:1; tap:menu:select; tap:menu:a; wait:2; tap:menu:select; tap:menu:select; tap:menu:a; wait:4; tap:menu:quicksave; wait:1; tap:menu:pwr; wait:2",
             "--report-json",
         ])
         .arg(&r_create_save)
@@ -1275,9 +1275,9 @@ fn dumb_kid_six_year_old_intuitive_navigation_and_tv_buttons_suite() {
         .arg(&cfg_path)
         .args([
             "--frames",
-            "20",
+            "24",
             "--input-script",
-            "wait:1; tap:menu:down; tap:menu:a; wait:2; tap:menu:down; tap:menu:a; wait:2",
+            "wait:1; tap:menu:down; tap:menu:a; wait:2; tap:menu:down; tap:menu:down; tap:menu:a; wait:2",
             "--report-json",
         ])
         .arg(&r_resume_prompt)
@@ -1298,9 +1298,9 @@ fn dumb_kid_six_year_old_intuitive_navigation_and_tv_buttons_suite() {
         .arg(&cfg_path)
         .args([
             "--frames",
-            "24",
+            "28",
             "--input-script",
-            "wait:1; tap:menu:down; tap:menu:a; wait:2; tap:menu:down; tap:menu:a; wait:2; tap:menu:a; wait:3",
+            "wait:1; tap:menu:down; tap:menu:a; wait:2; tap:menu:down; tap:menu:down; tap:menu:a; wait:2; tap:menu:a; wait:3",
             "--watch-ram",
             "0x0010",
             "--report-json",
