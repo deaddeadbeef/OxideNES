@@ -1418,7 +1418,10 @@ fn dumb_kid_six_year_old_intuitive_navigation_and_tv_buttons_suite() {
         center_sum < 40,
         "expected dark CRT center after collapse in standby, got 0x{center_px:06X}"
     );
-    let red_led = spx[824 * 1092 + 529];
+    let (led_x, led_y) =
+        oxidenes::tv_cabinet::tv_cabinet_layout(oxidenes::config::TvCabinetTheme::CharcoalXbr1990)
+            .led_center;
+    let red_led = spx[led_y * 1092 + led_x];
     let (lr, lg, lb) = (
         (red_led >> 16) & 0xFF,
         (red_led >> 8) & 0xFF,
@@ -1426,7 +1429,7 @@ fn dumb_kid_six_year_old_intuitive_navigation_and_tv_buttons_suite() {
     );
     assert!(
         lr > lg + 80 && lr > lb + 80,
-        "expected ruby-red standby LED at (529,824), got 0x{red_led:06X}"
+        "expected ruby-red standby LED at ({led_x},{led_y}), got 0x{red_led:06X}"
     );
 
     write_test_config(&cfg_path, Some(&roms_dir));
@@ -1460,7 +1463,7 @@ fn dumb_kid_six_year_old_intuitive_navigation_and_tv_buttons_suite() {
         "waking from standby with A must consume wake press and keep Home open"
     );
     let (_, _, wpx) = decode_png_rgb(&fs::read(&wake_png).unwrap()).unwrap();
-    let green_led = wpx[824 * 1092 + 529];
+    let green_led = wpx[led_y * 1092 + led_x];
     let (wr, wg, _wb) = (
         (green_led >> 16) & 0xFF,
         (green_led >> 8) & 0xFF,
@@ -1468,7 +1471,7 @@ fn dumb_kid_six_year_old_intuitive_navigation_and_tv_buttons_suite() {
     );
     assert!(
         wg > wr + 60,
-        "expected green power LED restored on wake at (529,824), got 0x{green_led:06X}"
+        "expected green power LED restored on wake at ({led_x},{led_y}), got 0x{green_led:06X}"
     );
 
     let _ = fs::remove_dir_all(root);

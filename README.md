@@ -133,6 +133,7 @@ On first launch with zero external cartridges, **MetaOS** boots cleanly inside t
 |  Volume Down / Up (±1)    |  Shift + - / Shift + = |  TV Bezel VOL - / +    |
 |  Mute / Restore Audio     |  M                     |  Pause > VOL (Confirm) |
 |  CRT Shader On / Off      |  F1                    |  Pause > CRT: ON/OFF   |
+|  Cycle TV Cabinet Theme   |  Shift + F1            |  Pause / TV & Controls |
 |  Fast Forward / Rewind    |  Tab / Backspace       |  —                     |
 +---------------------------+------------------------+------------------------+
 ```
@@ -146,6 +147,8 @@ Every physical button along the bottom television grille is live and clickable:
 - **`AV`** — Toggles **In-Game Pause & Quick Actions** on and off during gameplay, or switches between **Home** and **All Games** in MetaOS.
 - **`VOL -` / `VOL +`** — Fine **1-unit** (`±1`) audio step per click, or hold to ramp smoothly with the lime-green 32-pipe OSD.
 - **`CH -` / `CH +`** — Cycles Save Slots `1..5` during gameplay or navigates menu cursors.
+
+Switch live between 6 procedural late-80s / early-90s cabinets (`1a` Charcoal XBR, `1b` Titanium Hi-Fi, `2a` Walnut & Silver, `2b` Rosewood & Brass, `3a` Stereo91 Wings, `3b` Anthracite Visor) via **TV & Controls**, the **Pause** menu, **`Shift+F1`**, or `--tv-theme <THEME>`.
 
 ### Gamepad Layouts (`Settings > Input`)
 
@@ -171,7 +174,7 @@ Every physical button along the bottom television grille is live and clickable:
 4. **1980s Full-Screen Virtual Keyboard**
    - Push **`Up`** onto the **`SEARCH:`** bar and press **`A`** (or press **`X`/`North`**, or click **`SEARCH:`**) in **All Games** or Game Genie entry to summon the CRT-styled virtual keyboard (`A-Z`, `0-9`, `SPC`, `RUB`, `CLR`, `QWE`/`ABC` layout toggle, and `END`) navigable solely by gamepad D-pad.
 5. **Clean-Room In-Game Pause Menu**
-   - Organized into a dedicated **Quick Actions** column (`Resume Game`, `Quick Save <N>`, `Load Last [N]`, `Screenshot`, `VOL ±1%`, `CRT On/Off`, `Reset Game`), side-by-side **Save-Slot Thumbnail Card**, **Tools & Extras** (Game Genie Cheats, LAN Netplay, Achievements, Lua Scripts, `.nrec`/FM2 Input Recording), **Controls & Shortcuts**, and gold **Eject Cartridge** back to MetaOS.
+   - Organized into a dedicated **Quick Actions** column (`Resume Game`, `Quick Save <N>`, `Load Last [N]`, `Screenshot`, `VOL ±1%`, `CRT On/Off`, `TV Theme`, `Reset Game`), side-by-side **Save-Slot Thumbnail Card**, **Tools & Extras** (Game Genie Cheats, LAN Netplay, Achievements, Lua Scripts, `.nrec`/FM2 Input Recording), **Controls & Shortcuts**, and gold **Eject Cartridge** back to MetaOS.
 
 ---
 
@@ -182,15 +185,15 @@ Every physical button along the bottom television grille is live and clickable:
 | **CPU** | Ricoh 2A03 / MOS 6502 clean-room core, official + documented unofficial opcodes, cycle-stepped DMA |
 | **PPU** | Cycle-accurate 2C02 renderer, NTSC & PAL timing, automatic left-8-pixel overscan blanking detection (`PPUMASK` clip framing with zero black left edge stripe) |
 | **Audio (APU)** | 5 hardware channels (`Pulse 1`, `Pulse 2`, `Triangle`, `Noise`, `DMC`), high-precision resampling clock sync, mute restore & `1%` granularity mixer |
-| **CRT Cabinet & Glow** | Curved 4:3 glass tube with subtle vignette, RGB aperture/slot mask, chromatic aberration, phosphor bloom, scene-normalized universal halation, and universal ambient bezel phosphor glow |
+| **CRT Cabinet & Glow** | 6 procedural late-80s/early-90s TV cabinets, curved 4:3 glass tube, RGB aperture/slot mask, chromatic aberration, phosphor bloom, universal halation, and 32-zone Fresnel bezel reflections |
 | **Mapper Support** | iNES 1.0 / NES 2.0: `NROM (0)`, `MMC1 (1)`, `UxROM (2)`, `CNROM (3)`, `MMC3 (4)` with scanline IRQ, `AxROM (7)`, `MMC2 (9)`, `Color Dreams (11)`, `GxROM (66)`, `Camerica (71)` |
 | **Extras & Tooling** | Live Rewind (~600-frame ring buffer), TCP Peer-to-Peer Netplay, Embedded Lua 5.4 Scripting (`mlua`), Hardware Diagnostic Cartridge, Headless CI Runner (`--headless`) |
 
 ### Headless & Scripting CLI
 
 ```bash
-# Run built-in OXIDE RUNNER headlessly and capture CRT cabinet output
-oxidenes --headless --test-game --frames 60 --render-mode cabinet --screenshot frame.png
+# Run built-in OXIDE RUNNER headlessly and capture CRT cabinet output (override theme with --tv-theme)
+oxidenes --headless --test-game --frames 60 --tv-theme 2a --render-mode cabinet --screenshot frame.png
 
 # Run built-in CPU/PPU/APU hardware self-test cartridge
 oxidenes --headless --diagnostic-rom --report-json report.json

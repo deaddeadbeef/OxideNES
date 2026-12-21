@@ -230,6 +230,7 @@ Desktop & gameplay shortcuts (Windows `Ctrl` and macOS `Cmd` / Menu Bar):
 | Ctrl+, / Cmd+, | Open Settings |
 | Ctrl+Q / Cmd+Q | Quit application (auto-saves SRAM) |
 | F1 | Toggle CRT filter |
+| Shift+F1 | Cycle TV cabinet theme (6 late-80s / early-90s procedural cabinets) |
 | F10 | Cycle performance overlay |
 | F11 / Alt+Enter / Ctrl+Cmd+F | Toggle fullscreen |
 | F12 | Toggle help overlay (press `Esc`, `Enter`, `F12`, P1 `B`/`J`, or click to close) |
@@ -284,7 +285,7 @@ oxidenes --clean-broken-links
 oxidenes --restore-dismissed-roms
 ```
 
-Useful options include `--test-game`, `--export-test-rom`, `--headless-menu`, `--input-script`, `--input-script-file`, `--screenshot-dir`, `--screenshot-frames`, `--screenshot-every`, `--watch-ram`, `--load-state-in`, `--save-state-out`, and `--sram-path`. Both interactive and `--headless` modes accept `.nes` symlinks and `.nes.link` pointers directly. Run `oxidenes --help` for the complete flag reference or read [TEST_GAME_CARTRIDGE.md](TEST_GAME_CARTRIDGE.md) for the built-in test cartridge guide.
+Useful options include `--tv-theme <1a|1b|2a|2b|3a|3b|slug>` (overrides the procedural TV cabinet theme in memory: `charcoal-xbr`, `titanium-hifi`, `walnut-silver`, `rosewood-brass`, `stereo91-wings`, or `anthracite-visor`), `--test-game`, `--export-test-rom`, `--headless-menu`, `--input-script`, `--input-script-file`, `--screenshot-dir`, `--screenshot-frames`, `--screenshot-every`, `--watch-ram`, `--load-state-in`, `--save-state-out`, and `--sram-path`. Both interactive and `--headless` modes accept `.nes` symlinks and `.nes.link` pointers directly. Run `oxidenes --help` for the complete flag reference or read [TEST_GAME_CARTRIDGE.md](TEST_GAME_CARTRIDGE.md) for the built-in test cartridge guide.
 
 Save-state and SRAM filenames are based on the canonical ROM file stem (resolving through vault symlinks so healing or moving a target preserves save slots).
 

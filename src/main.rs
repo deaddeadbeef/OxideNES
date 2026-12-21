@@ -20,7 +20,7 @@ use oxidenes::cartridge::Cartridge;
 use oxidenes::config::{
     add_recent_game, config_dir, is_favorite, load_config, load_config_from_path,
     promote_rom_reference, save_config, save_config_to_path, toggle_favorite, ControllerBindings,
-    ControllerLayoutPreset, EmulatorConfig, InputBindings,
+    ControllerLayoutPreset, EmulatorConfig, InputBindings, TvCabinetTheme,
 };
 use oxidenes::cpu::Cpu;
 use oxidenes::file_browser::FileBrowser;
@@ -73,25 +73,24 @@ use oxidenes::test_game::{
 use oxidenes::three_d_demo::{
     build_3d_demo_rom, is_builtin_3d_demo_path, THREE_D_DEMO_TITLE, THREE_D_DEMO_VIRTUAL_PATH,
 };
+#[cfg(test)]
+use oxidenes::tv_cabinet::tv_cabinet_layout;
+use oxidenes::tv_cabinet::{
+    apply_tv_panel_button_visual_state, build_tv_frame_for_theme, crt_tube_sdf_and_grad,
+    crt_tube_sdf_px, crt_tube_uv_with_bow, draw_standby_led, hit_test_tv_panel,
+    restore_tv_panel_led, rgb, TvPanelButton, TUBE_BOW_X, TUBE_BOW_Y, TUBE_RADIAL_BULGE,
+    WINDOW_HEIGHT, WINDOW_WIDTH,
+};
 use oxidenes::updater::Updater;
 use oxidenes::virtual_keyboard::{
     font_glyph_8x8, VirtualKeyboardState, VkbInput, VkbMode, VkbOutcome,
 };
 use oxidenes::zip_rom::is_zip_path;
 
-// Single source of truth for all screen/window dimensions
-const TV_WIDTH: usize = SCREEN_W + SCREEN_X * 2; // 1092
-const TV_HEIGHT: usize = 880;
-const WINDOW_WIDTH: usize = TV_WIDTH;
-const WINDOW_HEIGHT: usize = TV_HEIGHT;
 const SCREEN_CURVE_SHADE_MASK: u32 = 0xFFFF;
 const SCREEN_CURVE_COV_SHIFT: u32 = 16;
 const SCREEN_CURVE_CORNER_R: usize = 18;
 const DEFAULT_CURVATURE_STRENGTH: f32 = 28.0;
-const TUBE_BOW_X: f32 = 0.032; // ~14px horizontal convex bow at equator vs corners
-const TUBE_BOW_Y: f32 = 0.036; // ~12px vertical convex arch at center vs corners
-const TUBE_RADIAL_BULGE: f32 = 0.008;
-const TUBE_CORNER_R_UV: f32 = 0.064; // ~21.6px smooth 1990s CRT corner radius in curved UV space
 
 // Software UI palette: restrained enough for the cabinet, clear through the CRT pass.
 const MENU_BG: u32 = 0x091017;
@@ -1160,16 +1159,6 @@ enum MenuInputContext {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum TvPanelButton {
-    Power,
-    Av,
-    VolDown,
-    VolUp,
-    ChDown,
-    ChUp,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PauseMainItem {
     ResumeGame = 0,
     SaveState = 1,
@@ -1177,15 +1166,16 @@ enum PauseMainItem {
     SaveScreenshot = 3,
     QuickVolume = 4,
     ToggleCrtFilter = 5,
-    ResetGame = 6,
-    ToggleFavorite = 7,
-    ToolsAndExtras = 8,
-    ControlsAndShortcuts = 9,
-    EjectCartridge = 10,
+    TvCabinet = 6,
+    ResetGame = 7,
+    ToggleFavorite = 8,
+    ToolsAndExtras = 9,
+    ControlsAndShortcuts = 10,
+    EjectCartridge = 11,
 }
 
 impl PauseMainItem {
-    const COUNT: usize = 11;
+    const COUNT: usize = 12;
 
     fn from_index(idx: usize) -> Option<Self> {
         match idx {
@@ -1195,11 +1185,12 @@ impl PauseMainItem {
             3 => Some(Self::SaveScreenshot),
             4 => Some(Self::QuickVolume),
             5 => Some(Self::ToggleCrtFilter),
-            6 => Some(Self::ResetGame),
-            7 => Some(Self::ToggleFavorite),
-            8 => Some(Self::ToolsAndExtras),
-            9 => Some(Self::ControlsAndShortcuts),
-            10 => Some(Self::EjectCartridge),
+            6 => Some(Self::TvCabinet),
+            7 => Some(Self::ResetGame),
+            8 => Some(Self::ToggleFavorite),
+            9 => Some(Self::ToolsAndExtras),
+            10 => Some(Self::ControlsAndShortcuts),
+            11 => Some(Self::EjectCartridge),
             _ => None,
         }
     }
@@ -1275,6 +1266,7 @@ struct PauseUiStepResult {
     sound: Option<PauseSoundEvent>,
     overlay_message: Option<(String, u32)>,
     sync_crt_enabled: Option<bool>,
+    sync_tv_cabinet_theme: Option<TvCabinetTheme>,
     sync_audio_volume: Option<u32>,
     trigger_osd: Option<(OsdType, i32)>,
 }
@@ -1549,19 +1541,28 @@ struct CrtTableRefs<'a> {
     ghost_alpha_table: &'a mut Vec<u8>,
 }
 
-const BEZEL_GLOW_ZONES: usize = 16;
-const UNIVERSAL_BEZEL_RASTER_RGB: [u16; 3] = [118, 128, 146];
+const BEZEL_GLOW_ZONES: usize = 32;
+const UNIVERSAL_BEZEL_RASTER_RGB: [u16; 3] = [76, 86, 104];
 
 struct BezelGlowCell {
     dst_idx: u32,
+    mirror_src_idx: u32,
     zone0: u8,
     zone1: u8,
     lerp: u8,
+    base_weight: u8,
+    refl_weight: u8,
+}
+
+struct BezelZoneSample {
+    src_idx: u32,
+    zone: u8,
     weight: u8,
 }
 
 struct BezelGlowTable {
     cells: Vec<BezelGlowCell>,
+    zone_samples: Vec<BezelZoneSample>,
 }
 
 fn bezel_zone_and_lerp(win_x: f32, win_y: f32) -> (u8, u8, u8) {
@@ -1583,43 +1584,108 @@ fn bezel_zone_and_lerp(win_x: f32, win_y: f32) -> (u8, u8, u8) {
 }
 
 fn build_bezel_glow_table() -> BezelGlowTable {
-    let y_start = SCREEN_Y.saturating_sub(32);
-    let y_end = (SCREEN_Y + SCREEN_H + 32).min(WINDOW_HEIGHT);
-    let x_start = SCREEN_X.saturating_sub(32);
-    let x_end = (SCREEN_X + SCREEN_W + 32).min(WINDOW_WIDTH);
+    let y_start = SCREEN_Y.saturating_sub(34);
+    let y_end = (SCREEN_Y + SCREEN_H + 34).min(WINDOW_HEIGHT);
+    let x_start = SCREEN_X.saturating_sub(34);
+    let x_end = (SCREEN_X + SCREEN_W + 34).min(WINDOW_WIDTH);
     let mut cells = Vec::new();
 
     for y in y_start..y_end {
         let win_y = y as f32 + 0.5;
         for x in x_start..x_end {
             let win_x = x as f32 + 0.5;
-            let tube_d = crt_tube_sdf_px(win_x, win_y);
-            if !(1.2..27.2).contains(&tube_d) {
+            let (tube_d, gx, gy) = crt_tube_sdf_and_grad(win_x, win_y);
+            if !(1.0..29.5).contains(&tube_d) {
                 continue;
             }
-            let profile = if tube_d < 3.6 {
-                let gt = (tube_d - 1.2) / 2.4;
-                0.16 + 0.14 * gt
-            } else if tube_d < 5.2 {
-                let ramp = (tube_d - 3.6) / 1.6;
-                0.30 + 0.70 * ramp
+
+            // Universal CRT phosphor aura: subdued on matte rubber gasket, soft peak on funnel.
+            let base_profile = if tube_d < 4.5 {
+                let gt = (tube_d - 1.0) / 3.5;
+                0.08 + 0.14 * gt
+            } else if tube_d < 11.0 {
+                let ramp = (tube_d - 4.5) / 6.5;
+                0.22 + 0.34 * ramp
             } else {
-                let falloff = (1.0 - (tube_d - 5.2) / 22.0).clamp(0.0, 1.0);
-                falloff.powf(1.5)
+                let falloff = (1.0 - (tube_d - 11.0) / 18.5).clamp(0.0, 1.0);
+                0.56 * falloff * falloff
             };
-            let weight = (profile * 255.0).round().clamp(1.0, 255.0) as u8;
+
+            // Grazing-angle satin Fresnel reflection bathing curved inner bezel funnel (4.5..24px).
+            let refl_profile = if tube_d < 4.5 {
+                let gt = (tube_d - 1.0) / 3.5;
+                0.18 + 0.30 * gt
+            } else if tube_d < 18.0 {
+                let mid = (tube_d - 4.5) / 13.5;
+                0.86 + 0.14 * (1.0 - (mid - 0.38).abs().min(1.0))
+            } else {
+                let falloff = (1.0 - (tube_d - 18.0) / 11.5).clamp(0.0, 1.0);
+                0.92 * falloff.powf(1.2)
+            };
+
+            let rx = (win_x - gx * (tube_d * 1.15 + 2.0) - SCREEN_X as f32)
+                .round()
+                .clamp(2.0, (SCREEN_W - 3) as f32) as usize;
+            let ry = (win_y - gy * (tube_d * 1.15 + 2.0) - SCREEN_Y as f32)
+                .round()
+                .clamp(2.0, (SCREEN_H - 3) as f32) as usize;
             let (zone0, zone1, lerp) = bezel_zone_and_lerp(win_x, win_y);
+
             cells.push(BezelGlowCell {
                 dst_idx: (y * WINDOW_WIDTH + x) as u32,
+                mirror_src_idx: (ry * SCREEN_W + rx) as u32,
                 zone0,
                 zone1,
                 lerp,
+                base_weight: (base_profile * 255.0).round().clamp(1.0, 255.0) as u8,
+                refl_weight: (refl_profile * 255.0).round().clamp(1.0, 255.0) as u8,
+            });
+        }
+    }
+
+    // Precompute near-edge CRT samples (-96.0 <= tube_d <= -2.0) weighted toward tube edge
+    // so both full-bleed skies/ground and centered wireframes (OXIDE 3D) gently color the funnel.
+    let mut zone_samples = Vec::new();
+    for sy in (0..SCREEN_H).step_by(3) {
+        let win_y = (SCREEN_Y + sy) as f32 + 0.5;
+        for sx in (0..SCREEN_W).step_by(3) {
+            let win_x = (SCREEN_X + sx) as f32 + 0.5;
+            let tube_d = crt_tube_sdf_px(win_x, win_y);
+            if !(-96.0..=-2.0).contains(&tube_d) {
+                continue;
+            }
+            let (zone, _, _) = bezel_zone_and_lerp(win_x, win_y);
+            let weight = if tube_d >= -24.0 {
+                3u8
+            } else if tube_d >= -54.0 {
+                2u8
+            } else {
+                1u8
+            };
+            zone_samples.push(BezelZoneSample {
+                src_idx: (sy * SCREEN_W + sx) as u32,
+                zone,
                 weight,
             });
         }
     }
 
-    BezelGlowTable { cells }
+    BezelGlowTable {
+        cells,
+        zone_samples,
+    }
+}
+
+fn rebuild_tv_frame_bg(
+    tv_frame_bg: &mut Vec<u32>,
+    composite_buffer: &mut Vec<u32>,
+    bezel_glow_state: &mut [[u16; 3]; BEZEL_GLOW_ZONES],
+    theme: TvCabinetTheme,
+) {
+    build_tv_frame_for_theme(tv_frame_bg, theme);
+    composite_buffer.resize(tv_frame_bg.len(), 0);
+    composite_buffer.copy_from_slice(tv_frame_bg);
+    *bezel_glow_state = [[0u16; 3]; BEZEL_GLOW_ZONES];
 }
 
 fn apply_bezel_ambient_glow(
@@ -1643,47 +1709,149 @@ fn apply_bezel_ambient_glow(
         if had_prior {
             for cell in &table.cells {
                 let idx = cell.dst_idx as usize;
-                unsafe {
-                    *composite_buffer.get_unchecked_mut(idx) = *tv_frame_bg.get_unchecked(idx);
-                }
+                composite_buffer[idx] = tv_frame_bg[idx];
             }
             *state = [[0u16; 3]; BEZEL_GLOW_ZONES];
         }
         return;
     }
 
-    for zone in state.iter_mut() {
-        *zone = UNIVERSAL_BEZEL_RASTER_RGB;
+    // 1. Accumulate 32-zone RGB averages from near-edge CRT samples.
+    let mut sums = [[0u32; 3]; BEZEL_GLOW_ZONES];
+    let mut counts = [0u32; BEZEL_GLOW_ZONES];
+    for sample in &table.zone_samples {
+        let p = crt_buffer[sample.src_idx as usize];
+        let w = sample.weight as u32;
+        let z = sample.zone as usize;
+        sums[z][0] += ((p >> 16) & 0xFF) * w;
+        sums[z][1] += ((p >> 8) & 0xFF) * w;
+        sums[z][2] += (p & 0xFF) * w;
+        counts[z] += w;
     }
 
-    let eff_i = ((glow_intensity.min(100) as u32) * 230) / 100;
+    let mut raw_zones = [[0u32; 3]; BEZEL_GLOW_ZONES];
+    for z in 0..BEZEL_GLOW_ZONES {
+        let count = counts[z];
+        raw_zones[z][0] = sums[z][0].checked_div(count).unwrap_or(0);
+        raw_zones[z][1] = sums[z][1].checked_div(count).unwrap_or(0);
+        raw_zones[z][2] = sums[z][2].checked_div(count).unwrap_or(0);
+    }
+
+    // 2. Circular angular smoothing with [1, 3, 4, 3, 1] / 12 + soft-knee luminance compression.
+    let mut smooth_zones = [[0u16; 3]; BEZEL_GLOW_ZONES];
+    for z in 0..BEZEL_GLOW_ZONES {
+        let zm2 = (z + BEZEL_GLOW_ZONES - 2) % BEZEL_GLOW_ZONES;
+        let zm1 = (z + BEZEL_GLOW_ZONES - 1) % BEZEL_GLOW_ZONES;
+        let zp1 = (z + 1) % BEZEL_GLOW_ZONES;
+        let zp2 = (z + 2) % BEZEL_GLOW_ZONES;
+        let mut r = (raw_zones[zm2][0]
+            + raw_zones[zm1][0] * 3
+            + raw_zones[z][0] * 4
+            + raw_zones[zp1][0] * 3
+            + raw_zones[zp2][0])
+            / 12;
+        let mut g = (raw_zones[zm2][1]
+            + raw_zones[zm1][1] * 3
+            + raw_zones[z][1] * 4
+            + raw_zones[zp1][1] * 3
+            + raw_zones[zp2][1])
+            / 12;
+        let mut b = (raw_zones[zm2][2]
+            + raw_zones[zm1][2] * 3
+            + raw_zones[z][2] * 4
+            + raw_zones[zp1][2] * 3
+            + raw_zones[zp2][2])
+            / 12;
+
+        // Soft-knee luminance compression preserves vivid sky-blue and warm-amber hues.
+        let lum = (r * 77 + g * 150 + b * 29) >> 8;
+        if lum > 152 {
+            let compressed = 152 + (((lum - 152) * 108) >> 8);
+            r = (r * compressed / lum).min(255);
+            g = (g * compressed / lum).min(255);
+            b = (b * compressed / lum).min(255);
+        }
+        smooth_zones[z] = [r as u16, g as u16, b as u16];
+    }
+
+    // 3. Temporal smoothing (instant snap on first lit frame after zero/theme reset).
+    if !had_prior {
+        *state = smooth_zones;
+    } else {
+        for z in 0..BEZEL_GLOW_ZONES {
+            for c in 0..3 {
+                state[z][c] =
+                    ((state[z][c] as u32 * 3 + smooth_zones[z][c] as u32 + 2) >> 2) as u16;
+            }
+        }
+    }
+
+    // 4. Composite 65% zone + 35% local mirrored cross + universal raster aura with Fresnel boost.
+    let eff_i = ((glow_intensity.min(100) as u32) * 255) / 100;
+    let screen_w = SCREEN_W;
     for cell in &table.cells {
-        let s0 = unsafe { *state.get_unchecked(cell.zone0 as usize) };
-        let s1 = unsafe { *state.get_unchecked(cell.zone1 as usize) };
+        let s0 = state[cell.zone0 as usize];
+        let s1 = state[cell.zone1 as usize];
         let t = cell.lerp as u32;
         let inv_t = 255 - t;
         let zr = (s0[0] as u32 * inv_t + s1[0] as u32 * t) >> 8;
         let zg = (s0[1] as u32 * inv_t + s1[1] as u32 * t) >> 8;
         let zb = (s0[2] as u32 * inv_t + s1[2] as u32 * t) >> 8;
 
-        let w = (cell.weight as u32 * eff_i) >> 8;
+        // Safe 3-tap horizontal/vertical cross sample around mirror_src_idx (clamped to 2..dim-3).
+        let m = cell.mirror_src_idx as usize;
+        let pc = crt_buffer[m];
+        let pl = crt_buffer[m - 2];
+        let pr = crt_buffer[m + 2];
+        let pu = crt_buffer[m - screen_w * 2];
+        let pd = crt_buffer[m + screen_w * 2];
+        let lr = (((pc >> 16) & 0xFF) * 2
+            + ((pl >> 16) & 0xFF)
+            + ((pr >> 16) & 0xFF)
+            + ((pu >> 16) & 0xFF)
+            + ((pd >> 16) & 0xFF))
+            / 6;
+        let lg = (((pc >> 8) & 0xFF) * 2
+            + ((pl >> 8) & 0xFF)
+            + ((pr >> 8) & 0xFF)
+            + ((pu >> 8) & 0xFF)
+            + ((pd >> 8) & 0xFF))
+            / 6;
+        let lb = ((pc & 0xFF) * 2 + (pl & 0xFF) + (pr & 0xFF) + (pu & 0xFF) + (pd & 0xFF)) / 6;
+
+        let rr = (zr * 166 + lr * 90) >> 8;
+        let rg = (zg * 166 + lg * 90) >> 8;
+        let rb = (zb * 166 + lb * 90) >> 8;
+
         let idx = cell.dst_idx as usize;
-        let base = unsafe { *tv_frame_bg.get_unchecked(idx) };
+        let base = tv_frame_bg[idx];
         let br = (base >> 16) & 0xFF;
         let bg = (base >> 8) & 0xFF;
         let bb = base & 0xFF;
+        let base_luma = (br * 77 + bg * 150 + bb * 29) >> 8;
+        // Satin grain sheen modulation lets micro-textured bezel walls catch vivid specular color.
+        let grain_mod = (204 + ((base_luma * 108) >> 8)).min(312);
 
-        let ar = (zr * w) >> 10;
-        let ag = (zg * w) >> 10;
-        let ab = (zb * w) >> 10;
+        let bw = (cell.base_weight as u32 * eff_i) >> 8;
+        let rw = (cell.refl_weight as u32 * eff_i) >> 8;
+
+        let base_r = (UNIVERSAL_BEZEL_RASTER_RGB[0] as u32 * bw) >> 11;
+        let base_g = (UNIVERSAL_BEZEL_RASTER_RGB[1] as u32 * bw) >> 11;
+        let base_b = (UNIVERSAL_BEZEL_RASTER_RGB[2] as u32 * bw) >> 11;
+
+        let refl_r = (((rr * rw) >> 9) * grain_mod) >> 8;
+        let refl_g = (((rg * rw) >> 9) * grain_mod) >> 8;
+        let refl_b = (((rb * rw) >> 9) * grain_mod) >> 8;
+
+        let ar = (base_r + refl_r).min(255);
+        let ag = (base_g + refl_g).min(255);
+        let ab = (base_b + refl_b).min(255);
 
         let nr = (br + ((ar * (255 - br)) >> 8)).min(255);
         let ng = (bg + ((ag * (255 - bg)) >> 8)).min(255);
         let nb = (bb + ((ab * (255 - bb)) >> 8)).min(255);
 
-        unsafe {
-            *composite_buffer.get_unchecked_mut(idx) = (nr << 16) | (ng << 8) | nb;
-        }
+        composite_buffer[idx] = (nr << 16) | (ng << 8) | nb;
     }
 }
 
@@ -1760,6 +1928,7 @@ struct CabinetCompositor {
     composite_buffer: Vec<u32>,
     bezel_glow_table: BezelGlowTable,
     bezel_glow_state: [[u16; 3]; BEZEL_GLOW_ZONES],
+    tv_theme: TvCabinetTheme,
     standby_led_dirty: bool,
     vignette_table: Vec<u16>,
     sv_table: Vec<u8>,
@@ -1778,12 +1947,31 @@ struct CabinetCompositor {
     osd_type: OsdType,
     osd_value: i32,
     osd_timer: u32,
+    overlay_message: Option<String>,
+    overlay_timer: u32,
+}
+
+fn draw_overlay_message_toast(composite_buffer: &mut [u32], msg: &str) {
+    let text_w = crt_hud_text_width(msg);
+    let ox = SCREEN_X + SCREEN_W.saturating_sub(text_w) / 2;
+    let oy = SCREEN_Y + 26;
+    for y in oy.saturating_sub(4)..=(oy + CRT_HUD_LINE_H + 3) {
+        for x in ox.saturating_sub(8)..=(ox + text_w + 8) {
+            if y < WINDOW_HEIGHT && x < WINDOW_WIDTH && hud_box_in_crt(x, y) {
+                let idx = y * WINDOW_WIDTH + x;
+                if idx < composite_buffer.len() {
+                    composite_buffer[idx] = 0x222222;
+                }
+            }
+        }
+    }
+    draw_crt_hud_text(composite_buffer, msg, ox, oy, 0x44FF44, 255);
 }
 
 impl CabinetCompositor {
     fn new(config: &EmulatorConfig) -> Self {
         let mut tv_frame_bg = Vec::new();
-        build_tv_frame(&mut tv_frame_bg);
+        build_tv_frame_for_theme(&mut tv_frame_bg, config.tv_cabinet_theme);
         let composite_buffer = tv_frame_bg.clone();
         let bezel_glow_table = build_bezel_glow_table();
         let vignette_table =
@@ -1828,6 +2016,7 @@ impl CabinetCompositor {
             composite_buffer,
             bezel_glow_table,
             bezel_glow_state: [[0u16; 3]; BEZEL_GLOW_ZONES],
+            tv_theme: config.tv_cabinet_theme,
             standby_led_dirty: false,
             vignette_table,
             sv_table,
@@ -1845,7 +2034,20 @@ impl CabinetCompositor {
             osd_type: OsdType::None,
             osd_value: 0,
             osd_timer: 0,
+            overlay_message: None,
+            overlay_timer: 0,
         }
+    }
+
+    fn refresh_tv_cabinet(&mut self, theme: TvCabinetTheme) {
+        self.tv_theme = theme;
+        rebuild_tv_frame_bg(
+            &mut self.tv_frame_bg,
+            &mut self.composite_buffer,
+            &mut self.bezel_glow_state,
+            theme,
+        );
+        self.standby_led_dirty = false;
     }
 
     #[allow(dead_code)]
@@ -1958,8 +2160,11 @@ impl CabinetCompositor {
         is_menu: bool,
         crop_left_8: bool,
     ) {
+        if self.tv_theme != config.tv_cabinet_theme {
+            self.refresh_tv_cabinet(config.tv_cabinet_theme);
+        }
         if self.standby_led_dirty {
-            restore_tv_panel_led(&mut self.composite_buffer, &self.tv_frame_bg);
+            restore_tv_panel_led(&mut self.composite_buffer, &self.tv_frame_bg, self.tv_theme);
             self.standby_led_dirty = false;
         }
         self.render_crt(
@@ -1997,6 +2202,15 @@ impl CabinetCompositor {
                 0
             },
         );
+        if self.overlay_timer > 0 {
+            self.overlay_timer -= 1;
+            if let Some(ref msg) = self.overlay_message {
+                draw_overlay_message_toast(&mut self.composite_buffer, msg);
+            }
+            if self.overlay_timer == 0 {
+                self.overlay_message = None;
+            }
+        }
         if self.osd_timer > 0 {
             render_90s_tv_osd(
                 &mut self.composite_buffer,
@@ -2032,7 +2246,7 @@ impl CabinetCompositor {
             &mut self.bezel_glow_state,
             0,
         );
-        draw_standby_led(&mut self.composite_buffer, 529, 824);
+        draw_standby_led(&mut self.composite_buffer, &self.tv_frame_bg, self.tv_theme);
         self.standby_led_dirty = true;
     }
 }
@@ -2226,6 +2440,84 @@ fn apply_osd_scanlines(buf: &mut [u32], x0: usize, y0: usize, x1: usize, y1: usi
             }
         }
     }
+}
+
+const CRT_HUD_SCALE: usize = 2;
+const CRT_HUD_CHAR_ADVANCE: usize = 14;
+const CRT_HUD_LINE_H: usize = 16;
+
+fn crt_hud_text_width(text: &str) -> usize {
+    if text.is_empty() {
+        0
+    } else {
+        text.chars().count() * CRT_HUD_CHAR_ADVANCE + 2
+    }
+}
+
+fn draw_crt_hud_text(
+    buf: &mut [u32],
+    text: &str,
+    start_x: usize,
+    start_y: usize,
+    fg_color: u32,
+    alpha: u32,
+) {
+    const BLANK_COLOR: u32 = 0x020402;
+    let outline = 2usize;
+    let scale = CRT_HUD_SCALE;
+    let text_w = crt_hud_text_width(text);
+
+    // Pass 1: 2px phosphor character-blanking cutout
+    for (ci, ch) in text.chars().enumerate() {
+        let glyph = get_font_glyph(ch);
+        let gx0 = start_x + ci * CRT_HUD_CHAR_ADVANCE;
+        for (row, &bits) in glyph.iter().enumerate() {
+            if bits == 0 {
+                continue;
+            }
+            for col in 0..8usize {
+                if bits & (0x80 >> col) != 0 {
+                    let px = gx0 + col * scale;
+                    let py = start_y + row * scale;
+                    fill_osd_rect_alpha(
+                        buf,
+                        px.saturating_sub(outline),
+                        py.saturating_sub(outline),
+                        scale + outline * 2,
+                        scale + outline * 2,
+                        BLANK_COLOR,
+                        alpha,
+                    );
+                }
+            }
+        }
+    }
+
+    // Pass 2: crisp 1990s CRT phosphor foreground
+    for (ci, ch) in text.chars().enumerate() {
+        let glyph = get_font_glyph(ch);
+        let gx0 = start_x + ci * CRT_HUD_CHAR_ADVANCE;
+        for (row, &bits) in glyph.iter().enumerate() {
+            if bits == 0 {
+                continue;
+            }
+            for col in 0..8usize {
+                if bits & (0x80 >> col) != 0 {
+                    let px = gx0 + col * scale;
+                    let py = start_y + row * scale;
+                    fill_osd_rect_alpha(buf, px, py, scale, scale, fg_color, alpha);
+                }
+            }
+        }
+    }
+
+    apply_osd_scanlines(
+        buf,
+        start_x.saturating_sub(outline),
+        start_y.saturating_sub(outline),
+        (start_x + text_w + outline).min(WINDOW_WIDTH),
+        (start_y + CRT_HUD_LINE_H + outline).min(WINDOW_HEIGHT),
+    );
 }
 
 fn render_90s_tv_osd(buf: &mut [u32], osd_type: OsdType, osd_value: i32, osd_timer: &mut u32) {
@@ -2890,6 +3182,33 @@ mod cli_tests {
             .map(str::to_string)
             .collect();
         assert!(parse_cli_args(&conflict).is_err());
+
+        for (raw, expected) in [
+            ("1a", TvCabinetTheme::CharcoalXbr1990),
+            ("charcoal-xbr", TvCabinetTheme::CharcoalXbr1990),
+            ("1b", TvCabinetTheme::TitaniumHifi1991),
+            ("titanium-hifi", TvCabinetTheme::TitaniumHifi1991),
+            ("2a", TvCabinetTheme::WalnutSilver1987),
+            ("walnut-silver", TvCabinetTheme::WalnutSilver1987),
+            ("2b", TvCabinetTheme::RosewoodBrass1988),
+            ("rosewood-brass", TvCabinetTheme::RosewoodBrass1988),
+            ("3a", TvCabinetTheme::Stereo91Wings),
+            ("stereo91-wings", TvCabinetTheme::Stereo91Wings),
+            ("3b", TvCabinetTheme::AnthraciteVisor1992),
+            ("anthracite-visor", TvCabinetTheme::AnthraciteVisor1992),
+        ] {
+            let args: Vec<String> = ["oxidenes", "--tv-theme", raw]
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            let parsed = parse_cli_args(&args).expect("parse --tv-theme");
+            assert_eq!(parsed.tv_theme, Some(expected), "raw={raw}");
+        }
+        let bad_theme: Vec<String> = ["oxidenes", "--tv-theme", "neon-plasma"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert!(parse_cli_args(&bad_theme).is_err());
     }
 }
 
@@ -3614,6 +3933,13 @@ fn render_cartridge_inspector(
     draw_text_centered_8x8(fb, "B/ESC:BACK   Y/F:FAVORITE", 26, MENU_DARK_GRAY);
 }
 
+const SETTING_ROWS: [usize; 11] = [6, 8, 9, 11, 13, 15, 16, 18, 19, 21, 23];
+const SETTINGS_IDX_TV_STYLE: usize = 0;
+const SETTINGS_IDX_CRT_SETTINGS: usize = 6;
+const SETTINGS_IDX_INPUT: usize = 7;
+const SETTINGS_IDX_VAULT: usize = 9;
+const SETTINGS_IDX_BACK: usize = 10;
+
 fn render_settings(
     fb: &mut [u32],
     cfg: &EmulatorConfig,
@@ -3641,6 +3967,7 @@ fn render_settings(
     };
 
     let settings_items = [
+        format!("TV: <{}>", cfg.tv_cabinet_theme.short_menu_label()),
         format!("CRT FILTER: {}", if cfg.crt_enabled { "ON" } else { "OFF" }),
         format!(
             "BARREL DISTORTION: {}",
@@ -3661,9 +3988,8 @@ fn render_settings(
         "VAULT & SYNC >".to_string(),
         "BACK".to_string(),
     ];
-    let setting_rows = [6, 8, 10, 12, 14, 16, 18, 20, 22, 24];
 
-    for (i, (item, &row)) in settings_items.iter().zip(setting_rows.iter()).enumerate() {
+    for (i, (item, &row)) in settings_items.iter().zip(SETTING_ROWS.iter()).enumerate() {
         if i == selected {
             draw_menu_selection(fb, row, 28, 232);
         }
@@ -3679,9 +4005,9 @@ fn render_settings(
             draw_char_8x8(fb, '\x10', 3, row, MENU_WHITE);
         }
         draw_text_8x8(fb, item, 5, row, color);
-        if i == 2 {
+        if i == 3 {
             draw_90s_osd_meter_8x8(fb, 15, row, glass_intensity as i32, 0, 100, 10, is_flashing);
-        } else if i == 3 {
+        } else if i == 4 {
             draw_90s_osd_meter_8x8(fb, 15, row, audio_volume as i32, 0, 100, 10, is_flashing);
         }
     }
@@ -4438,41 +4764,6 @@ fn apply_vignette_strength_change(
 ) {
     *vignette_table = build_vignette_table_with_strength(new_strength);
     *sv_table = build_sv_table(vignette_table, scanline_intensity);
-}
-
-#[inline]
-fn crt_tube_uv_with_bow(nx: f32, ny: f32, bow_x: f32, bow_y: f32, radial: f32) -> (f32, f32) {
-    let r2 = nx * nx + ny * ny;
-    let denom = 1.0 + radial;
-    let u = nx * (1.0 + bow_x * ny * ny + radial * r2) / denom;
-    let v = ny * (1.0 + bow_y * nx * nx + radial * r2) / denom;
-    (u, v)
-}
-
-#[inline]
-fn crt_tube_sdf_px(win_x: f32, win_y: f32) -> f32 {
-    let hx = SCREEN_W as f32 * 0.5;
-    let hy = SCREEN_H as f32 * 0.5;
-    let nx = ((win_x - SCREEN_X as f32) / SCREEN_W as f32) * 2.0 - 1.0;
-    let ny = ((win_y - SCREEN_Y as f32) / SCREEN_H as f32) * 2.0 - 1.0;
-    let (u, v) = crt_tube_uv_with_bow(nx, ny, TUBE_BOW_X, TUBE_BOW_Y, TUBE_RADIAL_BULGE);
-    let px = u * hx;
-    let py = v * hy;
-    let r_px = TUBE_CORNER_R_UV * hy;
-    let qx = px.abs() - (hx - r_px);
-    let qy = py.abs() - (hy - r_px);
-    let out_dist = qx.max(0.0).hypot(qy.max(0.0));
-    let in_dist = qx.max(qy).min(0.0);
-    out_dist + in_dist - r_px
-}
-
-#[inline]
-fn crt_tube_sdf_and_grad(win_x: f32, win_y: f32) -> (f32, f32, f32) {
-    let d = crt_tube_sdf_px(win_x, win_y);
-    let dx = crt_tube_sdf_px(win_x + 0.5, win_y) - crt_tube_sdf_px(win_x - 0.5, win_y);
-    let dy = crt_tube_sdf_px(win_x, win_y + 0.5) - crt_tube_sdf_px(win_x, win_y - 0.5);
-    let len = (dx * dx + dy * dy).sqrt().max(1e-5);
-    (d, dx / len, dy / len)
 }
 
 fn build_distortion_table_with_curvature_x_range(
@@ -5259,27 +5550,6 @@ fn poll_menu_input(
     mi
 }
 
-fn hit_test_tv_panel(win_x: usize, win_y: usize) -> Option<TvPanelButton> {
-    if !(804..=836).contains(&win_y) {
-        return None;
-    }
-    if (484..=516).contains(&win_x) {
-        Some(TvPanelButton::Power)
-    } else if (612..=638).contains(&win_x) {
-        Some(TvPanelButton::Av)
-    } else if (640..=666).contains(&win_x) {
-        Some(TvPanelButton::VolDown)
-    } else if (668..=694).contains(&win_x) {
-        Some(TvPanelButton::VolUp)
-    } else if (696..=722).contains(&win_x) {
-        Some(TvPanelButton::ChDown)
-    } else if (724..=752).contains(&win_x) {
-        Some(TvPanelButton::ChUp)
-    } else {
-        None
-    }
-}
-
 fn window_pos_to_frame_coords(
     mx: f32,
     my: f32,
@@ -5539,6 +5809,7 @@ fn print_cli_help() {
     println!("    --load-state-in <FILE>       Load initial save state bytes before stepping");
     println!("    --save-state-out <FILE>      Write final save state bytes after stepping");
     println!("    --sram-path <FILE>           Load/save cartridge battery SRAM at this path");
+    println!("    --tv-theme <THEME>           TV cabinet theme (1a..3b or theme slug)");
     println!("    --no-crt                     Disable CRT filter for this run");
     println!("    --quiet                      Suppress stdout summary in headless mode");
     println!();
@@ -5551,6 +5822,7 @@ fn print_cli_help() {
     println!("    Ctrl+E (Cmd+E)           Eject Cartridge -> MetaOS");
     println!("    Ctrl+Shift+P / F8        Save PNG Screenshot");
     println!("    Shift + -/=              Volume -1 / +1");
+    println!("    Shift + F1               Cycle TV Cabinet Theme");
     println!("    F11                      Toggle Fullscreen");
     println!("    Backspace / Tab          Rewind / Fast Forward (hold)");
 }
@@ -5579,6 +5851,7 @@ struct ParsedCliArgs {
     save_state_out: Option<String>,
     load_state_in: Option<String>,
     sram_path: Option<String>,
+    tv_theme: Option<TvCabinetTheme>,
     no_crt: bool,
     quiet: bool,
 }
@@ -5624,6 +5897,7 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCliArgs, String> {
         save_state_out: None,
         load_state_in: None,
         sram_path: None,
+        tv_theme: None,
         no_crt: false,
         quiet: false,
     };
@@ -5732,6 +6006,14 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCliArgs, String> {
             }
             "--sram-path" => {
                 parsed.sram_path = Some(take_cli_value(args, &mut i, arg)?.to_string());
+            }
+            "--tv-theme" => {
+                let raw = take_cli_value(args, &mut i, arg)?;
+                parsed.tv_theme = Some(TvCabinetTheme::parse_cli(raw).ok_or_else(|| {
+                    format!(
+                        "invalid --tv-theme value '{raw}' (expected 1a, 1b, 2a, 2b, 3a, 3b, or theme slug)"
+                    )
+                })?);
             }
             "--help" | "-h" | "--version" | "--import-roms" | "--import-mode" => {
                 i += 1;
@@ -7224,7 +7506,7 @@ fn step_rom_library_input(
             }
             Some(RomLibraryAction::Back) => {
                 return SubMenuStepResult::ToSubMenu(SubMenu::Settings {
-                    selected: 8,
+                    selected: SETTINGS_IDX_VAULT,
                     value_flash: 0,
                 });
             }
@@ -7232,7 +7514,7 @@ fn step_rom_library_input(
         }
     } else if input.back {
         return SubMenuStepResult::ToSubMenu(SubMenu::Settings {
-            selected: 8,
+            selected: SETTINGS_IDX_VAULT,
             value_flash: 0,
         });
     }
@@ -7261,28 +7543,43 @@ fn step_settings_input(
     let mut sound = None;
     let mut osd = None;
     if input.up {
-        *selected = if *selected == 0 { 9 } else { *selected - 1 };
+        *selected = if *selected == 0 {
+            SETTINGS_IDX_BACK
+        } else {
+            *selected - 1
+        };
         sound = Some(PauseSoundEvent::Cursor);
     }
     if input.down || input.select {
-        *selected = (*selected + 1) % 10;
+        *selected = (*selected + 1) % SETTING_ROWS.len();
         sound = Some(PauseSoundEvent::Cursor);
     }
     if input.confirm || input.left || input.right {
         match *selected {
-            0 => {
+            SETTINGS_IDX_TV_STYLE => {
+                let next_theme = if input.left {
+                    config.tv_cabinet_theme.prev()
+                } else {
+                    config.tv_cabinet_theme.next()
+                };
+                config.set_tv_cabinet_theme_persisted(next_theme);
+                persist_config_target(config, explicit_config_path, save_default_config);
+                *value_flash = 8;
+                sound = Some(PauseSoundEvent::Confirm);
+            }
+            1 => {
                 *crt_enabled = !*crt_enabled;
                 config.crt_enabled = *crt_enabled;
                 persist_config_target(config, explicit_config_path, save_default_config);
                 sound = Some(PauseSoundEvent::Confirm);
             }
-            1 => {
+            2 => {
                 *barrel_distortion = !*barrel_distortion;
                 config.barrel_distortion = *barrel_distortion;
                 persist_config_target(config, explicit_config_path, save_default_config);
                 sound = Some(PauseSoundEvent::Confirm);
             }
-            2 => {
+            3 => {
                 if (input.right || input.confirm) && *glass_intensity < 100 {
                     *glass_intensity = (*glass_intensity + 5).min(100);
                 }
@@ -7297,7 +7594,7 @@ fn step_settings_input(
                 osd = Some((OsdType::Glass, *glass_intensity as i32));
                 sound = Some(PauseSoundEvent::Confirm);
             }
-            3 => {
+            4 => {
                 if (input.right || input.confirm) && *audio_volume < 100 {
                     *audio_volume = (*audio_volume + 1).min(100);
                 }
@@ -7315,7 +7612,7 @@ fn step_settings_input(
                 ));
                 sound = Some(PauseSoundEvent::Confirm);
             }
-            4 => {
+            5 => {
                 config.region = if config.region == "pal" {
                     "ntsc".to_string()
                 } else {
@@ -7324,7 +7621,7 @@ fn step_settings_input(
                 persist_config_target(config, explicit_config_path, save_default_config);
                 sound = Some(PauseSoundEvent::Confirm);
             }
-            5 => {
+            SETTINGS_IDX_CRT_SETTINGS => {
                 return (
                     SubMenuStepResult::ToSubMenu(SubMenu::CrtSettings {
                         selected: 0,
@@ -7335,7 +7632,7 @@ fn step_settings_input(
                     osd,
                 );
             }
-            6 => {
+            SETTINGS_IDX_INPUT => {
                 if input.left || input.right {
                     let next_preset = match config.input_bindings.controller_p1.layout_preset() {
                         ControllerLayoutPreset::DirectAb => ControllerLayoutPreset::AltBy,
@@ -7370,19 +7667,19 @@ fn step_settings_input(
                     );
                 }
             }
-            7 => {
+            8 => {
                 config.check_for_updates = !config.check_for_updates;
                 persist_config_target(config, explicit_config_path, save_default_config);
                 sound = Some(PauseSoundEvent::Confirm);
             }
-            8 => {
+            SETTINGS_IDX_VAULT => {
                 return (
                     SubMenuStepResult::ToSubMenu(SubMenu::RomLibrary(RomLibraryState::new(0))),
                     Some(PauseSoundEvent::Confirm),
                     osd,
                 );
             }
-            9 if input.confirm => {
+            SETTINGS_IDX_BACK if input.confirm => {
                 return (SubMenuStepResult::ToHome, Some(PauseSoundEvent::Back), osd);
             }
             _ => {}
@@ -7571,7 +7868,7 @@ fn step_crt_settings_input(
         }
         return (
             SubMenuStepResult::ToSubMenu(SubMenu::Settings {
-                selected: 5,
+                selected: SETTINGS_IDX_CRT_SETTINGS,
                 value_flash: 0,
             }),
             Some(PauseSoundEvent::Back),
@@ -7977,7 +8274,6 @@ fn apply_menu_mouse_interaction(
             }
         }
         Some(SubMenu::Settings { selected, .. }) => {
-            const SETTING_ROWS: [usize; 10] = [6, 8, 10, 12, 14, 16, 18, 20, 22, 24];
             if (3..29).contains(&col) {
                 if let Some(idx) = SETTING_ROWS.iter().position(|&r| r == row) {
                     if left_click {
@@ -8251,6 +8547,7 @@ fn step_headless_menu_frame(
             ref mut selected,
             ref mut value_flash,
         }) => {
+            let prev_tv_theme = config.tv_cabinet_theme;
             let (step, _, osd) = {
                 let mut tables = compositor.as_table_refs();
                 step_settings_input(
@@ -8267,6 +8564,9 @@ fn step_headless_menu_frame(
                     &mut tables,
                 )
             };
+            if config.tv_cabinet_theme != prev_tv_theme {
+                compositor.refresh_tv_cabinet(config.tv_cabinet_theme);
+            }
             if let Some((kind, value)) = osd {
                 compositor.osd_type = kind;
                 compositor.osd_value = value;
@@ -8327,7 +8627,7 @@ fn step_headless_menu_frame(
                 step_input_settings_nav(state, &input, config, config_save_path, false);
             if outcome == InputSettingsStepOutcome::ExitToSettings {
                 menu.submenu = Some(SubMenu::Settings {
-                    selected: 6,
+                    selected: SETTINGS_IDX_INPUT,
                     value_flash: 0,
                 });
                 menu.transition_timer = 6;
@@ -8725,7 +9025,7 @@ const PAUSE_MODAL_LEFT: usize = 3;
 const PAUSE_MODAL_RIGHT: usize = 29;
 const PAUSE_MODAL_TOP: usize = 2;
 const PAUSE_MODAL_BOTTOM: usize = 28;
-const PAUSE_MAIN_ROWS: [usize; PauseMainItem::COUNT] = [6, 7, 8, 9, 10, 11, 12, 17, 18, 19, 21];
+const PAUSE_MAIN_ROWS: [usize; PauseMainItem::COUNT] = [6, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19, 21];
 const PAUSE_TOOLS_ROWS: [usize; PauseToolsItem::COUNT] = [6, 8, 10, 12, 14, 16, 18, 20, 23];
 const PAUSE_NETPLAY_ROWS: [usize; 5] = [11, 13, 15, 17, 19];
 const QUICK_OVERLAY_LEFT: usize = 3;
@@ -9059,7 +9359,7 @@ fn apply_pause_mouse_interaction(
             }
             for (i, &r) in PAUSE_MAIN_ROWS.iter().enumerate() {
                 if row == r {
-                    if i <= 6 {
+                    if i <= 7 {
                         if !(4..19).contains(&col) {
                             continue;
                         }
@@ -9072,6 +9372,12 @@ fn apply_pause_mouse_interaction(
                             } else if i == PauseMainItem::QuickVolume as usize && col == 10 {
                                 mi.left = true;
                             } else if i == PauseMainItem::QuickVolume as usize && col == 17 {
+                                mi.right = true;
+                            } else if i == PauseMainItem::TvCabinet as usize && col == 9 {
+                                mi.left = true;
+                            } else if i == PauseMainItem::TvCabinet as usize
+                                && (16..=18).contains(&col)
+                            {
                                 mi.right = true;
                             } else {
                                 mi.confirm = true;
@@ -9160,6 +9466,8 @@ fn step_pause_ui_interaction(
     current_rom_name: &str,
     current_rom_path: &str,
     saves_dir: &Path,
+    explicit_config_path: Option<&Path>,
+    save_default_config: bool,
 ) -> PauseUiStepResult {
     let mut result = PauseUiStepResult::default();
     let mut submenu = std::mem::replace(&mut ui.submenu, PauseSubMenu::None);
@@ -9952,7 +10260,7 @@ fn step_pause_ui_interaction(
                 if input.right {
                     config.audio_volume = (config.audio_volume + 1).min(100);
                 }
-                save_config(config);
+                persist_config_target(config, explicit_config_path, save_default_config);
                 result.sync_audio_volume = Some(config.audio_volume);
                 result.trigger_osd = Some((
                     OsdType::Volume {
@@ -9965,7 +10273,7 @@ fn step_pause_ui_interaction(
                 && (input.left || input.right)
             {
                 config.crt_enabled = !config.crt_enabled;
-                save_config(config);
+                persist_config_target(config, explicit_config_path, save_default_config);
                 result.sync_crt_enabled = Some(config.crt_enabled);
                 result.overlay_message = Some((
                     if config.crt_enabled {
@@ -9976,6 +10284,20 @@ fn step_pause_ui_interaction(
                     .to_string(),
                     90,
                 ));
+                result.sound = Some(PauseSoundEvent::Cursor);
+            } else if ui.pause_selected == PauseMainItem::TvCabinet as usize
+                && (input.left || input.right)
+            {
+                let next_theme = if input.left {
+                    config.tv_cabinet_theme.prev()
+                } else {
+                    config.tv_cabinet_theme.next()
+                };
+                config.set_tv_cabinet_theme_persisted(next_theme);
+                persist_config_target(config, explicit_config_path, save_default_config);
+                result.sync_tv_cabinet_theme = Some(config.tv_cabinet_theme);
+                result.overlay_message =
+                    Some((format!("TV: {}", config.tv_cabinet_theme.full_label()), 90));
                 result.sound = Some(PauseSoundEvent::Cursor);
             }
             if input.confirm {
@@ -10040,7 +10362,7 @@ fn step_pause_ui_interaction(
                     }
                     Some(PauseMainItem::QuickVolume) => {
                         config.audio_volume = if config.audio_volume > 0 { 0 } else { 75 };
-                        save_config(config);
+                        persist_config_target(config, explicit_config_path, save_default_config);
                         result.sync_audio_volume = Some(config.audio_volume);
                         result.trigger_osd = Some((
                             OsdType::Volume {
@@ -10054,7 +10376,7 @@ fn step_pause_ui_interaction(
                     }
                     Some(PauseMainItem::ToggleCrtFilter) => {
                         config.crt_enabled = !config.crt_enabled;
-                        save_config(config);
+                        persist_config_target(config, explicit_config_path, save_default_config);
                         result.sync_crt_enabled = Some(config.crt_enabled);
                         result.overlay_message = Some((
                             if config.crt_enabled {
@@ -10065,6 +10387,16 @@ fn step_pause_ui_interaction(
                             .to_string(),
                             90,
                         ));
+                        result.sound = Some(PauseSoundEvent::Confirm);
+                        ui.submenu = PauseSubMenu::None;
+                        return result;
+                    }
+                    Some(PauseMainItem::TvCabinet) => {
+                        config.set_tv_cabinet_theme_persisted(config.tv_cabinet_theme.next());
+                        persist_config_target(config, explicit_config_path, save_default_config);
+                        result.sync_tv_cabinet_theme = Some(config.tv_cabinet_theme);
+                        result.overlay_message =
+                            Some((format!("TV: {}", config.tv_cabinet_theme.full_label()), 90));
                         result.sound = Some(PauseSoundEvent::Confirm);
                         ui.submenu = PauseSubMenu::None;
                         return result;
@@ -10080,7 +10412,11 @@ fn step_pause_ui_interaction(
                     Some(PauseMainItem::ToggleFavorite) => {
                         if !current_rom_path.is_empty() {
                             let added = toggle_favorite(config, current_rom_path);
-                            save_config(config);
+                            persist_config_target(
+                                config,
+                                explicit_config_path,
+                                save_default_config,
+                            );
                             refresh_valid_lists(config, favorites_valid, recents_valid);
                             if added {
                                 result.overlay_message =
@@ -10660,6 +10996,7 @@ fn render_pause_ui_to_fb(
             } else {
                 "CRT:  OFF"
             };
+            let tv_label = format!("TV: <{}>", config.tv_cabinet_theme.pause_short_label());
             let fav_label = if !current_rom_path.is_empty() && is_favorite(config, current_rom_path)
             {
                 "FAVORITE: YES"
@@ -10675,6 +11012,7 @@ fn render_pause_ui_to_fb(
                 "SCREENSHOT",
                 &vol_label,
                 crt_label,
+                &tv_label,
                 "RESET GAME",
                 fav_label,
                 "TOOLS & EXTRAS       >",
@@ -10684,7 +11022,7 @@ fn render_pause_ui_to_fb(
 
             for (i, (&item, &row)) in items.iter().zip(PAUSE_MAIN_ROWS.iter()).enumerate() {
                 let is_selected = i == ui.pause_selected;
-                let x_right = if i <= 6 { 154 } else { 228 };
+                let x_right = if i <= 7 { 154 } else { 228 };
                 if is_selected {
                     draw_menu_selection(fb, row, 28, x_right);
                     if ui.pause_cursor_visible {
@@ -10783,6 +11121,9 @@ fn render_pause_ui_to_fb(
                 Some(PauseMainItem::SaveScreenshot) => "SAVE PNG SCREENSHOT".to_string(),
                 Some(PauseMainItem::QuickVolume) => "LF/RT:VOL +/-1 ENT:MUTE".to_string(),
                 Some(PauseMainItem::ToggleCrtFilter) => "TOGGLE 90S CRT SHADER".to_string(),
+                Some(PauseMainItem::TvCabinet) => {
+                    format!("<{}>", config.tv_cabinet_theme.full_label())
+                }
                 Some(PauseMainItem::EjectCartridge) => "SAVE & RETURN TO TV MENU".to_string(),
                 _ => "SEL:NEXT  EJECT:NEW GAME".to_string(),
             };
@@ -10864,80 +11205,99 @@ fn render_help_overlay_on_composite(composite_buffer: &mut [u32]) {
             let idx = y * WINDOW_WIDTH + x;
             if idx < composite_buffer.len() {
                 let p = composite_buffer[idx];
-                let r = ((p >> 16) & 0xFF) / 3;
-                let g = ((p >> 8) & 0xFF) / 3;
-                let b = (p & 0xFF) / 3;
+                let r = ((p >> 16) & 0xFF) / 4;
+                let g = ((p >> 8) & 0xFF) / 4;
+                let b = (p & 0xFF) / 4;
                 composite_buffer[idx] = (r << 16) | (g << 8) | b;
             }
         }
     }
 
-    let help_x = SCREEN_X + 40;
-    let mut help_y = SCREEN_Y + 26;
+    let col1_x = SCREEN_X + 42;
+    let col2_x = SCREEN_X + 472;
+    let top_y = SCREEN_Y + 46;
     let color = 0x44FF44;
-    let dim = 0x888888;
+    let header_col = 0xFFFF00;
+    let dim = 0xB8C2CC;
 
-    draw_text(
+    let mut y1 = top_y;
+    draw_crt_hud_text(
         composite_buffer,
         "=== CONTROLS ===",
-        help_x,
-        help_y,
-        0xFFFF00,
-        WINDOW_WIDTH,
+        col1_x,
+        y1,
+        header_col,
+        255,
     );
-    help_y += 18;
-    let lines = [
-        "WASD/ARROWS  D-PAD",
-        "K / J        A / B BUTTON",
-        "ENTER        START",
-        "RSHIFT       SELECT",
-        "Z / X        TURBO A / B",
-    ];
-    for line in lines {
-        draw_text(composite_buffer, line, help_x, help_y, color, WINDOW_WIDTH);
-        help_y += 12;
+    y1 += 32;
+    for line in [
+        "WASD/ARROWS D-PAD",
+        "K / J       A / B",
+        "ENTER       START",
+        "RSHIFT      SELECT",
+        "Z / X       TURBO A/B",
+    ] {
+        draw_crt_hud_text(composite_buffer, line, col1_x, y1, color, 255);
+        y1 += 30;
     }
 
-    help_y += 16;
-    draw_text(
+    y1 += 28;
+    draw_crt_hud_text(
+        composite_buffer,
+        "=== DISPLAY ===",
+        col1_x,
+        y1,
+        header_col,
+        255,
+    );
+    y1 += 32;
+    for line in [
+        "SHIFT+F1    NEXT TV",
+        "F1          CRT FILTER",
+        "F10 / F12   PERF / HELP",
+        "F11         FULLSCREEN",
+        "M           MUTE/UNMUTE",
+        "SHIFT+ -/=  VOL -1/+1",
+    ] {
+        draw_crt_hud_text(composite_buffer, line, col1_x, y1, color, 255);
+        y1 += 30;
+    }
+
+    let mut y2 = top_y;
+    draw_crt_hud_text(
         composite_buffer,
         "=== EMULATOR ===",
-        help_x,
-        help_y,
-        0xFFFF00,
-        WINDOW_WIDTH,
+        col2_x,
+        y2,
+        header_col,
+        255,
     );
-    help_y += 18;
-    let eject_line = format!("{}       EJECT CARTRIDGE", eject_hotkey_tag());
-    let save_line = format!("{}/F5    QUICK SAVE STATE", save_hotkey_tag());
-    let load_line = format!("{}/F9   LOAD LAST STATE", load_hotkey_tag());
+    y2 += 32;
+    let eject_line = format!("{}       EJECT ROM", eject_hotkey_tag());
+    let save_line = format!("{}/F5    QUICK SAVE", save_hotkey_tag());
+    let load_line = format!("{}/F9   LOAD STATE", load_hotkey_tag());
     let emu_lines: [&str; 12] = [
-        "ESC / ST+SEL PAUSE / QUICK ACT",
+        "ESC/ST+SEL  PAUSE MENU",
         &eject_line,
         &save_line,
         &load_line,
-        "R / L        SAVE / LOAD STATE",
-        "TAB / BKSP   FFWD / REWIND",
-        "SHIFT + -/=  VOLUME -1 / +1",
-        "M            MUTE / UNMUTE",
-        "F1           CRT FILTER",
-        "F2-F4,F6,1-5 SAVE SLOT 1-5",
-        "F7 / F8      RESET / SCREENSHOT",
-        "F10 / F12    PERF / HELP",
+        "R / L       SAVE / LOAD",
+        "TAB / BKSP  FFWD / REW",
+        "F2-F4,F6    SLOT 1-5",
+        "1-5         SELECT SLOT",
+        "F7          RESET GAME",
+        "F8          SCREENSHOT",
+        "PWR BTN     EJECT/STBY",
+        "AV/VOL/CH   PANEL BTNS",
     ];
     for line in emu_lines {
-        draw_text(composite_buffer, line, help_x, help_y, color, WINDOW_WIDTH);
-        help_y += 12;
+        draw_crt_hud_text(composite_buffer, line, col2_x, y2, color, 255);
+        y2 += 30;
     }
-    help_y += 20;
-    draw_text(
-        composite_buffer,
-        "ESC, ENTER, F12, OR CLICK TO CLOSE",
-        help_x,
-        help_y,
-        dim,
-        WINDOW_WIDTH,
-    );
+
+    let footer = "ESC, ENT, F12 OR CLICK TO CLOSE";
+    let fx = SCREEN_X + SCREEN_W.saturating_sub(crt_hud_text_width(footer)) / 2;
+    draw_crt_hud_text(composite_buffer, footer, fx, SCREEN_Y + 592, dim, 255);
 }
 
 fn should_dismiss_help_overlay(
@@ -10986,6 +11346,9 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
     };
     if opts.no_crt {
         config.crt_enabled = false;
+    }
+    if let Some(theme) = opts.tv_theme {
+        config.apply_cli_tv_theme_override(theme);
     }
 
     let mut script_spec = String::new();
@@ -11283,6 +11646,9 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                             )
                             .is_ok()
                         {
+                            compositor.overlay_message =
+                                Some(format!("STATE {} SAVED", game_ui.current_save_slot));
+                            compositor.overlay_timer = 90;
                             game_ui.paused = false;
                             game_ui.submenu = PauseSubMenu::None;
                             game_ui.quick_overlay = false;
@@ -11304,6 +11670,11 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                             )
                             .is_ok()
                         {
+                            if let Some(slot) = game_ui.last_saved_slot {
+                                compositor.overlay_message =
+                                    Some(format!("LAST STATE {slot} LOADED"));
+                                compositor.overlay_timer = 90;
+                            }
                             game_ui.paused = false;
                             game_ui.submenu = PauseSubMenu::None;
                             game_ui.quick_overlay = false;
@@ -11375,9 +11746,14 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                                     &current_rom_name,
                                     &current_rom_path,
                                     &saves_dir,
+                                    config_save_path.as_deref(),
+                                    false,
                                 );
                                 if let Some(c) = step_res.sync_crt_enabled {
                                     crt_enabled = c;
+                                }
+                                if let Some(theme) = step_res.sync_tv_cabinet_theme {
+                                    compositor.refresh_tv_cabinet(theme);
                                 }
                                 if let Some(v) = step_res.sync_audio_volume {
                                     audio_volume = v;
@@ -11386,6 +11762,10 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                                     compositor.osd_type = kind;
                                     compositor.osd_value = val;
                                     compositor.osd_timer = 120;
+                                }
+                                if let Some((msg, frames)) = step_res.overlay_message {
+                                    compositor.overlay_message = Some(msg);
+                                    compositor.overlay_timer = frames;
                                 }
                                 if step_res.eject_to_metaos {
                                     let menu = eject_game_to_metaos(
@@ -11852,6 +12232,9 @@ fn main() {
     if cli_opts.no_crt {
         config.crt_enabled = false;
     }
+    if let Some(theme) = cli_opts.tv_theme {
+        config.apply_cli_tv_theme_override(theme);
+    }
     let romdb = RomDatabase::new();
     let updater = Updater::new();
     if config.check_for_updates {
@@ -11964,7 +12347,7 @@ fn main() {
 
     // Build static TV frame once at startup (zero per-frame cost)
     let mut tv_frame_bg = Vec::new();
-    build_tv_frame(&mut tv_frame_bg);
+    build_tv_frame_for_theme(&mut tv_frame_bg, config.tv_cabinet_theme);
     let mut composite_buffer = tv_frame_bg.clone();
     let bezel_glow_table = build_bezel_glow_table();
     let mut bezel_glow_state = [[0u16; 3]; BEZEL_GLOW_ZONES];
@@ -12413,7 +12796,13 @@ fn main() {
         }
 
         let mut tv_panel_nav: Option<MenuInput> = None;
-        let hovered_panel_btn = mouse_frame_pos.and_then(|(fx, fy)| hit_test_tv_panel(fx, fy));
+        let hovered_panel_btn =
+            mouse_frame_pos.and_then(|(fx, fy)| hit_test_tv_panel(config.tv_cabinet_theme, fx, fy));
+        let pressed_panel_btn = if mouse_left_down {
+            hovered_panel_btn
+        } else {
+            None
+        };
         if mouse_left_click {
             if let Some(panel_btn) = hovered_panel_btn {
                 mouse_left_click = false;
@@ -13347,6 +13736,7 @@ fn main() {
                         ref mut value_flash,
                     }) => {
                         let prev_sel = *selected;
+                        let prev_tv_theme = config.tv_cabinet_theme;
                         let mut crt_tables = CrtTableRefs {
                             vignette_table: &mut vignette_table,
                             sv_table: &mut sv_table,
@@ -13363,14 +13753,22 @@ fn main() {
                             value_flash,
                             &input,
                             &mut config,
-                            None,
-                            true,
+                            cli_opts.config_path.as_deref().map(Path::new),
+                            cli_opts.config_path.is_none(),
                             &mut crt_enabled,
                             &mut barrel_distortion,
                             &mut audio_volume,
                             &mut glass_intensity,
                             &mut crt_tables,
                         );
+                        if config.tv_cabinet_theme != prev_tv_theme {
+                            rebuild_tv_frame_bg(
+                                &mut tv_frame_bg,
+                                &mut composite_buffer,
+                                &mut bezel_glow_state,
+                                config.tv_cabinet_theme,
+                            );
+                        }
                         if audio_volume > 0 {
                             muted_restore_volume = audio_volume;
                         }
@@ -14184,7 +14582,7 @@ fn main() {
                                 }
                                 InputSettingsStepOutcome::ExitToSettings => {
                                     menu.submenu = Some(SubMenu::Settings {
-                                        selected: 6,
+                                        selected: SETTINGS_IDX_INPUT,
                                         value_flash: 0,
                                     });
                                     menu.cursor_timer = 0;
@@ -14766,11 +15164,15 @@ fn main() {
                         &mut bezel_glow_state,
                         0,
                     );
-                    draw_standby_led(&mut composite_buffer, 529, 824);
+                    draw_standby_led(&mut composite_buffer, &tv_frame_bg, config.tv_cabinet_theme);
                     standby_led_dirty = true;
                 } else {
                     if standby_led_dirty {
-                        restore_tv_panel_led(&mut composite_buffer, &tv_frame_bg);
+                        restore_tv_panel_led(
+                            &mut composite_buffer,
+                            &tv_frame_bg,
+                            config.tv_cabinet_theme,
+                        );
                         standby_led_dirty = false;
                     }
                     match menu.submenu {
@@ -14969,6 +15371,13 @@ fn main() {
                     }
                 }
 
+                apply_tv_panel_button_visual_state(
+                    &mut composite_buffer,
+                    &tv_frame_bg,
+                    config.tv_cabinet_theme,
+                    hovered_panel_btn,
+                    pressed_panel_btn,
+                );
                 present_window_buffer(&mut window, &composite_buffer)
                     .expect("Failed to update window");
             }
@@ -15495,12 +15904,22 @@ fn main() {
                                 &current_rom_name,
                                 &current_rom_path,
                                 &saves_dir,
+                                cli_opts.config_path.as_deref().map(Path::new),
+                                cli_opts.config_path.is_none(),
                             );
                             if step_res.clear_rewind {
                                 rewind_buffer.clear();
                             }
                             if let Some(c) = step_res.sync_crt_enabled {
                                 crt_enabled = c;
+                            }
+                            if let Some(theme) = step_res.sync_tv_cabinet_theme {
+                                rebuild_tv_frame_bg(
+                                    &mut tv_frame_bg,
+                                    &mut composite_buffer,
+                                    &mut bezel_glow_state,
+                                    theme,
+                                );
                             }
                             if let Some(v) = step_res.sync_audio_volume {
                                 audio_volume = v;
@@ -16058,15 +16477,36 @@ fn main() {
                         }
 
                         if window.is_key_pressed(Key::F1, KeyRepeat::No) {
-                            crt_enabled = !crt_enabled;
-                            config.crt_enabled = crt_enabled;
-                            config_save_debounce = 30;
-                            overlay_message = Some(if crt_enabled {
-                                "CRT FILTER: ON".to_string()
+                            if shift_held {
+                                config
+                                    .set_tv_cabinet_theme_persisted(config.tv_cabinet_theme.next());
+                                rebuild_tv_frame_bg(
+                                    &mut tv_frame_bg,
+                                    &mut composite_buffer,
+                                    &mut bezel_glow_state,
+                                    config.tv_cabinet_theme,
+                                );
+                                config_save_debounce = 30;
+                                play_menu_sound(
+                                    &mut producer,
+                                    MenuSound::Cursor,
+                                    actual_sample_rate,
+                                    audio_volume as f32 / 100.0,
+                                );
+                                overlay_message =
+                                    Some(format!("TV: {}", config.tv_cabinet_theme.full_label()));
+                                overlay_timer = 90;
                             } else {
-                                "CRT FILTER: OFF".to_string()
-                            });
-                            overlay_timer = 90; // 1.5 seconds
+                                crt_enabled = !crt_enabled;
+                                config.crt_enabled = crt_enabled;
+                                config_save_debounce = 30;
+                                overlay_message = Some(if crt_enabled {
+                                    "CRT FILTER: ON".to_string()
+                                } else {
+                                    "CRT FILTER: OFF".to_string()
+                                });
+                                overlay_timer = 90; // 1.5 seconds
+                            }
                         }
 
                         // Volume (Shift + -/=) & Brightness/Contrast OSD hotkeys
@@ -16785,12 +17225,12 @@ fn main() {
                     // ── 7. VCR on-screen display: "<< REW" + backward timecode ──
                     if is_rewinding {
                         let fc = frame_counter as u64;
-                        let osd_x = SCREEN_X + SCREEN_W - 100;
-                        let osd_y = SCREEN_Y + SCREEN_H - 30;
-                        // Semi-transparent dark background box
-                        for y in osd_y.saturating_sub(3)..=(osd_y + 18) {
-                            for x in osd_x.saturating_sub(4)..=(osd_x + 96) {
-                                if y < WINDOW_HEIGHT && x < WINDOW_WIDTH {
+                        let osd_x = SCREEN_X + SCREEN_W - 156;
+                        let osd_y = SCREEN_Y + SCREEN_H - 60;
+                        // Semi-transparent dark background box clipped inside curved CRT glass
+                        for y in osd_y.saturating_sub(4)..=(osd_y + 42) {
+                            for x in osd_x.saturating_sub(8)..=(osd_x + 124) {
+                                if y < WINDOW_HEIGHT && x < WINDOW_WIDTH && hud_box_in_crt(x, y) {
                                     let idx = y * WINDOW_WIDTH + x;
                                     if idx < composite_buffer.len() {
                                         let p = composite_buffer[idx];
@@ -16801,13 +17241,13 @@ fn main() {
                                 }
                             }
                         }
-                        draw_text(
+                        draw_crt_hud_text(
                             &mut composite_buffer,
                             "<< REW",
                             osd_x,
                             osd_y,
                             0x00FFFF,
-                            WINDOW_WIDTH,
+                            255,
                         );
                         // Fake backward-counting timecode  MM:SS:FF
                         let tc_total = 36000u64.saturating_sub(fc % 36000);
@@ -16827,30 +17267,34 @@ fn main() {
                         ];
                         // SAFETY: all bytes are ASCII digits or ':', guaranteed valid UTF-8
                         let tc = unsafe { std::str::from_utf8_unchecked(&tc_buf) };
-                        draw_text(
+                        draw_crt_hud_text(
                             &mut composite_buffer,
                             tc,
-                            osd_x + 8,
-                            osd_y + 10,
+                            osd_x,
+                            osd_y + 22,
                             0x00DDDD,
-                            WINDOW_WIDTH,
+                            255,
                         );
                     }
 
                     // Achievement notification toasts (top-right, gold background)
                     {
-                        let mut notify_y = SCREEN_Y + 40;
+                        let mut notify_y = achievement_toast_start_y(
+                            has_rewind_bar,
+                            overlay_level != PerfOverlayLevel::Off,
+                        );
                         for notif in achievement_engine.notifications.iter() {
                             if notif.frames_remaining == 0 {
                                 continue;
                             }
                             let text = &notif.cached_text;
-                            let text_w = text.len() * 4;
-                            let nx = SCREEN_X + SCREEN_W - text_w - 16;
-                            // Gold background bar
-                            for y in notify_y.saturating_sub(2)..=(notify_y + 8) {
-                                for x in (nx.saturating_sub(4))..=(nx + text_w + 4) {
-                                    if y < WINDOW_HEIGHT && x < WINDOW_WIDTH {
+                            let text_w = crt_hud_text_width(text);
+                            let nx = (SCREEN_X + SCREEN_W).saturating_sub(text_w + 26);
+                            // Gold background bar clipped inside curved CRT glass
+                            for y in notify_y.saturating_sub(4)..=(notify_y + CRT_HUD_LINE_H + 3) {
+                                for x in nx.saturating_sub(8)..=(nx + text_w + 8) {
+                                    if y < WINDOW_HEIGHT && x < WINDOW_WIDTH && hud_box_in_crt(x, y)
+                                    {
                                         let idx = y * WINDOW_WIDTH + x;
                                         if idx < composite_buffer.len() {
                                             composite_buffer[idx] = 0x886820;
@@ -16858,15 +17302,15 @@ fn main() {
                                     }
                                 }
                             }
-                            draw_text(
+                            draw_crt_hud_text(
                                 &mut composite_buffer,
                                 text,
                                 nx,
                                 notify_y,
                                 0xF8D878,
-                                WINDOW_WIDTH,
+                                255,
                             );
-                            notify_y += 14;
+                            notify_y += CRT_HUD_LINE_H + 12;
                         }
                     }
 
@@ -16874,13 +17318,13 @@ fn main() {
                     if !game_ui.paused {
                         if recorder.is_recording() {
                             let rec_text = "* REC";
-                            let rx = SCREEN_X + 8;
-                            let ry = SCREEN_Y + 20;
-                            // Dark background
-                            let tw = rec_text.len() * 4 + 4;
-                            for y in ry.saturating_sub(1)..=(ry + 6) {
-                                for x in rx.saturating_sub(2)..=(rx + tw) {
-                                    if y < WINDOW_HEIGHT && x < WINDOW_WIDTH {
+                            let rx = SCREEN_X + 12;
+                            let ry = SCREEN_Y + 34;
+                            let tw = crt_hud_text_width(rec_text);
+                            for y in ry.saturating_sub(3)..=(ry + CRT_HUD_LINE_H + 2) {
+                                for x in rx.saturating_sub(5)..=(rx + tw + 5) {
+                                    if y < WINDOW_HEIGHT && x < WINDOW_WIDTH && hud_box_in_crt(x, y)
+                                    {
                                         let idx = y * WINDOW_WIDTH + x;
                                         if idx < composite_buffer.len() {
                                             let p = composite_buffer[idx];
@@ -16892,23 +17336,24 @@ fn main() {
                                     }
                                 }
                             }
-                            draw_text(
+                            draw_crt_hud_text(
                                 &mut composite_buffer,
                                 rec_text,
                                 rx,
                                 ry,
                                 0xFF4444,
-                                WINDOW_WIDTH,
+                                255,
                             );
                         }
                         if recorder.is_playing() {
                             let play_text = "> PLAY";
-                            let px = SCREEN_X + 8;
-                            let py = SCREEN_Y + 20;
-                            let tw = play_text.len() * 4 + 4;
-                            for y in py.saturating_sub(1)..=(py + 6) {
-                                for x in px.saturating_sub(2)..=(px + tw) {
-                                    if y < WINDOW_HEIGHT && x < WINDOW_WIDTH {
+                            let px = SCREEN_X + 12;
+                            let py = SCREEN_Y + 34;
+                            let tw = crt_hud_text_width(play_text);
+                            for y in py.saturating_sub(3)..=(py + CRT_HUD_LINE_H + 2) {
+                                for x in px.saturating_sub(5)..=(px + tw + 5) {
+                                    if y < WINDOW_HEIGHT && x < WINDOW_WIDTH && hud_box_in_crt(x, y)
+                                    {
                                         let idx = y * WINDOW_WIDTH + x;
                                         if idx < composite_buffer.len() {
                                             let p = composite_buffer[idx];
@@ -16920,13 +17365,13 @@ fn main() {
                                     }
                                 }
                             }
-                            draw_text(
+                            draw_crt_hud_text(
                                 &mut composite_buffer,
                                 play_text,
                                 px,
                                 py,
                                 0x44FF44,
-                                WINDOW_WIDTH,
+                                255,
                             );
                         }
                     }
@@ -16944,29 +17389,30 @@ fn main() {
                             fps_timer = std::time::Instant::now();
                         }
                         if !fps_display.is_empty() {
-                            let fx = SCREEN_X + SCREEN_W - fps_display.len() * 4 - 8;
+                            let fx = (SCREEN_X + SCREEN_W)
+                                .saturating_sub(crt_hud_text_width(&fps_display) + 26);
                             let fy = perf_basic_overlay_y(has_rewind_bar);
-                            draw_text(
+                            draw_crt_hud_text(
                                 &mut composite_buffer,
                                 &fps_display,
                                 fx,
                                 fy,
                                 0x00FF00,
-                                WINDOW_WIDTH,
+                                255,
                             );
                         }
                         // Detailed: show sampled stage breakdown below the FPS line
                         if overlay_level == PerfOverlayLevel::Detailed && !detail_display.is_empty()
                         {
-                            let dx = SCREEN_X + 8;
+                            let dx = SCREEN_X + 12;
                             let dy = perf_detail_overlay_y(has_transport_hud);
-                            draw_text(
+                            draw_crt_hud_text(
                                 &mut composite_buffer,
                                 &detail_display,
                                 dx,
                                 dy,
                                 0xFFAA00,
-                                WINDOW_WIDTH,
+                                255,
                             );
                         }
                     }
@@ -16977,13 +17423,12 @@ fn main() {
                             cached_net_ping = netplay.ping_ms;
                             cached_net_text = format!("NET {}MS", netplay.ping_ms);
                         }
-                        let nx = SCREEN_X + 8;
-                        let ny = SCREEN_Y + 8;
-                        // Dark background
-                        let tw = cached_net_text.len() * 4 + 4;
-                        for y in ny.saturating_sub(1)..=(ny + 6) {
-                            for x in nx.saturating_sub(2)..=(nx + tw) {
-                                if y < WINDOW_HEIGHT && x < WINDOW_WIDTH {
+                        let nx = SCREEN_X + 12;
+                        let ny = SCREEN_Y + 10;
+                        let tw = crt_hud_text_width(&cached_net_text);
+                        for y in ny.saturating_sub(3)..=(ny + CRT_HUD_LINE_H + 2) {
+                            for x in nx.saturating_sub(5)..=(nx + tw + 5) {
+                                if y < WINDOW_HEIGHT && x < WINDOW_WIDTH && hud_box_in_crt(x, y) {
                                     let idx = y * WINDOW_WIDTH + x;
                                     if idx < composite_buffer.len() {
                                         let p = composite_buffer[idx];
@@ -16995,13 +17440,13 @@ fn main() {
                                 }
                             }
                         }
-                        draw_text(
+                        draw_crt_hud_text(
                             &mut composite_buffer,
                             &cached_net_text,
                             nx,
                             ny,
                             0x44CCFF,
-                            WINDOW_WIDTH,
+                            255,
                         );
                     }
 
@@ -17013,20 +17458,21 @@ fn main() {
                     // Draw eject combo progress overlay (uses previous frame's counter)
                     if game_ui.quit_hold_frames > 0 {
                         let progress = game_ui.quit_hold_frames as f32 / 60.0;
-                        let bar_w: usize = 200;
-                        let bar_h: usize = 8;
+                        let bar_w: usize = 280;
+                        let bar_h: usize = 10;
                         let bar_x = SCREEN_X + (SCREEN_W - bar_w) / 2;
-                        let bar_y = SCREEN_Y + SCREEN_H - 40;
+                        let bar_y = SCREEN_Y + SCREEN_H - 44;
                         let label = "EJECTING CARTRIDGE";
-                        let text_x = bar_x + (bar_w - label.len() * 4) / 2;
-                        let text_y = bar_y - 10;
-                        draw_text(
+                        let text_w = crt_hud_text_width(label);
+                        let text_x = SCREEN_X + SCREEN_W.saturating_sub(text_w) / 2;
+                        let text_y = bar_y - 24;
+                        draw_crt_hud_text(
                             &mut composite_buffer,
                             label,
                             text_x,
                             text_y,
                             0xFFFFFF,
-                            WINDOW_WIDTH,
+                            255,
                         );
                         for y in bar_y..bar_y + bar_h {
                             for x in bar_x..bar_x + bar_w {
@@ -17206,20 +17652,7 @@ fn main() {
                     if overlay_timer > 0 {
                         overlay_timer -= 1;
                         if let Some(ref msg) = overlay_message {
-                            let text_w = msg.len() * 4;
-                            let ox = SCREEN_X + SCREEN_W / 2 - text_w;
-                            let oy = SCREEN_Y + 20;
-                            for y in oy.saturating_sub(2)..=(oy + 8) {
-                                for x in (ox.saturating_sub(4))..=(ox + text_w * 2 + 4) {
-                                    if y < WINDOW_HEIGHT && x < WINDOW_WIDTH {
-                                        let idx = y * WINDOW_WIDTH + x;
-                                        if idx < composite_buffer.len() {
-                                            composite_buffer[idx] = 0x222222;
-                                        }
-                                    }
-                                }
-                            }
-                            draw_text(&mut composite_buffer, msg, ox, oy, 0x44FF44, WINDOW_WIDTH);
+                            draw_overlay_message_toast(&mut composite_buffer, msg);
                         }
                         if overlay_timer == 0 {
                             overlay_message = None;
@@ -17235,6 +17668,13 @@ fn main() {
                         );
                     }
 
+                    apply_tv_panel_button_visual_state(
+                        &mut composite_buffer,
+                        &tv_frame_bg,
+                        config.tv_cabinet_theme,
+                        hovered_panel_btn,
+                        pressed_panel_btn,
+                    );
                     present_window_buffer(&mut window, &composite_buffer)
                         .expect("Failed to update window");
                 } else {
@@ -17479,764 +17919,6 @@ fn handle_input(
         l_held: l_trigger,
         r_held: r_trigger,
         guide_held,
-    }
-}
-
-#[derive(Clone, Copy)]
-struct PixelRect {
-    x: usize,
-    y: usize,
-    w: usize,
-    h: usize,
-}
-
-impl PixelRect {
-    #[inline]
-    fn x2(self) -> usize {
-        self.x + self.w
-    }
-
-    #[inline]
-    fn y2(self) -> usize {
-        self.y + self.h
-    }
-}
-
-#[inline]
-fn rgb(r: u32, g: u32, b: u32) -> u32 {
-    (r.min(255) << 16) | (g.min(255) << 8) | b.min(255)
-}
-
-#[inline]
-fn color_channel(color: u32, shift: u32) -> u32 {
-    (color >> shift) & 0xFF
-}
-
-#[inline]
-fn adjust_color(color: u32, delta: i32) -> u32 {
-    let adjust = |channel: u32| -> u32 { (channel as i32 + delta).clamp(0, 255) as u32 };
-    rgb(
-        adjust(color_channel(color, 16)),
-        adjust(color_channel(color, 8)),
-        adjust(color_channel(color, 0)),
-    )
-}
-
-#[inline]
-fn blend_color(color: u32, target: u32, alpha: f32) -> u32 {
-    let alpha = alpha.clamp(0.0, 1.0);
-    let blend = |src: u32, dst: u32| -> u32 {
-        (src as f32 * (1.0 - alpha) + dst as f32 * alpha).round() as u32
-    };
-    rgb(
-        blend(color_channel(color, 16), color_channel(target, 16)),
-        blend(color_channel(color, 8), color_channel(target, 8)),
-        blend(color_channel(color, 0), color_channel(target, 0)),
-    )
-}
-
-#[inline]
-fn rounded_rect_contains(lx: usize, ly: usize, w: usize, h: usize, radius: usize) -> bool {
-    let radius = radius.min(w / 2).min(h / 2);
-    if radius == 0 {
-        return true;
-    }
-
-    let left = lx < radius;
-    let right = lx >= w - radius;
-    let top = ly < radius;
-    let bottom = ly >= h - radius;
-
-    if (left || right) && (top || bottom) {
-        let cx = if left { radius } else { w - 1 - radius };
-        let cy = if top { radius } else { h - 1 - radius };
-        let dx = lx.abs_diff(cx);
-        let dy = ly.abs_diff(cy);
-        dx * dx + dy * dy <= radius * radius
-    } else {
-        true
-    }
-}
-
-fn draw_rounded_rect<F>(frame: &mut [u32], rect: PixelRect, radius: usize, mut color_at: F)
-where
-    F: FnMut(usize, usize) -> u32,
-{
-    let height = frame.len() / WINDOW_WIDTH;
-    let y_end = rect.y2().min(height);
-    let x_end = rect.x2().min(WINDOW_WIDTH);
-    for y in rect.y..y_end {
-        for x in rect.x..x_end {
-            if rounded_rect_contains(x - rect.x, y - rect.y, rect.w, rect.h, radius) {
-                frame[y * WINDOW_WIDTH + x] = color_at(x, y);
-            }
-        }
-    }
-}
-
-fn draw_hline(frame: &mut [u32], x1: usize, x2: usize, y: usize, color: u32) {
-    if y >= frame.len() / WINDOW_WIDTH {
-        return;
-    }
-    for x in x1..x2.min(WINDOW_WIDTH) {
-        frame[y * WINDOW_WIDTH + x] = color;
-    }
-}
-
-#[inline]
-fn tv_outer_sdf_px(x: f32, y: f32) -> f32 {
-    let half_w = 530.0f32;
-    let cx = WINDOW_WIDTH as f32 * 0.5; // 546.0
-    let nx_cab = ((x - cx) / half_w).clamp(-1.2, 1.2);
-    let crown = 7.0 * (1.0 - nx_cab * nx_cab).max(0.0);
-    let y_top = 19.0 - crown;
-    let y_bot = 860.0;
-    let y_center = (y_top + y_bot) * 0.5;
-    let half_h = (y_bot - y_top) * 0.5;
-    let r = if y < y_center { 22.0 } else { 16.0 };
-    let qx = (x - cx).abs() - (half_w - r);
-    let qy = (y - y_center).abs() - (half_h - r);
-    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
-}
-
-fn draw_perforated_speaker_grille(frame: &mut [u32], rect: PixelRect) {
-    let well = PixelRect {
-        x: rect.x.saturating_sub(6),
-        y: rect.y.saturating_sub(4),
-        w: rect.w + 12,
-        h: rect.h + 8,
-    };
-    draw_rounded_rect(frame, well, 5, |x, y| {
-        let lx = x - well.x;
-        let ly = y - well.y;
-        let top_shadow = if ly < 2 { -11 } else { 0 };
-        let bottom_catch = if ly + 2 >= well.h { 14 } else { 0 };
-        let left_shadow = if lx < 2 { -8 } else { 0 };
-        let right_catch = if lx + 2 >= well.w { 10 } else { 0 };
-        adjust_color(
-            0x1E2127,
-            top_shadow + bottom_catch + left_shadow + right_catch,
-        )
-    });
-
-    let cone_cx = rect.x as f32 + rect.w as f32 * 0.5;
-    let cone_cy = rect.y as f32 + rect.h as f32 * 0.5;
-    let mirror = rect.x > WINDOW_WIDTH / 2;
-    let height = frame.len() / WINDOW_WIDTH;
-
-    for y in rect.y..rect.y2().min(height) {
-        let ly = y - rect.y;
-        let taper = ly * 18 / rect.h.max(1);
-        let x1 = if mirror { rect.x + taper } else { rect.x };
-        let x2 = if mirror {
-            rect.x2()
-        } else {
-            rect.x2().saturating_sub(taper)
-        };
-        let row_slot = ly % 6;
-        let col_offset = if (ly / 6).is_multiple_of(2) { 0 } else { 3 };
-
-        for x in x1..x2.min(WINDOW_WIDTH) {
-            let dist_cone =
-                ((x as f32 - cone_cx).powi(2) * 0.25 + (y as f32 - cone_cy).powi(2)).sqrt();
-            let driver_shade = if dist_cone < 19.0 { -6 } else { 0 };
-            let in_hole = (1..=3).contains(&row_slot) && ((x + col_offset) % 6) < 3;
-            let color = if in_hole {
-                if row_slot == 1 {
-                    adjust_color(0x0B0D10, driver_shade)
-                } else if row_slot == 3 {
-                    adjust_color(0x181B21, driver_shade)
-                } else {
-                    0x07080A
-                }
-            } else if row_slot == 0 {
-                adjust_color(0x363A42, driver_shade / 2)
-            } else {
-                adjust_color(0x282C33, driver_shade / 2)
-            };
-            frame[y * WINDOW_WIDTH + x] = color;
-        }
-    }
-}
-
-fn draw_rca_jack(frame: &mut [u32], cx: usize, cy: usize, ring_color: u32) {
-    let fcx = cx as f32 + 0.5;
-    let fcy = cy as f32 + 0.5;
-    let height = frame.len() / WINDOW_WIDTH;
-    let max_r = 9.0f32;
-    let min_x = cx.saturating_sub(10);
-    let max_x = (cx + 11).min(WINDOW_WIDTH);
-    let min_y = cy.saturating_sub(10);
-    let max_y = (cy + 11).min(height);
-
-    for y in min_y..max_y {
-        for x in min_x..max_x {
-            let dx = (x as f32 + 0.5) - fcx;
-            let dy = (y as f32 + 0.5) - fcy;
-            let dist = dx.hypot(dy);
-            if dist > max_r {
-                continue;
-            }
-            let light = (-dx - dy) * 0.14;
-            let target = if dist < 2.2 {
-                0x050608
-            } else if dist < 3.6 {
-                adjust_color(0xAEB6C2, (light * 38.0) as i32)
-            } else if dist < 6.4 {
-                adjust_color(ring_color, (light * 30.0) as i32)
-            } else if dist < 7.8 {
-                adjust_color(0x838B96, (light * 32.0) as i32)
-            } else {
-                0x0E1014
-            };
-            let cov = (max_r - dist).clamp(0.0, 1.0);
-            let idx = y * WINDOW_WIDTH + x;
-            frame[idx] = blend_color(frame[idx], target, cov);
-        }
-    }
-}
-
-fn draw_tactile_button(frame: &mut [u32], rect: PixelRect, base: u32, is_power: bool) {
-    let well = PixelRect {
-        x: rect.x.saturating_sub(2),
-        y: rect.y.saturating_sub(2),
-        w: rect.w + 4,
-        h: rect.h + 4,
-    };
-    draw_rounded_rect(frame, well, 4, |_, y| {
-        if y == well.y {
-            0x0B0C0F
-        } else if y + 1 == well.y2() {
-            0x454A54
-        } else {
-            0x121418
-        }
-    });
-    draw_rounded_rect(frame, rect, 3, |x, y| {
-        let lx = x - rect.x;
-        let ly = y - rect.y;
-        let top_lip = if ly < 2 { 18 } else { 0 };
-        let bottom_lip = if ly + 2 >= rect.h { -14 } else { 0 };
-        let concave = -(((ly as f32 / rect.h.max(1) as f32) - 0.5).abs() * -6.0) as i32;
-        let power_mark = if is_power
-            && lx >= rect.w / 2 - 1
-            && lx <= rect.w / 2
-            && ly >= 3
-            && ly + 4 <= rect.h
-        {
-            26
-        } else {
-            0
-        };
-        adjust_color(base, top_lip + bottom_lip + concave + power_mark)
-    });
-}
-
-fn draw_ir_window(frame: &mut [u32], rect: PixelRect) {
-    let bezel = PixelRect {
-        x: rect.x.saturating_sub(2),
-        y: rect.y.saturating_sub(2),
-        w: rect.w + 4,
-        h: rect.h + 4,
-    };
-    draw_rounded_rect(frame, bezel, 3, |_, y| {
-        if y == bezel.y {
-            0x0A0B0E
-        } else if y + 1 == bezel.y2() {
-            0x3E434D
-        } else {
-            0x111317
-        }
-    });
-    draw_rounded_rect(frame, rect, 2, |x, y| {
-        let lx = x - rect.x;
-        let ly = y - rect.y;
-        let sheen = if ly < 4 && (4..24).contains(&lx) && (lx + ly * 2) < 26 {
-            16
-        } else {
-            0
-        };
-        let diode_dist = ((lx as f32 - rect.w as f32 * 0.56).powi(2)
-            + (ly as f32 - rect.h as f32 * 0.5).powi(2))
-        .sqrt();
-        let diode_tint = if diode_dist < 4.5 { 10 } else { 0 };
-        rgb(
-            (32 + sheen + diode_tint) as u32,
-            (8 + sheen / 2) as u32,
-            (13 + sheen / 2) as u32,
-        )
-    });
-}
-
-fn draw_led(frame: &mut [u32], cx: usize, cy: usize) {
-    let cx = cx as f32 + 0.5;
-    let cy = cy as f32 + 0.5;
-    let height = frame.len() / WINDOW_WIDTH;
-    let glow_radius = 10.0f32;
-    let outer_radius = 5.5f32;
-    let lens_radius = 4.25f32;
-    let min_x = (cx - glow_radius - 1.0).max(0.0) as usize;
-    let max_x = (cx + glow_radius + 2.0).min(WINDOW_WIDTH as f32) as usize;
-    let min_y = (cy - glow_radius - 1.0).max(0.0) as usize;
-    let max_y = (cy + glow_radius + 2.0).min(height as f32) as usize;
-
-    for y in min_y..max_y {
-        for x in min_x..max_x {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-            let dx = px - cx;
-            let dy = py - cy;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist < glow_radius {
-                let glow = (1.0 - dist / glow_radius).powf(1.7) * 0.30;
-                let idx = y * WINDOW_WIDTH + x;
-                frame[idx] = blend_color(frame[idx], 0x22EE66, glow);
-            }
-        }
-    }
-
-    for y in min_y..max_y {
-        for x in min_x..max_x {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-            let dx = px - cx;
-            let dy = py - cy;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let outer_alpha = (outer_radius + 0.5 - dist).clamp(0.0, 1.0);
-            if outer_alpha <= 0.0 {
-                continue;
-            }
-
-            let idx = y * WINDOW_WIDTH + x;
-            frame[idx] = blend_color(frame[idx], 0x0B120D, outer_alpha);
-
-            let lens_alpha = (lens_radius + 0.5 - dist).clamp(0.0, 1.0);
-            if lens_alpha > 0.0 {
-                let intensity = (1.0 - dist / lens_radius).clamp(0.0, 1.0);
-                let highlight = if px < cx && py < cy { 22 } else { 0 };
-                let lens = rgb(
-                    (36.0 + 88.0 * intensity) as u32 + highlight,
-                    (182.0 + 66.0 * intensity) as u32 + highlight,
-                    (82.0 + 48.0 * intensity) as u32 + highlight / 2,
-                );
-                frame[idx] = blend_color(frame[idx], lens, lens_alpha);
-            }
-        }
-    }
-}
-
-fn draw_standby_led(frame: &mut [u32], cx: usize, cy: usize) {
-    let height = frame.len() / WINDOW_WIDTH;
-    let clear_x0 = cx.saturating_sub(11);
-    let clear_x1 = (cx + 12).min(WINDOW_WIDTH);
-    let clear_y0 = cy.saturating_sub(11);
-    let clear_y1 = (cy + 12).min(height);
-    for y in clear_y0..clear_y1 {
-        let row_off = y * WINDOW_WIDTH;
-        for x in clear_x0..clear_x1 {
-            frame[row_off + x] = 0x181B21;
-        }
-    }
-
-    let cxf = cx as f32 + 0.5;
-    let cyf = cy as f32 + 0.5;
-    let glow_radius = 10.0f32;
-    let outer_radius = 5.5f32;
-    let lens_radius = 4.25f32;
-    let min_x = (cxf - glow_radius - 1.0).max(0.0) as usize;
-    let max_x = (cxf + glow_radius + 2.0).min(WINDOW_WIDTH as f32) as usize;
-    let min_y = (cyf - glow_radius - 1.0).max(0.0) as usize;
-    let max_y = (cyf + glow_radius + 2.0).min(height as f32) as usize;
-
-    for y in min_y..max_y {
-        for x in min_x..max_x {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-            let dx = px - cxf;
-            let dy = py - cyf;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist < glow_radius {
-                let glow = (1.0 - dist / glow_radius).powf(1.7) * 0.28;
-                let idx = y * WINDOW_WIDTH + x;
-                frame[idx] = blend_color(frame[idx], 0xFF2820, glow);
-            }
-        }
-    }
-
-    for y in min_y..max_y {
-        for x in min_x..max_x {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-            let dx = px - cxf;
-            let dy = py - cyf;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let outer_alpha = (outer_radius + 0.5 - dist).clamp(0.0, 1.0);
-            if outer_alpha <= 0.0 {
-                continue;
-            }
-
-            let idx = y * WINDOW_WIDTH + x;
-            frame[idx] = blend_color(frame[idx], 0x16090B, outer_alpha);
-
-            let lens_alpha = (lens_radius + 0.5 - dist).clamp(0.0, 1.0);
-            if lens_alpha > 0.0 {
-                let intensity = (1.0 - dist / lens_radius).clamp(0.0, 1.0);
-                let highlight = if px < cxf && py < cyf { 18 } else { 0 };
-                let lens = rgb(
-                    (172.0 + 76.0 * intensity) as u32 + highlight,
-                    (22.0 + 36.0 * intensity) as u32 + highlight / 2,
-                    (20.0 + 28.0 * intensity) as u32 + highlight / 2,
-                );
-                frame[idx] = blend_color(frame[idx], lens, lens_alpha);
-            }
-        }
-    }
-}
-
-fn restore_tv_panel_led(frame: &mut [u32], tv_frame_bg: &[u32]) {
-    let height = frame.len().min(tv_frame_bg.len()) / WINDOW_WIDTH;
-    let y0 = 812usize.min(height);
-    let y1 = 838usize.min(height);
-    let x0 = 517usize;
-    let x1 = 543usize;
-    for y in y0..y1 {
-        let row_off = y * WINDOW_WIDTH;
-        frame[row_off + x0..row_off + x1].copy_from_slice(&tv_frame_bg[row_off + x0..row_off + x1]);
-    }
-}
-
-fn draw_chrome_emblem(frame: &mut [u32], text: &str, center_x: usize, top_y: usize) {
-    let char_stride = 16usize;
-    let total_w = text.len() * char_stride - 2;
-    let start_x = center_x.saturating_sub(total_w / 2);
-    let height = frame.len() / WINDOW_WIDTH;
-
-    for (ci, ch) in text.chars().enumerate() {
-        let glyph = get_font_glyph(ch);
-        let gx0 = start_x + ci * char_stride;
-        for (row, &bits) in glyph.iter().take(7).enumerate() {
-            let metal = match row {
-                0..=1 => 0xECF0F6,
-                2..=3 => 0xCED5DF,
-                4..=5 => 0xA8B1BE,
-                _ => 0x868F9C,
-            };
-            for col in 0..8usize {
-                if bits & (0x80 >> col) == 0 {
-                    continue;
-                }
-                let px = gx0 + col * 2;
-                let py = top_y + row * 2;
-                for sy in 0..2usize {
-                    for sx in 0..2usize {
-                        let sxp = px + sx + 1;
-                        let syp = py + sy + 1;
-                        if sxp < WINDOW_WIDTH && syp < height {
-                            frame[syp * WINDOW_WIDTH + sxp] = 0x0A0C0F;
-                        }
-                    }
-                }
-                for sy in 0..2usize {
-                    for sx in 0..2usize {
-                        let x = px + sx;
-                        let y = py + sy;
-                        if x < WINDOW_WIDTH && y < height {
-                            frame[y * WINDOW_WIDTH + x] = metal;
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn build_tv_frame(frame: &mut Vec<u32>) {
-    frame.resize(WINDOW_WIDTH * WINDOW_HEIGHT, 0);
-
-    // Light direction coming from overhead + slightly left
-    let light_len = (-0.26f32 * -0.26 + -0.89f32 * -0.89 + 0.38f32 * 0.38).sqrt();
-    let (lx, ly_dir, lz) = (-0.26 / light_len, -0.89 / light_len, 0.38 / light_len);
-    let tv_cx = WINDOW_WIDTH as f32 * 0.5;
-
-    for y in 0..WINDOW_HEIGHT {
-        let py = y as f32 + 0.5;
-        let fy = y as f32 / WINDOW_HEIGHT as f32;
-        for x in 0..WINDOW_WIDTH {
-            let px = x as f32 + 0.5;
-            let fx = x as f32 / WINDOW_WIDTH as f32;
-
-            // Tight studio slate backdrop framing the TV drop shadow
-            let wx = fx - 0.5;
-            let wy = fy - 0.5;
-            let vig = ((wx * wx + wy * wy) * 12.0) as i32;
-            let mut backdrop_rgb = rgb(
-                (58 - vig).clamp(0, 255) as u32,
-                (64 - vig).clamp(0, 255) as u32,
-                (76 - vig).clamp(0, 255) as u32,
-            );
-
-            // Soft 2-stage ambient + cast shadow around arched-crown TV silhouette
-            let outer_d = tv_outer_sdf_px(px, py);
-            if outer_d > -1.0 {
-                let ao_d = tv_outer_sdf_px(px, py - 1.5).max(0.0);
-                let ao = if ao_d < 13.5 {
-                    let t = 1.0 - ao_d / 13.5;
-                    t * t * 0.78
-                } else {
-                    0.0
-                };
-                let cast_d = tv_outer_sdf_px(px - 3.0, py - 7.5).max(0.0);
-                let cast = if cast_d < 19.0 {
-                    let t = 1.0 - cast_d / 19.0;
-                    t * t * 0.62
-                } else {
-                    0.0
-                };
-                backdrop_rgb = blend_color(backdrop_rgb, 0x020305, (ao + cast).clamp(0.0, 0.94));
-            }
-
-            if outer_d > 0.65 {
-                frame[y * WINDOW_WIDTH + x] = backdrop_rgb;
-                continue;
-            }
-
-            // 1990s charcoal-anthracite molded ABS casing
-            let nx_cab = ((px - tv_cx) / 530.0).clamp(-1.0, 1.0);
-            let cyl = (1.0 - nx_cab * nx_cab) * 8.0;
-            let top_light = (1.0 - fy).powf(1.4) * 18.0;
-            let lower_drop = fy * 11.0;
-            let grain = ((x.wrapping_mul(29) ^ y.wrapping_mul(19) ^ (x / 7).wrapping_mul(13)) % 4)
-                as f32
-                - 1.5;
-
-            let mut cab_luma = 44.0 + cyl + top_light - lower_drop + grain;
-
-            // Smoothly tapered side-flank molding groove along left/right cabinet flanks
-            if (42.0..838.0).contains(&py) && ((px - 32.0).abs() < 1.6 || (px - 1060.0).abs() < 1.6)
-            {
-                let v_fade = ((py - 42.0) / 16.0)
-                    .min((838.0 - py) / 16.0)
-                    .clamp(0.0, 1.0);
-                let outer_side = px < 32.0 || px > 1060.0;
-                cab_luma += v_fade * if outer_side { -11.0 } else { 8.0 };
-            }
-
-            let mut tv_pixel = {
-                let l = cab_luma.clamp(12.0, 86.0);
-                rgb(l as u32, (l + 3.0) as u32, (l + 7.0) as u32)
-            };
-
-            // High-contrast sculpted outer metallic silver-slate TV border + dark inner reveal groove
-            if outer_d > -5.4 {
-                let ogx = tv_outer_sdf_px(px + 0.5, py) - tv_outer_sdf_px(px - 0.5, py);
-                let ogy = tv_outer_sdf_px(px, py + 0.5) - tv_outer_sdf_px(px, py - 0.5);
-                let olen = ogx.hypot(ogy).max(1e-5);
-                let onx = ogx / olen;
-                let ony = ogy / olen;
-                let rim_dot = (onx * -0.28 + ony * -0.96).clamp(-1.0, 1.0);
-                if outer_d > -0.85 {
-                    tv_pixel = 0x07090C;
-                } else if outer_d > -3.95 {
-                    let across = 1.0 - ((outer_d + 2.4).abs() / 1.55).clamp(0.0, 1.0);
-                    let border_l = (138.0 + rim_dot * 30.0 + across * 16.0).clamp(108.0, 196.0);
-                    tv_pixel = rgb(
-                        border_l as u32,
-                        (border_l + 5.0).min(255.0) as u32,
-                        (border_l + 12.0).min(255.0) as u32,
-                    );
-                } else {
-                    let groove_t = (1.0 - (outer_d + 4.65).abs() / 0.75).clamp(0.0, 1.0);
-                    tv_pixel = blend_color(tv_pixel, 0x101319, groove_t * 0.85);
-                }
-            }
-
-            // Curved CRT tube bezel funnel + rubber shadow-mask gasket
-            let (tube_d, gx, gy) = crt_tube_sdf_and_grad(px, py);
-            if tube_d < 30.0 {
-                if tube_d < 0.0 {
-                    // Unlit CRT dark green-charcoal phosphor base under screen
-                    tv_pixel = 0x0A0E10;
-                } else if tube_d < 4.5 {
-                    // Deep rubber CRT gasket hugging the curved tube glass
-                    let bead = if tube_d > 3.2 {
-                        let b = 1.0 - (tube_d - 3.85).abs() / 0.65;
-                        b.max(0.0) * 6.0
-                    } else {
-                        0.0
-                    };
-                    let gl = (8.0 + bead).clamp(6.0, 18.0) as u32;
-                    tv_pixel = rgb(gl, gl + 1, gl + 3);
-                } else if tube_d < 26.8 {
-                    // Inward-sloping dished 1990s curved bezel funnel
-                    let wall_t = ((tube_d - 4.5) / 22.3).clamp(0.0, 1.0);
-                    let n_len = (gx * gx + gy * gy + 0.58 * 0.58).sqrt().max(1e-5);
-                    let nx3 = -gx / n_len;
-                    let ny3 = -gy / n_len;
-                    let nz3 = 0.58 / n_len;
-                    let ndotl = (nx3 * lx + ny3 * ly_dir + nz3 * lz).clamp(0.0, 1.0);
-                    let rim_catch =
-                        ((wall_t - 0.88).max(0.0) / 0.12).clamp(0.0, 1.0) * 14.0 * ndotl;
-                    let funnel_l =
-                        (15.0 + wall_t * 15.0 + ndotl * (22.0 + wall_t * 22.0) + rim_catch)
-                            .clamp(11.0, 82.0);
-                    tv_pixel = rgb(
-                        funnel_l as u32,
-                        (funnel_l + 3.0) as u32,
-                        (funnel_l + 7.0) as u32,
-                    );
-                } else {
-                    // Molded curved bezel parting groove separating faceplate mask from funnel
-                    let groove_d = (tube_d - 28.0).abs();
-                    if groove_d < 1.1 {
-                        tv_pixel = adjust_color(tv_pixel, -22);
-                    } else if tube_d > 28.5 {
-                        tv_pixel = adjust_color(tv_pixel, 10);
-                    }
-                }
-            }
-
-            let out = if outer_d < -0.65 {
-                tv_pixel
-            } else {
-                let cov = ((0.65 - outer_d) / 1.30).clamp(0.0, 1.0);
-                blend_color(backdrop_rgb, tv_pixel, cov)
-            };
-            frame[y * WINDOW_WIDTH + x] = out;
-        }
-    }
-
-    // Metallic brushed-chrome "OXIDENES" emblem centered directly beneath curved bezel groove
-    draw_chrome_emblem(frame, "OXIDENES", WINDOW_WIDTH / 2, 772);
-    draw_text(
-        frame,
-        "STEREO",
-        WINDOW_WIDTH / 2 + 80,
-        777,
-        0x8E98A6,
-        WINDOW_WIDTH,
-    );
-
-    // Horizontal lower-apron parting seam across the front housing
-    draw_hline(frame, 34, WINDOW_WIDTH - 34, 790, 0x0C0E11);
-    draw_hline(frame, 34, WINDOW_WIDTH - 34, 791, 0x4E5560);
-
-    // Lower front apron background strip (y = 792..848)
-    draw_rounded_rect(
-        frame,
-        PixelRect {
-            x: 34,
-            y: 792,
-            w: WINDOW_WIDTH - 68,
-            h: 56,
-        },
-        6,
-        |x, y| {
-            let nx_cab = ((x as f32 - 546.0) / 512.0).clamp(-1.0, 1.0);
-            let cyl = (1.0 - nx_cab * nx_cab) * 6.0;
-            let vert = (1.0 - (y - 792) as f32 / 56.0) * 6.0;
-            let base = (31.0 + cyl + vert).clamp(18.0, 48.0) as u32;
-            rgb(base, base + 2, base + 6)
-        },
-    );
-
-    // Left & right perforated 1990s stereo speaker grilles
-    draw_perforated_speaker_grille(
-        frame,
-        PixelRect {
-            x: 48,
-            y: 799,
-            w: 266,
-            h: 43,
-        },
-    );
-    draw_perforated_speaker_grille(
-        frame,
-        PixelRect {
-            x: WINDOW_WIDTH - 48 - 266,
-            y: 799,
-            w: 266,
-            h: 43,
-        },
-    );
-
-    // Center recessed 1990s control & front-A/V bay (x = 328..764, y = 796..845)
-    let control_bay = PixelRect {
-        x: 328,
-        y: 796,
-        w: 436,
-        h: 49,
-    };
-    draw_rounded_rect(frame, control_bay, 6, |_, y| {
-        let ly = y - control_bay.y;
-        if ly < 2 {
-            0x0B0D10
-        } else if ly + 2 >= control_bay.h {
-            0x424751
-        } else {
-            0x181B21
-        }
-    });
-
-    // Front A/V RCA Jack pod (left side of bay): Yellow VIDEO, White L, Red R
-    draw_text(frame, "VIDEO", 350, 805, 0x8F98A5, WINDOW_WIDTH);
-    draw_text(frame, "L", 398, 805, 0x8F98A5, WINDOW_WIDTH);
-    draw_text(frame, "R", 438, 805, 0x8F98A5, WINDOW_WIDTH);
-    draw_rca_jack(frame, 360, 826, 0xE2B52B);
-    draw_rca_jack(frame, 400, 826, 0xDFE4EA);
-    draw_rca_jack(frame, 440, 826, 0xCC3535);
-
-    // Pod divider seams
-    for sep_x in [470usize, 602usize] {
-        for y in 803..839 {
-            frame[y * WINDOW_WIDTH + sep_x] = 0x0C0E12;
-            frame[y * WINDOW_WIDTH + sep_x + 1] = 0x2A2E37;
-        }
-    }
-
-    // Power push button + green LED + smoked-ruby IR remote sensor pod
-    draw_text(frame, "PWR", 495, 805, 0x8F98A5, WINDOW_WIDTH);
-    draw_tactile_button(
-        frame,
-        PixelRect {
-            x: 486,
-            y: 817,
-            w: 28,
-            h: 15,
-        },
-        0x363A43,
-        true,
-    );
-    draw_led(frame, 529, 824);
-    draw_text(frame, "IR", 563, 805, 0x7A8390, WINDOW_WIDTH);
-    draw_ir_window(
-        frame,
-        PixelRect {
-            x: 545,
-            y: 816,
-            w: 44,
-            h: 17,
-        },
-    );
-
-    // Tactile channel / volume / AV rocker pills (right side of bay)
-    draw_text(frame, "AV", 620, 805, 0x8F98A5, WINDOW_WIDTH);
-    draw_text(frame, "VOL -", 646, 805, 0x8F98A5, WINDOW_WIDTH);
-    draw_text(frame, "+", 679, 805, 0x8F98A5, WINDOW_WIDTH);
-    draw_text(frame, "CH -", 704, 805, 0x8F98A5, WINDOW_WIDTH);
-    draw_text(frame, "+", 735, 805, 0x8F98A5, WINDOW_WIDTH);
-    for (i, bx) in [614usize, 642, 670, 698, 726].into_iter().enumerate() {
-        let base = if i == 0 { 0x31353D } else { 0x393E47 };
-        draw_tactile_button(
-            frame,
-            PixelRect {
-                x: bx,
-                y: 818,
-                w: 22,
-                h: 14,
-            },
-            base,
-            false,
-        );
     }
 }
 
@@ -18773,79 +18455,6 @@ fn apply_chromatic_aberration(
     }
 }
 
-fn get_small_glyph(ch: char) -> [u8; 5] {
-    match ch.to_ascii_uppercase() {
-        'A' => [0b111, 0b101, 0b111, 0b101, 0b101],
-        'B' => [0b110, 0b101, 0b110, 0b101, 0b110],
-        'C' => [0b111, 0b100, 0b100, 0b100, 0b111],
-        'D' => [0b110, 0b101, 0b101, 0b101, 0b110],
-        'E' => [0b111, 0b100, 0b110, 0b100, 0b111],
-        'F' => [0b111, 0b100, 0b110, 0b100, 0b100],
-        'G' => [0b111, 0b100, 0b101, 0b101, 0b111],
-        'H' => [0b101, 0b101, 0b111, 0b101, 0b101],
-        'I' => [0b111, 0b010, 0b010, 0b010, 0b111],
-        'J' => [0b001, 0b001, 0b001, 0b101, 0b111],
-        'K' => [0b101, 0b110, 0b100, 0b110, 0b101],
-        'L' => [0b100, 0b100, 0b100, 0b100, 0b111],
-        'M' => [0b101, 0b111, 0b111, 0b101, 0b101],
-        'N' => [0b111, 0b101, 0b101, 0b101, 0b101],
-        'O' => [0b111, 0b101, 0b101, 0b101, 0b111],
-        'P' => [0b111, 0b101, 0b111, 0b100, 0b100],
-        'Q' => [0b111, 0b101, 0b101, 0b111, 0b001],
-        'R' => [0b111, 0b101, 0b111, 0b110, 0b101],
-        'S' => [0b111, 0b100, 0b111, 0b001, 0b111],
-        'T' => [0b111, 0b010, 0b010, 0b010, 0b010],
-        'U' => [0b101, 0b101, 0b101, 0b101, 0b111],
-        'V' => [0b101, 0b101, 0b101, 0b101, 0b010],
-        'W' => [0b101, 0b101, 0b111, 0b111, 0b101],
-        'X' => [0b101, 0b101, 0b010, 0b101, 0b101],
-        'Y' => [0b101, 0b101, 0b010, 0b010, 0b010],
-        'Z' => [0b111, 0b001, 0b010, 0b100, 0b111],
-        '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
-        '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
-        '2' => [0b111, 0b001, 0b111, 0b100, 0b111],
-        '3' => [0b111, 0b001, 0b111, 0b001, 0b111],
-        '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
-        '5' => [0b111, 0b100, 0b111, 0b001, 0b111],
-        '6' => [0b111, 0b100, 0b111, 0b101, 0b111],
-        '7' => [0b111, 0b001, 0b001, 0b010, 0b010],
-        '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
-        '9' => [0b111, 0b101, 0b111, 0b001, 0b111],
-        '-' => [0b000, 0b000, 0b111, 0b000, 0b000],
-        '+' => [0b000, 0b010, 0b111, 0b010, 0b000],
-        '/' => [0b001, 0b001, 0b010, 0b100, 0b100],
-        ':' => [0b000, 0b010, 0b000, 0b010, 0b000],
-        '.' => [0b000, 0b000, 0b000, 0b000, 0b010],
-        _ => [0b000, 0b000, 0b000, 0b000, 0b000],
-    }
-}
-
-fn draw_text(
-    frame: &mut [u32],
-    text: &str,
-    start_x: usize,
-    start_y: usize,
-    color: u32,
-    stride: usize,
-) {
-    let mut cursor_x = start_x;
-    for ch in text.chars() {
-        let glyph = get_small_glyph(ch);
-        for (row, &bits) in glyph.iter().enumerate() {
-            for col in 0..3 {
-                if bits & (0b100 >> col) != 0 {
-                    let px = cursor_x + col;
-                    let py = start_y + row;
-                    if px < stride && py * stride + px < frame.len() {
-                        frame[py * stride + px] = color;
-                    }
-                }
-            }
-        }
-        cursor_x += 4; // 3px char + 1px gap
-    }
-}
-
 /// Read joypad state as a byte (bit layout: A=0, B=1, Select=2, Start=3, Up=4, Down=5, Left=6, Right=7)
 fn joypad_to_byte(bus: &Bus, player: u8) -> u8 {
     let jp = if player == 1 {
@@ -18943,7 +18552,7 @@ fn fmt_detail_line(buf: &mut String, snap: &PerfSnapshot) {
 /// When the rewind bar is visible, move the FPS line down one row so both
 /// overlays remain readable.
 fn perf_basic_overlay_y(has_rewind_bar: bool) -> usize {
-    SCREEN_Y + if has_rewind_bar { 20 } else { 8 }
+    SCREEN_Y + if has_rewind_bar { 28 } else { 10 }
 }
 
 /// Chooses the y-position for the Detailed metrics row.
@@ -18951,7 +18560,25 @@ fn perf_basic_overlay_y(has_rewind_bar: bool) -> usize {
 /// REC/PLAY already occupies the second overlay row, so Detailed metrics move
 /// down one line when that transport HUD is visible.
 fn perf_detail_overlay_y(has_transport_hud: bool) -> usize {
-    SCREEN_Y + if has_transport_hud { 32 } else { 20 }
+    SCREEN_Y + if has_transport_hud { 58 } else { 34 }
+}
+
+/// Starting y-position for the top-right achievement toast stack.
+/// Shifts below the perf FPS line when both rewind and perf overlays are visible.
+fn achievement_toast_start_y(has_rewind_bar: bool, perf_visible: bool) -> usize {
+    SCREEN_Y
+        + if has_rewind_bar && perf_visible {
+            56
+        } else {
+            46
+        }
+}
+
+/// True when a window pixel falls inside the curved CRT glass aperture so HUD
+/// backing boxes never bleed into the inner bezel corners.
+#[inline]
+fn hud_box_in_crt(x: usize, y: usize) -> bool {
+    crt_tube_sdf_px(x as f32 + 0.5, y as f32 + 0.5) < 0.0
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -19278,12 +18905,12 @@ mod tests {
     fn perf_detail_overlay_row_avoids_transport_hud() {
         assert_eq!(
             perf_detail_overlay_y(false),
-            SCREEN_Y + 20,
+            SCREEN_Y + 34,
             "without REC/PLAY, detail line stays on the second row"
         );
         assert_eq!(
             perf_detail_overlay_y(true),
-            SCREEN_Y + 32,
+            SCREEN_Y + 58,
             "with REC/PLAY, detail line shifts down to avoid overlap"
         );
     }
@@ -19293,12 +18920,12 @@ mod tests {
     fn perf_basic_overlay_row_avoids_rewind_bar() {
         assert_eq!(
             perf_basic_overlay_y(false),
-            SCREEN_Y + 8,
+            SCREEN_Y + 10,
             "without rewind bar, basic FPS line stays on the top row"
         );
         assert_eq!(
             perf_basic_overlay_y(true),
-            SCREEN_Y + 20,
+            SCREEN_Y + 28,
             "with rewind bar, basic FPS line shifts down to avoid overlap"
         );
     }
@@ -19401,7 +19028,7 @@ mod tests {
         );
 
         let mut tv_frame_bg = Vec::new();
-        build_tv_frame(&mut tv_frame_bg);
+        build_tv_frame_for_theme(&mut tv_frame_bg, TvCabinetTheme::CharcoalXbr1990);
         let crt_buf = vec![0x00FF8040u32; SCREEN_W * SCREEN_H];
         let mut composite = vec![0x00123456u32; WINDOW_WIDTH * WINDOW_HEIGHT];
 
@@ -19422,7 +19049,7 @@ mod tests {
         assert_eq!(WINDOW_HEIGHT, 880);
 
         let mut frame = Vec::new();
-        build_tv_frame(&mut frame);
+        build_tv_frame_for_theme(&mut frame, TvCabinetTheme::CharcoalXbr1990);
         let luma_at = |x: usize, y: usize| -> u32 {
             let p = frame[y * WINDOW_WIDTH + x];
             let r = (p >> 16) & 0xFF;
@@ -20418,6 +20045,8 @@ mod tests {
                 &rom_name,
                 &rom_path,
                 &root,
+                None,
+                false,
             );
             assert!(matches!(ui.submenu, PauseSubMenu::Tools { selected: 0 }));
 
@@ -20439,6 +20068,8 @@ mod tests {
                 &rom_name,
                 &rom_path,
                 &root,
+                None,
+                false,
             );
             assert!(matches!(ui.submenu, PauseSubMenu::Cheats { .. }));
 
@@ -20464,6 +20095,8 @@ mod tests {
                 &rom_name,
                 &rom_path,
                 &root,
+                None,
+                false,
             );
             assert!(matches!(ui.submenu, PauseSubMenu::Tools { .. }));
 
@@ -20485,6 +20118,8 @@ mod tests {
                 &rom_name,
                 &rom_path,
                 &root,
+                None,
+                false,
             );
             assert_eq!(ui.submenu, PauseSubMenu::None);
 
@@ -20512,6 +20147,8 @@ mod tests {
                 &rom_name,
                 &rom_path,
                 &root,
+                None,
+                false,
             );
             assert_eq!(ui.pause_selected, PauseMainItem::EjectCartridge as usize);
 
@@ -20533,6 +20170,8 @@ mod tests {
                 &rom_name,
                 &rom_path,
                 &root,
+                None,
+                false,
             );
             assert!(res.eject_to_metaos && res.save_sram_on_eject);
 
@@ -20706,7 +20345,7 @@ mod tests {
             let mut glass = cfg.glass_intensity;
             let mut compositor = CabinetCompositor::new(&cfg);
             let mut crt_tables = compositor.as_table_refs();
-            let mut sel = 3usize;
+            let mut sel = 4usize;
             let mut flash = 0u8;
             let right = MenuInput {
                 right: true,
@@ -20769,6 +20408,8 @@ mod tests {
                 &rom_name,
                 &rom_path,
                 &root,
+                Some(&cfg_file),
+                false,
             );
             assert_eq!(cfg.audio_volume, 74);
             assert_eq!(res_up.sync_audio_volume, Some(74));
@@ -20795,6 +20436,8 @@ mod tests {
                 &rom_name,
                 &rom_path,
                 &root,
+                Some(&cfg_file),
+                false,
             );
             assert_eq!(cfg.audio_volume, 73);
             assert_eq!(res_dn.sync_audio_volume, Some(73));
@@ -20818,6 +20461,8 @@ mod tests {
                 &rom_name,
                 &rom_path,
                 &root,
+                Some(&cfg_file),
+                false,
             );
             assert!(!cfg.crt_enabled);
             assert_eq!(res_crt.sync_crt_enabled, Some(false));
@@ -20835,7 +20480,7 @@ mod tests {
             let mut compositor = CabinetCompositor::new(&cfg);
             let mut glass = cfg.glass_intensity;
 
-            // CRT Settings stepper adjusts CRT GLOW (2) and CONTRAST (10), returning to Settings[5] on BACK (11)
+            // CRT Settings stepper adjusts CRT GLOW (2) and CONTRAST (10), returning to Settings[6] on BACK (11)
             let mut sel = 2usize;
             let mut dirty = false;
             let mut flash = 0u8;
@@ -20878,10 +20523,13 @@ mod tests {
             };
             assert!(matches!(
                 crt_res,
-                SubMenuStepResult::ToSubMenu(SubMenu::Settings { selected: 5, .. })
+                SubMenuStepResult::ToSubMenu(SubMenu::Settings {
+                    selected: SETTINGS_IDX_CRT_SETTINGS,
+                    ..
+                })
             ));
 
-            // Input Settings index 0 toggles DirectAb -> AltBy and index 8 (BACK) exits to Settings[6]
+            // Input Settings index 0 toggles DirectAb -> AltBy and index 8 (BACK) exits to Settings[7]
             let mut menu = MenuState::new();
             menu.submenu = Some(SubMenu::InputSettings(InputSettingsState {
                 tab: 2,
@@ -20934,7 +20582,10 @@ mod tests {
             );
             assert!(matches!(
                 menu.submenu,
-                Some(SubMenu::Settings { selected: 6, .. })
+                Some(SubMenu::Settings {
+                    selected: SETTINGS_IDX_INPUT,
+                    ..
+                })
             ));
 
             // FolderSetup: Backspace moves to parent and stays; Back cancels immediately
@@ -21010,13 +20661,18 @@ mod tests {
             ));
 
             // TV bezel button hit testing
-            assert_eq!(hit_test_tv_panel(500, 820), Some(TvPanelButton::Power));
-            assert_eq!(hit_test_tv_panel(620, 820), Some(TvPanelButton::Av));
-            assert_eq!(hit_test_tv_panel(650, 820), Some(TvPanelButton::VolDown));
-            assert_eq!(hit_test_tv_panel(680, 820), Some(TvPanelButton::VolUp));
-            assert_eq!(hit_test_tv_panel(710, 820), Some(TvPanelButton::ChDown));
-            assert_eq!(hit_test_tv_panel(735, 820), Some(TvPanelButton::ChUp));
-            assert_eq!(hit_test_tv_panel(500, 790), None);
+            let layout_1a = tv_cabinet_layout(TvCabinetTheme::CharcoalXbr1990);
+            for btn in TvPanelButton::ALL {
+                let r = layout_1a.rect_for(btn);
+                assert_eq!(
+                    hit_test_tv_panel(TvCabinetTheme::CharcoalXbr1990, r.cx(), r.cy()),
+                    Some(btn)
+                );
+            }
+            assert_eq!(
+                hit_test_tv_panel(TvCabinetTheme::CharcoalXbr1990, 500, 790),
+                None
+            );
 
             // Coordinate transforms (1:1, letterboxed 1920x1080, CRT inverse mapping)
             assert_eq!(
@@ -21093,7 +20749,7 @@ mod tests {
         #[test]
         fn composite_screen_with_glass_matches_two_pass_reference() {
             let mut tv_frame_bg = Vec::new();
-            build_tv_frame(&mut tv_frame_bg);
+            build_tv_frame_for_theme(&mut tv_frame_bg, TvCabinetTheme::default());
             let curve = build_screen_curve_table();
             let glare = build_glare_table();
             let thickness = build_glass_thickness_table();
@@ -21326,15 +20982,15 @@ mod tests {
         }
 
         #[test]
-        fn bezel_ambient_glow_is_universal_across_dark_and_bright_games() {
+        fn bezel_ambient_glow_casts_universal_aura_and_directional_reflections() {
             let mut tv_bg = Vec::new();
-            build_tv_frame(&mut tv_bg);
+            build_tv_frame_for_theme(&mut tv_bg, TvCabinetTheme::CharcoalXbr1990);
             let table = build_bezel_glow_table();
             assert!(!table.cells.is_empty());
+            assert!(!table.zone_samples.is_empty());
 
+            // 1. Pitch-black screen still casts universal CRT phosphor aura onto the bezel.
             let dark_space_crt = vec![0u32; SCREEN_W * SCREEN_H];
-            let bright_sky_crt = vec![0x0080FFu32; SCREEN_W * SCREEN_H];
-
             let mut comp_dark = tv_bg.clone();
             let mut state_dark = [[0u16; 3]; BEZEL_GLOW_ZONES];
             apply_bezel_ambient_glow(
@@ -21347,42 +21003,232 @@ mod tests {
             );
             assert_ne!(
                 comp_dark, tv_bg,
-                "powered CRT tube must cast universal ambient phosphor light onto curved bezel even on dark space games"
+                "powered CRT tube must cast universal ambient phosphor light onto curved bezel even on pitch-black frames"
             );
 
-            let mut comp_bright = tv_bg.clone();
-            let mut state_bright = [[0u16; 3]; BEZEL_GLOW_ZONES];
+            // 2. Split sky-blue top / amber-orange bottom scene casts distinct directional reflections.
+            let mut split_crt = vec![0u32; SCREEN_W * SCREEN_H];
+            for y in 0..SCREEN_H {
+                let color = if y < SCREEN_H / 2 {
+                    0x0044AAFFu32
+                } else {
+                    0x00FF8822u32
+                };
+                split_crt[y * SCREEN_W..(y + 1) * SCREEN_W].fill(color);
+            }
+            let mut comp_split = tv_bg.clone();
+            let mut state_split = [[0u16; 3]; BEZEL_GLOW_ZONES];
             apply_bezel_ambient_glow(
-                &mut comp_bright,
+                &mut comp_split,
                 &tv_bg,
-                &bright_sky_crt,
+                &split_crt,
                 &table,
-                &mut state_bright,
-                80,
+                &mut state_split,
+                85,
             );
-            assert_eq!(
-                comp_dark, comp_bright,
-                "bezel ambient glow must be universal across dark and bright games at equal glow_intensity"
-            );
-
-            let probe_idx = table.cells[table.cells.len() / 2].dst_idx as usize;
-            let lit_b = comp_dark[probe_idx] & 0xFF;
-            let base_b = tv_bg[probe_idx] & 0xFF;
+            let top_idx = (SCREEN_Y - 10) * WINDOW_WIDTH + SCREEN_X + SCREEN_W / 2;
+            let bot_idx = (SCREEN_Y + SCREEN_H + 10) * WINDOW_WIDTH + SCREEN_X + SCREEN_W / 2;
+            let top_p = comp_split[top_idx];
+            let bot_p = comp_split[bot_idx];
+            let top_b_minus_r = (top_p & 0xFF) as i32 - ((top_p >> 16) & 0xFF) as i32;
+            let bot_r_minus_b = ((bot_p >> 16) & 0xFF) as i32 - (bot_p & 0xFF) as i32;
             assert!(
-                lit_b > base_b,
-                "expected lit bezel blue channel > unlit bezel ({lit_b} vs {base_b})"
+                top_b_minus_r > 12,
+                "expected sky-blue top bezel reflection (b-r={top_b_minus_r}, top={top_p:#08X})"
+            );
+            assert!(
+                bot_r_minus_b > 12,
+                "expected warm amber bottom bezel reflection (r-b={bot_r_minus_b}, bot={bot_p:#08X})"
             );
 
-            // Setting glow_intensity to 0 (or disabling CRT filter) restores exact unlit tv_frame_bg
+            // 3. Setting glow_intensity to 0 restores exact unlit tv_frame_bg.
             apply_bezel_ambient_glow(
-                &mut comp_dark,
+                &mut comp_split,
                 &tv_bg,
-                &bright_sky_crt,
+                &split_crt,
                 &table,
-                &mut state_dark,
+                &mut state_split,
                 0,
             );
-            assert_eq!(comp_dark, tv_bg);
+            assert_eq!(comp_split, tv_bg);
+            assert!(state_split.iter().all(|rgb| *rgb == [0, 0, 0]));
+        }
+
+        #[test]
+        fn tv_theme_switches_via_settings_and_pause_menu() {
+            let mut cfg = EmulatorConfig::default();
+            let mut compositor = CabinetCompositor::new(&cfg);
+            let mut crt_en = cfg.crt_enabled;
+            let mut barrel = cfg.barrel_distortion;
+            let mut vol = cfg.audio_volume;
+            let mut glass = cfg.glass_intensity;
+            let mut sel = SETTINGS_IDX_TV_STYLE;
+            let mut flash = 0u8;
+
+            let right = MenuInput {
+                right: true,
+                ..Default::default()
+            };
+            let left = MenuInput {
+                left: true,
+                ..Default::default()
+            };
+            let enter = MenuInput {
+                confirm: true,
+                ..Default::default()
+            };
+
+            // Settings row 0 cycles forward through all 6 themes and wraps cleanly.
+            for expected in TvCabinetTheme::ALL.into_iter().skip(1) {
+                let mut refs = compositor.as_table_refs();
+                let (_, sound, _) = step_settings_input(
+                    &mut sel,
+                    &mut flash,
+                    &right,
+                    &mut cfg,
+                    None,
+                    false,
+                    &mut crt_en,
+                    &mut barrel,
+                    &mut vol,
+                    &mut glass,
+                    &mut refs,
+                );
+                assert_eq!(cfg.tv_cabinet_theme, expected);
+                assert_eq!(sound, Some(PauseSoundEvent::Confirm));
+                assert_eq!(flash, 8);
+            }
+            {
+                let mut refs = compositor.as_table_refs();
+                step_settings_input(
+                    &mut sel,
+                    &mut flash,
+                    &enter,
+                    &mut cfg,
+                    None,
+                    false,
+                    &mut crt_en,
+                    &mut barrel,
+                    &mut vol,
+                    &mut glass,
+                    &mut refs,
+                );
+            }
+            assert_eq!(cfg.tv_cabinet_theme, TvCabinetTheme::CharcoalXbr1990);
+            {
+                let mut refs = compositor.as_table_refs();
+                step_settings_input(
+                    &mut sel,
+                    &mut flash,
+                    &left,
+                    &mut cfg,
+                    None,
+                    false,
+                    &mut crt_en,
+                    &mut barrel,
+                    &mut vol,
+                    &mut glass,
+                    &mut refs,
+                );
+            }
+            assert_eq!(cfg.tv_cabinet_theme, TvCabinetTheme::AnthraciteVisor1992);
+
+            // PauseMainItem::TvCabinet cycles forward/back and persists strictly to explicit config path.
+            let root = ui_temp_dir("pause-tv-theme");
+            fs::create_dir_all(&root).unwrap();
+            let cfg_file = root.join("pause_config.json");
+            save_config_to_path(&cfg, &cfg_file);
+            let mut ui = GameUiState::new();
+            ui.paused = true;
+            ui.pause_selected = PauseMainItem::TvCabinet as usize;
+            let mut bus = make_state_test_bus();
+            let mut cpu = Cpu::new();
+            let mut fav_v = Vec::new();
+            let mut rec_v = Vec::new();
+            let mut netplay = NetplaySession::new();
+            let mut script_engine = None;
+            let mut recorder = InputRecording::new([0u8; 32]);
+            let mut port_in = String::new();
+            let mut ip_in = String::new();
+            let rom_name = "test".to_string();
+            let rom_path = String::new();
+            let res_prev = step_pause_ui_interaction(
+                &mut ui,
+                &left,
+                &[],
+                &mut bus,
+                &mut cpu,
+                &mut cfg,
+                &mut fav_v,
+                &mut rec_v,
+                &mut netplay,
+                &mut script_engine,
+                None,
+                &mut recorder,
+                &mut port_in,
+                &mut ip_in,
+                &rom_name,
+                &rom_path,
+                &root,
+                Some(&cfg_file),
+                false,
+            );
+            assert_eq!(cfg.tv_cabinet_theme, TvCabinetTheme::Stereo91Wings);
+            assert_eq!(
+                res_prev.sync_tv_cabinet_theme,
+                Some(TvCabinetTheme::Stereo91Wings)
+            );
+            assert_eq!(
+                load_config_from_path(&cfg_file).tv_cabinet_theme,
+                TvCabinetTheme::Stereo91Wings,
+                "pause menu must persist TvCabinet change to explicit --config path"
+            );
+            let res_next = step_pause_ui_interaction(
+                &mut ui,
+                &right,
+                &[],
+                &mut bus,
+                &mut cpu,
+                &mut cfg,
+                &mut fav_v,
+                &mut rec_v,
+                &mut netplay,
+                &mut script_engine,
+                None,
+                &mut recorder,
+                &mut port_in,
+                &mut ip_in,
+                &rom_name,
+                &rom_path,
+                &root,
+                Some(&cfg_file),
+                false,
+            );
+            assert_eq!(cfg.tv_cabinet_theme, TvCabinetTheme::AnthraciteVisor1992);
+            assert_eq!(
+                res_next.sync_tv_cabinet_theme,
+                Some(TvCabinetTheme::AnthraciteVisor1992)
+            );
+            assert_eq!(
+                load_config_from_path(&cfg_file).tv_cabinet_theme,
+                TvCabinetTheme::AnthraciteVisor1992
+            );
+            assert!(ui.paused);
+
+            // R3 HUD layout checks: toast #0 clears perf FPS line during rewind, corners clip to tube SDF.
+            let fps_bottom = perf_basic_overlay_y(true) + CRT_HUD_LINE_H + 2;
+            let toast_top = achievement_toast_start_y(true, true).saturating_sub(4);
+            assert!(
+                toast_top > fps_bottom,
+                "toast top ({toast_top}) must clear rewind FPS bottom ({fps_bottom})"
+            );
+            assert!(!hud_box_in_crt(SCREEN_X + 2, SCREEN_Y + 2));
+            assert!(hud_box_in_crt(
+                SCREEN_X + SCREEN_W / 2,
+                SCREEN_Y + SCREEN_H / 2
+            ));
+
+            let _ = fs::remove_dir_all(root);
         }
 
         #[test]

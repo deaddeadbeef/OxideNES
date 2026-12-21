@@ -127,6 +127,96 @@ pub struct InputBindings {
     pub controller_p2: ControllerBindings,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TvCabinetTheme {
+    #[default]
+    CharcoalXbr1990,
+    TitaniumHifi1991,
+    WalnutSilver1987,
+    RosewoodBrass1988,
+    Stereo91Wings,
+    AnthraciteVisor1992,
+}
+
+impl TvCabinetTheme {
+    pub const ALL: [TvCabinetTheme; 6] = [
+        Self::CharcoalXbr1990,
+        Self::TitaniumHifi1991,
+        Self::WalnutSilver1987,
+        Self::RosewoodBrass1988,
+        Self::Stereo91Wings,
+        Self::AnthraciteVisor1992,
+    ];
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&t| t == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let idx = Self::ALL.iter().position(|&t| t == self).unwrap_or(0);
+        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+
+    pub fn parse_cli(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "1a" | "charcoal-xbr" | "charcoal_xbr" | "charcoal_xbr1990" | "charcoal_xbr_1990" => {
+                Some(Self::CharcoalXbr1990)
+            }
+            "1b" | "titanium-hifi" | "titanium_hifi" | "titanium_hifi1991"
+            | "titanium_hifi_1991" => Some(Self::TitaniumHifi1991),
+            "2a" | "walnut-silver" | "walnut_silver" | "walnut_silver1987"
+            | "walnut_silver_1987" => Some(Self::WalnutSilver1987),
+            "2b"
+            | "rosewood-brass"
+            | "rosewood_brass"
+            | "rosewood_brass1988"
+            | "rosewood_brass_1988" => Some(Self::RosewoodBrass1988),
+            "3a" | "stereo91-wings" | "stereo91_wings" => Some(Self::Stereo91Wings),
+            "3b"
+            | "anthracite-visor"
+            | "anthracite_visor"
+            | "anthracite_visor1992"
+            | "anthracite_visor_1992" => Some(Self::AnthraciteVisor1992),
+            _ => None,
+        }
+    }
+
+    pub fn short_menu_label(self) -> &'static str {
+        match self {
+            Self::CharcoalXbr1990 => "90 CHARCOAL XBR",
+            Self::TitaniumHifi1991 => "91 TITANIUM HIFI",
+            Self::WalnutSilver1987 => "87 WALNUT SILVER",
+            Self::RosewoodBrass1988 => "88 ROSEWD BRASS",
+            Self::Stereo91Wings => "91 STEREO WINGS",
+            Self::AnthraciteVisor1992 => "92 ANTHRAC VISOR",
+        }
+    }
+
+    pub fn pause_short_label(self) -> &'static str {
+        match self {
+            Self::CharcoalXbr1990 => "90 XBR",
+            Self::TitaniumHifi1991 => "91 HIFI",
+            Self::WalnutSilver1987 => "87 WOOD",
+            Self::RosewoodBrass1988 => "88 ROSE",
+            Self::Stereo91Wings => "91 ST91",
+            Self::AnthraciteVisor1992 => "92 VISR",
+        }
+    }
+
+    pub fn full_label(self) -> &'static str {
+        match self {
+            Self::CharcoalXbr1990 => "1990 CHARCOAL XBR",
+            Self::TitaniumHifi1991 => "1991 TITANIUM HI-FI",
+            Self::WalnutSilver1987 => "1987 WALNUT & SILVER",
+            Self::RosewoodBrass1988 => "1988 ROSEWOOD & BRASS",
+            Self::Stereo91Wings => "1991 STEREO91 WINGS",
+            Self::AnthraciteVisor1992 => "1992 ANTHRACITE VISOR",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct EmulatorConfig {
     pub recent_games: Vec<String>,
@@ -161,6 +251,27 @@ pub struct EmulatorConfig {
     pub tv_curved_default_applied: bool,
     #[serde(default)]
     pub controller_ab_default_applied: bool,
+    #[serde(default)]
+    pub tv_cabinet_theme: TvCabinetTheme,
+    /// When `--tv-theme` overrides the cabinet in memory, stores the persisted
+    /// theme so unrelated saves never overwrite disk until the user explicitly
+    /// changes the theme in UI.
+    #[serde(skip)]
+    pub unsaved_tv_theme_persisted: Option<TvCabinetTheme>,
+}
+
+impl EmulatorConfig {
+    pub fn apply_cli_tv_theme_override(&mut self, theme: TvCabinetTheme) {
+        if self.unsaved_tv_theme_persisted.is_none() {
+            self.unsaved_tv_theme_persisted = Some(self.tv_cabinet_theme);
+        }
+        self.tv_cabinet_theme = theme;
+    }
+
+    pub fn set_tv_cabinet_theme_persisted(&mut self, theme: TvCabinetTheme) {
+        self.tv_cabinet_theme = theme;
+        self.unsaved_tv_theme_persisted = None;
+    }
 }
 
 impl Default for KeyBindings {
@@ -246,6 +357,8 @@ impl Default for EmulatorConfig {
             watch_directories: Vec::new(),
             tv_curved_default_applied: true,
             controller_ab_default_applied: true,
+            tv_cabinet_theme: TvCabinetTheme::default(),
+            unsaved_tv_theme_persisted: None,
         }
     }
 }
@@ -364,7 +477,18 @@ pub fn save_config_to_path(cfg: &EmulatorConfig, path: &Path) {
     if let Some(dir) = path.parent() {
         let _ = fs::create_dir_all(dir);
     }
-    if let Ok(data) = serde_json::to_string_pretty(cfg) {
+    let persisted_copy;
+    let to_write = if let Some(persisted) = cfg.unsaved_tv_theme_persisted {
+        persisted_copy = EmulatorConfig {
+            tv_cabinet_theme: persisted,
+            unsaved_tv_theme_persisted: None,
+            ..cfg.clone()
+        };
+        &persisted_copy
+    } else {
+        cfg
+    };
+    if let Ok(data) = serde_json::to_string_pretty(to_write) {
         let _ = fs::write(path, data);
     }
 }
@@ -767,6 +891,108 @@ mod tests {
             ControllerLayoutPreset::AltBy
         );
         assert!(reloaded.controller_ab_default_applied);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tv_cabinet_theme_cycles_parses_and_round_trips_serde() {
+        let mut t = TvCabinetTheme::default();
+        assert_eq!(t, TvCabinetTheme::CharcoalXbr1990);
+        for expected in TvCabinetTheme::ALL {
+            assert_eq!(t, expected);
+            t = t.next();
+        }
+        assert_eq!(t, TvCabinetTheme::CharcoalXbr1990);
+        for expected in TvCabinetTheme::ALL.into_iter().rev() {
+            t = t.prev();
+            assert_eq!(t, expected);
+        }
+
+        let cases = [
+            ("1a", TvCabinetTheme::CharcoalXbr1990),
+            ("charcoal-xbr", TvCabinetTheme::CharcoalXbr1990),
+            ("1B", TvCabinetTheme::TitaniumHifi1991),
+            ("titanium-hifi", TvCabinetTheme::TitaniumHifi1991),
+            ("2a", TvCabinetTheme::WalnutSilver1987),
+            ("walnut-silver", TvCabinetTheme::WalnutSilver1987),
+            ("2b", TvCabinetTheme::RosewoodBrass1988),
+            ("rosewood-brass", TvCabinetTheme::RosewoodBrass1988),
+            ("3a", TvCabinetTheme::Stereo91Wings),
+            ("stereo91-wings", TvCabinetTheme::Stereo91Wings),
+            ("3b", TvCabinetTheme::AnthraciteVisor1992),
+            ("anthracite-visor", TvCabinetTheme::AnthraciteVisor1992),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(TvCabinetTheme::parse_cli(raw), Some(expected), "raw={raw}");
+        }
+        assert_eq!(TvCabinetTheme::parse_cli("unknown"), None);
+
+        let path = temp_config_path("tv_theme_roundtrip");
+        let dir = path.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&dir).unwrap();
+        let legacy_json = r#"{
+            "recent_games": [],
+            "crt_enabled": true,
+            "barrel_distortion": true,
+            "audio_volume": 100,
+            "config_version": 3,
+            "tv_curved_default_applied": true,
+            "auto_discover_default_applied": true,
+            "controller_ab_default_applied": true
+        }"#;
+        fs::write(&path, legacy_json).unwrap();
+        let loaded = load_config_from_path(&path);
+        assert_eq!(loaded.tv_cabinet_theme, TvCabinetTheme::CharcoalXbr1990);
+
+        for theme in TvCabinetTheme::ALL {
+            let mut cfg = loaded.clone();
+            cfg.tv_cabinet_theme = theme;
+            save_config_to_path(&cfg, &path);
+            let reloaded = load_config_from_path(&path);
+            assert_eq!(reloaded.tv_cabinet_theme, theme);
+        }
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cli_tv_theme_override_preserves_persisted_theme_until_user_changes_it() {
+        let path = temp_config_path("cli_tv_override");
+        let dir = path.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = EmulatorConfig {
+            tv_cabinet_theme: TvCabinetTheme::WalnutSilver1987,
+            audio_volume: 65,
+            ..EmulatorConfig::default()
+        };
+        save_config_to_path(&cfg, &path);
+
+        // Apply CLI override and save an unrelated setting (volume change).
+        cfg.apply_cli_tv_theme_override(TvCabinetTheme::Stereo91Wings);
+        assert_eq!(cfg.tv_cabinet_theme, TvCabinetTheme::Stereo91Wings);
+        cfg.audio_volume = 40;
+        save_config_to_path(&cfg, &path);
+
+        let after_unrelated = load_config_from_path(&path);
+        assert_eq!(after_unrelated.audio_volume, 40);
+        assert_eq!(
+            after_unrelated.tv_cabinet_theme,
+            TvCabinetTheme::WalnutSilver1987,
+            "unrelated save must keep persisted tv_cabinet_theme untouched"
+        );
+        assert_eq!(cfg.tv_cabinet_theme, TvCabinetTheme::Stereo91Wings);
+
+        // Explicit user TV theme change clears override and persists new theme.
+        cfg.set_tv_cabinet_theme_persisted(TvCabinetTheme::RosewoodBrass1988);
+        save_config_to_path(&cfg, &path);
+
+        let after_explicit = load_config_from_path(&path);
+        assert_eq!(
+            after_explicit.tv_cabinet_theme,
+            TvCabinetTheme::RosewoodBrass1988
+        );
 
         let _ = fs::remove_dir_all(dir);
     }
