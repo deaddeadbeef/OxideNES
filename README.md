@@ -112,7 +112,7 @@ cd OxideNES
 cargo run --release
 ```
 
-On first launch with zero external cartridges, **MetaOS** boots cleanly inside the CRT television and includes the built-in original MMC3 (`Mapper 4`) cartridge **OXIDE RUNNER** — a 3-stage playable platformer (stationary IRQ-split HUD, 2-player co-op spark, 5-channel + DPCM soundtrack, built-in achievements, and Battery SRAM) paired with an 8-subsystem self-verifying Hardware Suite — alongside a headless diagnostic cartridge (`--diagnostic-rom`).
+On first launch with zero external cartridges, **MetaOS** boots cleanly inside the CRT television and includes two built-in original cartridges right on **Home**: **OXIDE RUNNER** — a 3-stage playable MMC3 (`Mapper 4`) platformer (stationary IRQ-split HUD, 2-player co-op spark, 5-channel + DPCM soundtrack, built-in achievements, and Battery SRAM) paired with an 8-subsystem self-verifying Hardware Suite — and **OXIDE 3D** (3D wireframe showcase), alongside a headless diagnostic cartridge (`--diagnostic-rom`).
 
 ---
 
@@ -124,10 +124,10 @@ On first launch with zero external cartridges, **MetaOS** boots cleanly inside t
 +---------------------------+------------------------+------------------------+
 |  FUNCTION                 |  KEYBOARD COMBO        |  CONTROLLER COMBO      |
 +---------------------------+------------------------+------------------------+
-|  Quick Save Current Slot  |  Ctrl/Cmd + S  or  F5  |  R + Select            |
-|  Load Last Saved State    |  Ctrl/Cmd+Shift+S / F9 |  L + Select            |
-|  Select Save Slot (1..5)  |  Ctrl/Cmd+1..5 / F2-F6 |  Pause L/R or TV CH-/+ |
-|  Pause & Quick Actions    |  Esc  or  Ctrl/Cmd + P |  L+R / Home / Tap ST+SL|
+|  Quick Save Current Slot  |  R, F5, or Ctrl/Cmd+S  |  R (or ZR)             |
+|  Load Last Saved State    |  L, F9, Ctrl/Cmd+Sh+S  |  L (or ZL)             |
+|  Select Save Slot (1..5)  |  1..5 / Ctrl+1..5 / F2 |  Pause LF/RT, TV CH-/+ |
+|  Pause & Quick Actions    |  Esc  or  Ctrl/Cmd + P |  Home / Tap Start+Sel  |
 |  Eject Cartridge -> Menu  |  Ctrl/Cmd + E / Pause  |  Hold Start+Select(1s) |
 |  Save PNG Screenshot      |  Ctrl/Cmd + Shift + P  |  Pause > SCREENSHOT    |
 |  Volume Down / Up (±1)    |  Shift + - / Shift + = |  TV Bezel VOL - / +    |
@@ -137,7 +137,7 @@ On first launch with zero external cartridges, **MetaOS** boots cleanly inside t
 +---------------------------+------------------------+------------------------+
 ```
 
-> **Smart Slot Memory:** Each cartridge automatically remembers its most recently saved slot (`last_saved_slot`). Pressing `L + Select` or `Ctrl/Cmd + Shift + S` (`F9`) restores the last saved state right away—even after browsing other slots—and holds `L`/`R` cleanly mask `Select` so combos never trigger unwanted in-game actions.
+> **Instant `R` Save & `L` Load Anywhere:** Each cartridge automatically remembers its most recently saved slot (`last_saved_slot`). Press **`R`** to save the current slot or **`L`** to restore the last saved state at any time during gameplay or from the Pause screen (both on controller shoulder triggers and keyboard when `L`/`R` are not custom-bound to a joypad button).
 
 ### 1990s TV Bezel Controls
 
@@ -151,18 +151,19 @@ Every physical button along the bottom television grille is live and clickable:
 
 | Function | Standard / Switch-Style (Default) | Alternative (Super-Style) | Keyboard Player 1 | Keyboard Player 2 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Confirm / Cancel** | `A` / `B` (Switch convention) | `A` / `B` | `K` / `J` | `PgDn` / `Del` |
-| **NES A / NES B** | `A` / `B` face buttons | `B` / `Y` face buttons | `K` / `J` | `O` / `U` |
-| **Turbo A / Turbo B** | `R2` / `L2` (~15 Hz) | `A` / `X` (~15 Hz) | `Z` / `X` | `End` / `Home` |
-| **Start / Select** | `Start` / `Select` | `Start` / `Select` | `Enter` / `Right Shift` | `Ctrl` / `\` |
-| **D-Pad / Stick** | D-Pad or Analog Stick | D-Pad or Analog Stick | `WASD` or `Arrows` | `IJKL` |
+| **Confirm / Cancel** | `A` / `B` (Switch convention) | `A` / `B` | `K` / `J` | `Period` / `Comma` |
+| **NES A / NES B** | `A` / `B` face buttons | `B` / `Y` face buttons | `K` / `J` | `Period` / `Comma` |
+| **Turbo A / Turbo B** | `X` / `Y` (~15 Hz) | `A` / `X` (~15 Hz) | `Z` / `X` | `;` / `'` |
+| **Start / Select** | `Start` / `Select` | `Start` / `Select` | `Enter` / `Right Shift` | `/` / `Right Ctrl` |
+| **Save / Load State** | `R` / `L` triggers | `R` / `L` triggers | `R` / `L` (or `F5` / `F9`) | — |
+| **D-Pad / Stick** | D-Pad or Analog Stick | D-Pad or Analog Stick | `WASD` | `Arrows` |
 
 ---
 
 ## :: 04 // METAOS GAME SHELF & VIRTUAL KEYBOARD
 
 1. **Intuitive 1980s Console Navigation**
-   - Point at any game on **Home** or **All Games** and press **`A` / `Start`** to launch right away (or pick **Continue Save** / **Start Over** when saves exist). Press **`Select`** to step downward or wrap cleanly around top/bottom edges with zero dead ends.
+   - Point at any game on **Home** (including built-in **OXIDE RUNNER** and **OXIDE 3D**) or **All Games** and press **`A` / `Start`** to launch right away (or pick **Continue Save** / **Start Over** when saves exist). Press **`Select`** to step downward or wrap cleanly around top/bottom edges with zero dead ends.
 2. **Centralized Symlink Library (`~/.nes-emulator/roms/`)**
    - Pick **Find My Games** once—or drop `.nes` / `.zip` files onto the TV—and a background scan indexes every cartridge cleanly via symlinks without duplicating files on disk.
 3. **Game Info (`►`)**
@@ -181,7 +182,7 @@ Every physical button along the bottom television grille is live and clickable:
 | **CPU** | Ricoh 2A03 / MOS 6502 clean-room core, official + documented unofficial opcodes, cycle-stepped DMA |
 | **PPU** | Cycle-accurate 2C02 renderer, NTSC & PAL timing, automatic left-8-pixel overscan blanking detection (`PPUMASK` clip framing with zero black left edge stripe) |
 | **Audio (APU)** | 5 hardware channels (`Pulse 1`, `Pulse 2`, `Triangle`, `Noise`, `DMC`), high-precision resampling clock sync, mute restore & `1%` granularity mixer |
-| **CRT Cabinet & Glow** | Curved 4:3 glass tube with subtle vignette, RGB aperture/slot mask, chromatic aberration, phosphor bloom, asymmetric halation, and ambient bezel bounce light |
+| **CRT Cabinet & Glow** | Curved 4:3 glass tube with subtle vignette, RGB aperture/slot mask, chromatic aberration, phosphor bloom, scene-normalized universal halation, and universal ambient bezel phosphor glow |
 | **Mapper Support** | iNES 1.0 / NES 2.0: `NROM (0)`, `MMC1 (1)`, `UxROM (2)`, `CNROM (3)`, `MMC3 (4)` with scanline IRQ, `AxROM (7)`, `MMC2 (9)`, `Color Dreams (11)`, `GxROM (66)`, `Camerica (71)` |
 | **Extras & Tooling** | Live Rewind (~600-frame ring buffer), TCP Peer-to-Peer Netplay, Embedded Lua 5.4 Scripting (`mlua`), Hardware Diagnostic Cartridge, Headless CI Runner (`--headless`) |
 

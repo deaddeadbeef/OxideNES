@@ -347,3 +347,60 @@ fn controller_button_labels_format_readable_face_names() {
     assert_eq!(format_controller_button_label("West"), "Y (WEST)");
     assert_eq!(format_controller_button_label("LeftTrigger"), "L1 / LB");
 }
+
+#[test]
+fn custom_bound_triggers_are_excluded_from_lr_signals_while_unbound_sibling_triggers_work() {
+    use oxidenes::input_mapping::{is_controller_button_bound, unbound_controller_lr_triggers};
+
+    let custom = ControllerBindings {
+        turbo_b: "LeftTrigger".to_string(),
+        turbo_a: "RightTrigger".to_string(),
+        ..Default::default()
+    };
+
+    assert!(is_controller_button_bound(&custom, Button::LeftTrigger));
+    assert!(is_controller_button_bound(&custom, Button::RightTrigger));
+    assert!(!is_controller_button_bound(&custom, Button::LeftTrigger2));
+    assert!(!is_controller_button_bound(&custom, Button::RightTrigger2));
+
+    let mut stick = AnalogStickState::default();
+    // Pressing custom-bound L1/R1 activates turbo A/B on the joypad without raising left_trigger/right_trigger
+    let bound_poll = controller_state_from_gilrs_poll(
+        &custom,
+        |b| b == Button::LeftTrigger || b == Button::RightTrigger,
+        0.0,
+        0.0,
+        &mut stick,
+        true,
+    );
+    assert!(bound_poll.state.a && bound_poll.state.b);
+    assert!(!bound_poll.left_trigger);
+    assert!(!bound_poll.right_trigger);
+    assert_eq!(
+        unbound_controller_lr_triggers(&custom, |b| {
+            b == Button::LeftTrigger || b == Button::RightTrigger
+        }),
+        (false, false)
+    );
+
+    // Pressing unbound L2/R2 still raises left_trigger/right_trigger for state Load/Save
+    let sibling_poll = controller_state_from_gilrs_poll(
+        &custom,
+        |b| b == Button::LeftTrigger2 || b == Button::RightTrigger2,
+        0.0,
+        0.0,
+        &mut stick,
+        true,
+    );
+    assert!(!sibling_poll.state.a && !sibling_poll.state.b);
+    assert!(sibling_poll.left_trigger);
+    assert!(sibling_poll.right_trigger);
+    assert_eq!(
+        unbound_controller_lr_triggers(&custom, |b| b == Button::LeftTrigger2),
+        (true, false)
+    );
+    assert_eq!(
+        unbound_controller_lr_triggers(&custom, |b| b == Button::RightTrigger2),
+        (false, true)
+    );
+}

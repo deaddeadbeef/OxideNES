@@ -379,9 +379,9 @@ fn headless_metaos_consolidates_and_unlinks_discovered_roms() {
         .arg(&cfg_path)
         .args([
             "--frames",
-            "14",
+            "16",
             "--input-script",
-            "wait:1; tap:menu:down; tap:menu:enter; tap:menu:down; tap:menu:down; tap:menu:down; tap:menu:del; wait:2",
+            "wait:1; tap:menu:down; tap:menu:down; tap:menu:enter; tap:menu:down; tap:menu:down; tap:menu:down; tap:menu:del; wait:2",
             "--report-json",
         ])
         .arg(&report1)
@@ -421,9 +421,9 @@ fn headless_metaos_consolidates_and_unlinks_discovered_roms() {
         .arg(&cfg_path)
         .args([
             "--frames",
-            "16",
+            "18",
             "--input-script",
-            "wait:1; tap:menu:down; tap:menu:enter; tap:menu:down; tap:menu:down; tap:menu:right; tap:menu:down; tap:menu:down; tap:menu:enter; wait:2",
+            "wait:1; tap:menu:down; tap:menu:down; tap:menu:enter; tap:menu:down; tap:menu:down; tap:menu:right; tap:menu:down; tap:menu:down; tap:menu:enter; wait:2",
             "--report-json",
         ])
         .arg(&report2)
@@ -739,9 +739,9 @@ fn headless_file_browser_link_key_and_mock_open_auto_ingest_end_to_end() {
         .arg(&cfg2_path)
         .args([
             "--frames",
-            "16",
+            "18",
             "--input-script",
-            "wait:2; tap:menu:down; tap:menu:down; tap:menu:down; tap:menu:enter; wait:2; tap:menu:link; wait:2",
+            "wait:2; tap:menu:down; tap:menu:down; tap:menu:down; tap:menu:down; tap:menu:enter; wait:2; tap:menu:link; wait:2",
             "--report-json",
         ])
         .arg(&report2_path)

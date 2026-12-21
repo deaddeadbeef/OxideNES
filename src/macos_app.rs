@@ -22,6 +22,7 @@ pub enum DesktopMenuAction {
     RevealRomLibrary = 14,
     QuickSaveState = 15,
     QuickLoadLastState = 16,
+    PlayOxide3d = 17,
 }
 
 impl DesktopMenuAction {
@@ -43,6 +44,7 @@ impl DesktopMenuAction {
             14 => Some(Self::RevealRomLibrary),
             15 => Some(Self::QuickSaveState),
             16 => Some(Self::QuickLoadLastState),
+            17 => Some(Self::PlayOxide3d),
             _ => None,
         }
     }
@@ -495,9 +497,22 @@ mod tests {
             DesktopMenuAction::from_tag(14),
             Some(DesktopMenuAction::RevealRomLibrary)
         );
+        assert_eq!(
+            DesktopMenuAction::from_tag(15),
+            Some(DesktopMenuAction::QuickSaveState)
+        );
+        assert_eq!(
+            DesktopMenuAction::from_tag(16),
+            Some(DesktopMenuAction::QuickLoadLastState)
+        );
+        assert_eq!(
+            DesktopMenuAction::from_tag(17),
+            Some(DesktopMenuAction::PlayOxide3d)
+        );
         assert_eq!(DesktopMenuAction::from_tag(999), None);
 
         enqueue_desktop_action(DesktopMenuAction::PlayOxideRunner);
+        enqueue_desktop_action(DesktopMenuAction::PlayOxide3d);
         enqueue_desktop_action(DesktopMenuAction::OpenRomShelf);
         enqueue_desktop_action(DesktopMenuAction::ScanRomLibrary);
         enqueue_desktop_action(DesktopMenuAction::RevealRomLibrary);
@@ -505,6 +520,7 @@ mod tests {
             poll_platform_events(),
             vec![
                 DesktopMenuAction::PlayOxideRunner,
+                DesktopMenuAction::PlayOxide3d,
                 DesktopMenuAction::OpenRomShelf,
                 DesktopMenuAction::ScanRomLibrary,
                 DesktopMenuAction::RevealRomLibrary,

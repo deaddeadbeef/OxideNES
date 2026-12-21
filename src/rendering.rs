@@ -1752,32 +1752,59 @@ pub fn apply_crt_halation_glow(
         return;
     }
 
-    const KNEE: u32 = 56;
+    const KNEE: u32 = 36;
     let mut any_lit = 0u32;
+    let mut total_peak = 0u32;
 
     for gy in 0..GLOW_ROWS {
         let py0 = (gy * GLOW_CELL + 1).min(SCREEN_H - 1) * SCREEN_W;
         let py1 = (gy * GLOW_CELL + 5).min(SCREEN_H - 1) * SCREEN_W;
         let g_row = gy * GLOW_COLS;
         for gx in 0..GLOW_COLS {
-            let px0 = (gx * GLOW_CELL + 2).min(SCREEN_W - 1);
-            let px1 = (gx * GLOW_CELL + 6).min(SCREEN_W - 1);
-            let p00 = unsafe { *buffer.get_unchecked(py0 + px0) };
-            let p10 = unsafe { *buffer.get_unchecked(py0 + px1) };
-            let p01 = unsafe { *buffer.get_unchecked(py1 + px0) };
-            let p11 = unsafe { *buffer.get_unchecked(py1 + px1) };
+            let x_base = gx * GLOW_CELL;
+            let px0 = (x_base + 1).min(SCREEN_W - 1);
+            let px1 = (x_base + 3).min(SCREEN_W - 1);
+            let px2 = (x_base + 5).min(SCREEN_W - 1);
+            let px3 = (x_base + 7).min(SCREEN_W - 1);
+            let samples = unsafe {
+                [
+                    *buffer.get_unchecked(py0 + px0),
+                    *buffer.get_unchecked(py0 + px1),
+                    *buffer.get_unchecked(py0 + px2),
+                    *buffer.get_unchecked(py0 + px3),
+                    *buffer.get_unchecked(py1 + px0),
+                    *buffer.get_unchecked(py1 + px1),
+                    *buffer.get_unchecked(py1 + px2),
+                    *buffer.get_unchecked(py1 + px3),
+                ]
+            };
 
-            let sr = (((p00 >> 16) & 0xFF)
-                + ((p10 >> 16) & 0xFF)
-                + ((p01 >> 16) & 0xFF)
-                + ((p11 >> 16) & 0xFF))
-                >> 2;
-            let sg = (((p00 >> 8) & 0xFF)
-                + ((p10 >> 8) & 0xFF)
-                + ((p01 >> 8) & 0xFF)
-                + ((p11 >> 8) & 0xFF))
-                >> 2;
-            let sb = ((p00 & 0xFF) + (p10 & 0xFF) + (p01 & 0xFF) + (p11 & 0xFF)) >> 2;
+            let (mut sum_r, mut sum_g, mut sum_b) = (0u32, 0u32, 0u32);
+            let (mut max_r, mut max_g, mut max_b) = (0u32, 0u32, 0u32);
+            for p in samples {
+                let r = (p >> 16) & 0xFF;
+                let g = (p >> 8) & 0xFF;
+                let b = p & 0xFF;
+                sum_r += r;
+                sum_g += g;
+                sum_b += b;
+                if r > max_r {
+                    max_r = r;
+                }
+                if g > max_g {
+                    max_g = g;
+                }
+                if b > max_b {
+                    max_b = b;
+                }
+            }
+
+            let mean_r = sum_r >> 3;
+            let mean_g = sum_g >> 3;
+            let mean_b = sum_b >> 3;
+            let sr = (max_r * 3 + mean_r) >> 2;
+            let sg = (max_g * 3 + mean_g) >> 2;
+            let sb = (max_b * 3 + mean_b) >> 2;
 
             let peak = sr.max(sg).max(sb);
             let idx = g_row + gx;
@@ -1793,6 +1820,7 @@ pub fn apply_crt_halation_glow(
                 scratch.down_r[idx] = wr;
                 scratch.down_g[idx] = wg;
                 scratch.down_b[idx] = wb;
+                total_peak += (wr.max(wg).max(wb) as u32).min(256);
                 any_lit |= (wr | wg | wb) as u32;
             }
         }
@@ -1819,10 +1847,13 @@ pub fn apply_crt_halation_glow(
         &mut scratch.tmp_b,
     );
 
-    let gain = ((glow_intensity as u32).min(100) * 115) / 100;
-    if gain == 0 {
+    let base_gain = ((glow_intensity as u32).min(100) * 115) / 100;
+    if base_gain == 0 {
         return;
     }
+    let mean_fill = (total_peak / (GLOW_LEN as u32)).min(256);
+    let norm_num = 112u32;
+    let gain = (base_gain * norm_num / (48 + mean_fill)).clamp(1, 220);
 
     let tile_cols = SCREEN_W.div_ceil(GLOW_CELL);
     for py in 0..SCREEN_H {
@@ -2319,6 +2350,53 @@ mod tests {
         assert_eq!(
             far_corner, 0,
             "expected distant dark corner to stay pure black"
+        );
+    }
+
+    #[test]
+    fn apply_crt_halation_glow_lights_thin_wireframes_and_normalizes_dense_fill() {
+        let mut scratch = CrtGlowScratch::new();
+
+        // 1px vertical bright wireframe line on pure black (including odd column x=421)
+        // must reliably emit phosphor halation into adjacent dark pixels.
+        let mut wireframe = vec![0u32; SCREEN_W * SCREEN_H];
+        for y in 200..440 {
+            wireframe[y * SCREEN_W + 421] = 0x0058_D8FF;
+        }
+        apply_crt_halation_glow(&mut wireframe, &mut scratch, 45);
+        let wire_halo = wireframe[320 * SCREEN_W + 416];
+        assert_ne!(
+            wire_halo, 0,
+            "expected 1px wireframe on dark background to emit visible halation glow"
+        );
+
+        // Compare per-pixel halo delta next to an identical dark cutout inside a sparse scene
+        // versus a dense full-screen bright sky scene: inverse fill normalization must prevent
+        // the dense sky scene from dumping disproportionately higher halation gain.
+        let mut sparse = vec![0u32; SCREEN_W * SCREEN_H];
+        for y in 280..360 {
+            for x in 420..500 {
+                sparse[y * SCREEN_W + x] = 0x00D8_ECFF;
+            }
+        }
+        apply_crt_halation_glow(&mut sparse, &mut scratch, 60);
+        let sparse_halo_b = sparse[320 * SCREEN_W + 414] & 0xFF;
+        assert!(sparse_halo_b > 0);
+
+        let mut dense = vec![0x00D8_ECFFu32; SCREEN_W * SCREEN_H];
+        // Carve a dark pocket (x=340..420, y=280..360) so pixel (414, 320) sits 6px left of
+        // the exact same bright right edge (x=420..500) while 95% of the frame is bright sky.
+        for y in 280..360 {
+            for x in 340..420 {
+                dense[y * SCREEN_W + x] = 0;
+            }
+        }
+        apply_crt_halation_glow(&mut dense, &mut scratch, 60);
+        let dense_halo_b = dense[320 * SCREEN_W + 414] & 0xFF;
+        assert!(dense_halo_b > 0);
+        assert!(
+            dense_halo_b <= sparse_halo_b,
+            "expected dense bright fill halo ({dense_halo_b}) to be normalized <= sparse scene halo ({sparse_halo_b})"
         );
     }
 }
