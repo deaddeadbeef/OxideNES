@@ -127,6 +127,96 @@ pub struct InputBindings {
     pub controller_p2: ControllerBindings,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TvCabinetTheme {
+    #[default]
+    CharcoalXbr1990,
+    TitaniumHifi1991,
+    WalnutSilver1987,
+    RosewoodBrass1988,
+    Stereo91Wings,
+    AnthraciteVisor1992,
+}
+
+impl TvCabinetTheme {
+    pub const ALL: [TvCabinetTheme; 6] = [
+        Self::CharcoalXbr1990,
+        Self::TitaniumHifi1991,
+        Self::WalnutSilver1987,
+        Self::RosewoodBrass1988,
+        Self::Stereo91Wings,
+        Self::AnthraciteVisor1992,
+    ];
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&t| t == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let idx = Self::ALL.iter().position(|&t| t == self).unwrap_or(0);
+        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+
+    pub fn parse_cli(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "1a" | "charcoal-xbr" | "charcoal_xbr" | "charcoal_xbr1990" | "charcoal_xbr_1990" => {
+                Some(Self::CharcoalXbr1990)
+            }
+            "1b" | "titanium-hifi" | "titanium_hifi" | "titanium_hifi1991"
+            | "titanium_hifi_1991" => Some(Self::TitaniumHifi1991),
+            "2a" | "walnut-silver" | "walnut_silver" | "walnut_silver1987"
+            | "walnut_silver_1987" => Some(Self::WalnutSilver1987),
+            "2b"
+            | "rosewood-brass"
+            | "rosewood_brass"
+            | "rosewood_brass1988"
+            | "rosewood_brass_1988" => Some(Self::RosewoodBrass1988),
+            "3a" | "stereo91-wings" | "stereo91_wings" => Some(Self::Stereo91Wings),
+            "3b"
+            | "anthracite-visor"
+            | "anthracite_visor"
+            | "anthracite_visor1992"
+            | "anthracite_visor_1992" => Some(Self::AnthraciteVisor1992),
+            _ => None,
+        }
+    }
+
+    pub fn short_menu_label(self) -> &'static str {
+        match self {
+            Self::CharcoalXbr1990 => "90 CHARCOAL XBR",
+            Self::TitaniumHifi1991 => "91 TITANIUM HIFI",
+            Self::WalnutSilver1987 => "87 WALNUT SILVER",
+            Self::RosewoodBrass1988 => "88 ROSEWD BRASS",
+            Self::Stereo91Wings => "91 STEREO WINGS",
+            Self::AnthraciteVisor1992 => "92 ANTHRAC VISOR",
+        }
+    }
+
+    pub fn pause_short_label(self) -> &'static str {
+        match self {
+            Self::CharcoalXbr1990 => "90 XBR",
+            Self::TitaniumHifi1991 => "91 HIFI",
+            Self::WalnutSilver1987 => "87 WOOD",
+            Self::RosewoodBrass1988 => "88 ROSE",
+            Self::Stereo91Wings => "91 ST91",
+            Self::AnthraciteVisor1992 => "92 VISR",
+        }
+    }
+
+    pub fn full_label(self) -> &'static str {
+        match self {
+            Self::CharcoalXbr1990 => "1990 CHARCOAL XBR",
+            Self::TitaniumHifi1991 => "1991 TITANIUM HI-FI",
+            Self::WalnutSilver1987 => "1987 WALNUT & SILVER",
+            Self::RosewoodBrass1988 => "1988 ROSEWOOD & BRASS",
+            Self::Stereo91Wings => "1991 STEREO91 WINGS",
+            Self::AnthraciteVisor1992 => "1992 ANTHRACITE VISOR",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct EmulatorConfig {
     pub recent_games: Vec<String>,
@@ -161,6 +251,8 @@ pub struct EmulatorConfig {
     pub tv_curved_default_applied: bool,
     #[serde(default)]
     pub controller_ab_default_applied: bool,
+    #[serde(default)]
+    pub tv_cabinet_theme: TvCabinetTheme,
 }
 
 impl Default for KeyBindings {
@@ -246,6 +338,7 @@ impl Default for EmulatorConfig {
             watch_directories: Vec::new(),
             tv_curved_default_applied: true,
             controller_ab_default_applied: true,
+            tv_cabinet_theme: TvCabinetTheme::default(),
         }
     }
 }
@@ -767,6 +860,67 @@ mod tests {
             ControllerLayoutPreset::AltBy
         );
         assert!(reloaded.controller_ab_default_applied);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tv_cabinet_theme_cycles_parses_and_round_trips_serde() {
+        let mut t = TvCabinetTheme::default();
+        assert_eq!(t, TvCabinetTheme::CharcoalXbr1990);
+        for expected in TvCabinetTheme::ALL {
+            assert_eq!(t, expected);
+            t = t.next();
+        }
+        assert_eq!(t, TvCabinetTheme::CharcoalXbr1990);
+        for expected in TvCabinetTheme::ALL.into_iter().rev() {
+            t = t.prev();
+            assert_eq!(t, expected);
+        }
+
+        let cases = [
+            ("1a", TvCabinetTheme::CharcoalXbr1990),
+            ("charcoal-xbr", TvCabinetTheme::CharcoalXbr1990),
+            ("1B", TvCabinetTheme::TitaniumHifi1991),
+            ("titanium-hifi", TvCabinetTheme::TitaniumHifi1991),
+            ("2a", TvCabinetTheme::WalnutSilver1987),
+            ("walnut-silver", TvCabinetTheme::WalnutSilver1987),
+            ("2b", TvCabinetTheme::RosewoodBrass1988),
+            ("rosewood-brass", TvCabinetTheme::RosewoodBrass1988),
+            ("3a", TvCabinetTheme::Stereo91Wings),
+            ("stereo91-wings", TvCabinetTheme::Stereo91Wings),
+            ("3b", TvCabinetTheme::AnthraciteVisor1992),
+            ("anthracite-visor", TvCabinetTheme::AnthraciteVisor1992),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(TvCabinetTheme::parse_cli(raw), Some(expected), "raw={raw}");
+        }
+        assert_eq!(TvCabinetTheme::parse_cli("unknown"), None);
+
+        let path = temp_config_path("tv_theme_roundtrip");
+        let dir = path.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&dir).unwrap();
+        let legacy_json = r#"{
+            "recent_games": [],
+            "crt_enabled": true,
+            "barrel_distortion": true,
+            "audio_volume": 100,
+            "config_version": 3,
+            "tv_curved_default_applied": true,
+            "auto_discover_default_applied": true,
+            "controller_ab_default_applied": true
+        }"#;
+        fs::write(&path, legacy_json).unwrap();
+        let loaded = load_config_from_path(&path);
+        assert_eq!(loaded.tv_cabinet_theme, TvCabinetTheme::CharcoalXbr1990);
+
+        for theme in TvCabinetTheme::ALL {
+            let mut cfg = loaded.clone();
+            cfg.tv_cabinet_theme = theme;
+            save_config_to_path(&cfg, &path);
+            let reloaded = load_config_from_path(&path);
+            assert_eq!(reloaded.tv_cabinet_theme, theme);
+        }
 
         let _ = fs::remove_dir_all(dir);
     }
