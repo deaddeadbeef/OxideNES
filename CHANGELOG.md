@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.3.64] - 2026-12-21
+
+### Added
+- **Built-In `OXIDE 3D` Pure-6502 CHR-RAM Showcase Cartridge (`builtin://oxide-3d`)**: Added a zero-asset MMC3 TGROM (64 KB PRG-ROM, 8 KB banked CHR-RAM, 8 KB Battery PRG-RAM) software 3D cartridge in [src/three_d_demo.rs](src/three_d_demo.rs) and [docs/THREE_D_CARTRIDGE.md](docs/THREE_D_CARTRIDGE.md), playable alongside `OXIDE RUNNER` in MetaOS **ALL GAMES** or via `--3d-demo` and exportable via `--export-3d-rom <FILE>`. Includes a spinning 3D Title Screen, **Vector Flight** 3D space shooter, **Raycast Corridor** `4.4` fixed-point DDA first-person dungeon with OAM radar, and **Polyhedron Lab** 4-mesh depth-cued inspector, powered by quarter-square multiplication and a cycle-bounded NMI double-buffer CHR-RAM blitter.
+
+### Fixed
+- **Banked CHR-RAM Writes & Save-State Persistence**: Updated `Mapper000`, `Mapper001`, `Mapper002`, and `Mapper004` in [src/mapper.rs](src/mapper.rs) to track `has_chr_ram`, prevent writes from mutating 8 KB CHR-ROM cartridges, translate banked CHR-RAM writes through `chr_offsets` on MMC1 and MMC3, and persist 8 KB CHR-RAM across save states and rewind while remaining backward compatible with legacy snapshots.
+
 ## [0.3.63] - 2026-12-20
 
 ### Changed
