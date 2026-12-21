@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.3.65] - 2026-12-21
+
+### Added
+- **Home Screen `OXIDE 3D` Launch & Desktop Menu**: Added `PLAY OXIDE 3D` directly to MetaOS Home Quick Launch alongside `PLAY OXIDE RUNNER`, updated the `ALL GAMES` badge to reflect total playable games (including both built-in cartridges), and added `Play OXIDE 3D` (`Ctrl+D` / `Cmd+D`) to desktop shortcuts and the native macOS `File` menu (`src/macos_app.rs`, `macos/oxidenes_macos.m`).
+
+### Changed
+- **Universal CRT Glow & Halation**: Made `apply_bezel_ambient_glow` uniform from `glow_intensity` across dark and bright games, normalized `apply_crt_halation_glow` with 8-point peak+mean downsampling and frame-fill gain normalization so sparse dark scenes and bright skies glow consistently, and unified `glow_intensity` across Menu, Loading, Pause, Quick Overlay, and Gameplay.
+- **Direct `L`/`R` Save States & Bare `1`-`5` Slots**: Bound `L` to load state and `R` to save state anytime during gameplay, Quick Overlay, and Pause (outside text entry and VKB) using unbound controller triggers/bumpers and unmodified keyboard `L`/`R`, excluding custom-bound triggers and seeding trigger state on ROM load. Removed the colliding `L+R` pause chord and enabled advertised bare `1`..`5` save-slot hotkeys.
+
+### Fixed
+- **MetaOS UI Audio & Rewind History Parity**: Restored `Cursor`, `Confirm`, `Back`, and `Error` sound effects across `ALL GAMES`, `Cartridge Inspector`, Virtual Keyboard, Home favorites/paging, mouse hover, desktop/TV panel transitions, and slot hotkeys. Cleared stale rewind snapshots across all state-load paths and synced CLI `--help`, `README.md`, and `docs/USER_GUIDE.md` (including `F2-F4, F6` slot selectors).
+
 ## [0.3.64] - 2026-12-21
 
 ### Added
