@@ -213,9 +213,9 @@ fn metaos_rom_shelf_recursive_scan_type_filter_and_cartridge_inspector() {
         .arg(&config_path)
         .args([
             "--frames",
-            "20",
+            "22",
             "--input-script",
-            "wait:2; tap:menu:down; tap:menu:enter; wait:2; tap:menu:type:beta; wait:2; tap:menu:right; wait:3",
+            "wait:2; tap:menu:down; tap:menu:down; tap:menu:enter; wait:2; tap:menu:type:beta; wait:2; tap:menu:right; wait:3",
             "--render-mode",
             "raw",
             "--screenshot",
@@ -247,9 +247,9 @@ fn metaos_rom_shelf_recursive_scan_type_filter_and_cartridge_inspector() {
         .arg(&config_path)
         .args([
             "--frames",
-            "24",
+            "26",
             "--input-script",
-            "wait:2; tap:menu:down; tap:menu:enter; wait:2; tap:menu:type:beta; wait:2; tap:menu:enter; wait:4",
+            "wait:2; tap:menu:down; tap:menu:down; tap:menu:enter; wait:2; tap:menu:type:beta; wait:2; tap:menu:enter; wait:4",
             "--watch-ram",
             "0x0010",
             "--report-json",
@@ -449,9 +449,9 @@ fn metaos_mock_native_open_dialog_loads_rom_via_menu_open_and_home_item() {
         .arg(&fresh_config)
         .args([
             "--frames",
-            "16",
+            "18",
             "--input-script",
-            "wait:2; tap:menu:down; tap:menu:down; tap:menu:down; tap:menu:enter; wait:5",
+            "wait:2; tap:menu:down; tap:menu:down; tap:menu:down; tap:menu:down; tap:menu:enter; wait:5",
             "--watch-ram",
             "0x0010",
             "--report-json",
@@ -708,8 +708,8 @@ fn headless_launches_zip_rom_and_home_scan_links_zip_into_shelf() {
     assert_eq!(direct_report.final_ui_state, "game");
     assert_eq!(direct_report.watched_memory.get("0x0010"), Some(&0x5A));
 
-    // Part B: On fresh config with auto-discovery off and empty vault, selecting the 3rd Home action
-    // (`SCAN ALL ROMS`, 2x Down + Enter) discovers `.zip` files and opens `ROM LIBRARY`.
+    // Part B: On fresh config with auto-discovery off and empty vault, selecting the 4th Home action
+    // (`FIND MY GAMES`, 3x Down + Enter) discovers `.zip` files and opens `ALL GAMES`.
     let scan_vault = root.join("scan_vault");
     fs::create_dir_all(&scan_vault).unwrap();
     let cfg_path = root.join("scan_cfg.json");
@@ -729,9 +729,9 @@ fn headless_launches_zip_rom_and_home_scan_links_zip_into_shelf() {
         .arg(&cfg_path)
         .args([
             "--frames",
-            "16",
+            "18",
             "--input-script",
-            "wait:2; tap:menu:down; tap:menu:down; tap:menu:enter; wait:2",
+            "wait:2; tap:menu:down; tap:menu:down; tap:menu:down; tap:menu:enter; wait:2",
             "--report-json",
         ])
         .arg(&scan_report_path)
@@ -896,9 +896,9 @@ fn centralized_rom_library_auto_links_stragglers_shows_origins_filters_by_origin
         .arg(&cfg_path)
         .args([
             "--frames",
-            "20",
+            "22",
             "--input-script",
-            "wait:1; tap:menu:down; tap:menu:enter; wait:2; tap:menu:type:bravo; wait:2; tap:menu:enter; wait:4",
+            "wait:1; tap:menu:down; tap:menu:down; tap:menu:enter; wait:2; tap:menu:type:bravo; wait:2; tap:menu:enter; wait:4",
             "--watch-ram",
             "0x0010",
             "--report-json",
@@ -946,9 +946,9 @@ fn centralized_rom_library_auto_links_stragglers_shows_origins_filters_by_origin
         .arg(&cfg_manual_path)
         .args([
             "--frames",
-            "22",
+            "24",
             "--input-script",
-            "wait:1; tap:menu:down; tap:menu:enter; wait:1; tap:menu:scan; wait:2; tap:menu:type:delta; wait:2; tap:menu:enter; wait:4",
+            "wait:1; tap:menu:down; tap:menu:down; tap:menu:enter; wait:1; tap:menu:scan; wait:2; tap:menu:type:delta; wait:2; tap:menu:enter; wait:4",
             "--watch-ram",
             "0x0010",
             "--report-json",
@@ -1015,9 +1015,9 @@ fn metaos_virtual_keyboard_controller_only_filters_and_launches_rom() {
         .arg(&config_path)
         .args([
             "--frames",
-            "32",
+            "34",
             "--input-script",
-            "wait:2; tap:menu:down; tap:menu:enter; wait:1; tap:menu:up; tap:menu:enter; tap:menu:down; tap:menu:down; tap:menu:right; tap:menu:right; tap:menu:right; tap:menu:right; tap:menu:right; tap:menu:enter; wait:2",
+            "wait:2; tap:menu:down; tap:menu:down; tap:menu:enter; wait:1; tap:menu:up; tap:menu:enter; tap:menu:down; tap:menu:down; tap:menu:right; tap:menu:right; tap:menu:right; tap:menu:right; tap:menu:right; tap:menu:enter; wait:2",
             "--render-mode",
             "cabinet",
             "--screenshot",
@@ -1045,9 +1045,9 @@ fn metaos_virtual_keyboard_controller_only_filters_and_launches_rom() {
         .arg(&config_path)
         .args([
             "--frames",
-            "50",
+            "52",
             "--input-script",
-            "wait:2; tap:menu:down; tap:menu:enter; wait:1; tap:menu:up; tap:menu:enter; tap:menu:down; tap:menu:down; tap:menu:right; tap:menu:right; tap:menu:right; tap:menu:right; tap:menu:right; tap:menu:enter; tap:menu:down; tap:menu:down; tap:menu:right; tap:menu:right; tap:menu:enter; wait:1; tap:menu:enter; wait:4",
+            "wait:2; tap:menu:down; tap:menu:down; tap:menu:enter; wait:1; tap:menu:up; tap:menu:enter; tap:menu:down; tap:menu:down; tap:menu:right; tap:menu:right; tap:menu:right; tap:menu:right; tap:menu:right; tap:menu:enter; tap:menu:down; tap:menu:down; tap:menu:right; tap:menu:right; tap:menu:enter; wait:1; tap:menu:enter; wait:4",
             "--watch-ram",
             "0x0010",
             "--report-json",
@@ -1177,7 +1177,7 @@ fn dumb_kid_six_year_old_intuitive_navigation_and_tv_buttons_suite() {
     write_test_config(&cfg_path, Some(&roms_dir));
 
     // A. 2-button SELECT + A only flow:
-    //    Home(0: OXIDE RUNNER) -> SELECT -> Home(1: ALL GAMES) -> A ->
+    //    Home(0: OXIDE RUNNER) -> SELECT -> Home(1: OXIDE 3D) -> SELECT -> Home(2: ALL GAMES) -> A ->
     //    Shelf(0: OXIDE 3D) -> SELECT -> Shelf(1: OXIDE RUNNER) -> SELECT -> Shelf(2: galaxy_kid) -> A -> launches straight into game!
     let r_sel_play = root.join("sel_play.json");
     let out_a = Command::new(oxidenes_binary())
@@ -1188,9 +1188,9 @@ fn dumb_kid_six_year_old_intuitive_navigation_and_tv_buttons_suite() {
         .arg(&cfg_path)
         .args([
             "--frames",
-            "24",
+            "26",
             "--input-script",
-            "wait:2; tap:menu:select; tap:menu:a; wait:2; tap:menu:select; tap:menu:select; tap:menu:a; wait:4",
+            "wait:2; tap:menu:select; tap:menu:select; tap:menu:a; wait:2; tap:menu:select; tap:menu:select; tap:menu:a; wait:4",
             "--watch-ram",
             "0x0010",
             "--report-json",
@@ -1220,9 +1220,9 @@ fn dumb_kid_six_year_old_intuitive_navigation_and_tv_buttons_suite() {
         .arg(&cfg_path)
         .args([
             "--frames",
-            "28",
+            "30",
             "--input-script",
-            "wait:2; tap:menu:down; tap:menu:a; wait:2; tap:menu:select; tap:menu:select; tap:menu:left; tap:menu:vkb; tap:menu:vkb; tap:menu:a; wait:4",
+            "wait:2; tap:menu:down; tap:menu:down; tap:menu:a; wait:2; tap:menu:select; tap:menu:select; tap:menu:left; tap:menu:vkb; tap:menu:vkb; tap:menu:a; wait:4",
             "--watch-ram",
             "0x0010",
             "--report-json",
@@ -1252,9 +1252,9 @@ fn dumb_kid_six_year_old_intuitive_navigation_and_tv_buttons_suite() {
         .arg(&cfg_path)
         .args([
             "--frames",
-            "28",
+            "30",
             "--input-script",
-            "wait:1; tap:menu:select; tap:menu:a; wait:2; tap:menu:select; tap:menu:select; tap:menu:a; wait:4; tap:menu:quicksave; wait:1; tap:menu:pwr; wait:2",
+            "wait:1; tap:menu:select; tap:menu:select; tap:menu:a; wait:2; tap:menu:select; tap:menu:select; tap:menu:a; wait:4; tap:menu:quicksave; wait:1; tap:menu:pwr; wait:2",
             "--report-json",
         ])
         .arg(&r_create_save)
@@ -1275,9 +1275,9 @@ fn dumb_kid_six_year_old_intuitive_navigation_and_tv_buttons_suite() {
         .arg(&cfg_path)
         .args([
             "--frames",
-            "24",
+            "26",
             "--input-script",
-            "wait:1; tap:menu:down; tap:menu:a; wait:2; tap:menu:down; tap:menu:down; tap:menu:a; wait:2",
+            "wait:1; tap:menu:down; tap:menu:down; tap:menu:a; wait:2; tap:menu:down; tap:menu:down; tap:menu:a; wait:2",
             "--report-json",
         ])
         .arg(&r_resume_prompt)
@@ -1298,9 +1298,9 @@ fn dumb_kid_six_year_old_intuitive_navigation_and_tv_buttons_suite() {
         .arg(&cfg_path)
         .args([
             "--frames",
-            "28",
+            "30",
             "--input-script",
-            "wait:1; tap:menu:down; tap:menu:a; wait:2; tap:menu:down; tap:menu:down; tap:menu:a; wait:2; tap:menu:a; wait:3",
+            "wait:1; tap:menu:down; tap:menu:down; tap:menu:a; wait:2; tap:menu:down; tap:menu:down; tap:menu:a; wait:2; tap:menu:a; wait:3",
             "--watch-ram",
             "0x0010",
             "--report-json",
@@ -1469,6 +1469,206 @@ fn dumb_kid_six_year_old_intuitive_navigation_and_tv_buttons_suite() {
     assert!(
         wg > wr + 60,
         "expected green power LED restored on wake at (529,824), got 0x{green_led:06X}"
+    );
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn headless_home_launches_oxide_3d_directly_and_lr_saves_loads_anytime() {
+    use oxidenes::three_d_demo::THREE_D_DEMO_VIRTUAL_PATH;
+
+    let root = temp_dir("home-oxide3d-and-lr-state");
+    let saves_dir = root.join("saves");
+    let vault = root.join("vault");
+    let empty_roots = root.join("empty_roots");
+    fs::create_dir_all(&saves_dir).unwrap();
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&empty_roots).unwrap();
+
+    let cfg_path = root.join("config.json");
+    write_test_config(&cfg_path, None);
+
+    // 1. Launch OXIDE 3D directly from MetaOS Home (row 1: Down + Enter) and press R (menu:r)
+    //    to save slot 1 while rendering the dark space 3D wireframe cabinet.
+    let oxide3d_png = root.join("oxide3d_cabinet.png");
+    let oxide3d_report_path = root.join("oxide3d_report.json");
+    let out_3d = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .env("OXIDENES_LIBRARY_DIR", &vault)
+        .env("OXIDENES_DISCOVERY_ROOTS", &empty_roots)
+        .args(["--headless", "--headless-menu", "--config"])
+        .arg(&cfg_path)
+        .args([
+            "--frames",
+            "16",
+            "--input-script",
+            "wait:1; tap:menu:down; tap:menu:enter; wait:6; tap:menu:r; wait:3",
+            "--render-mode",
+            "cabinet",
+            "--screenshot",
+        ])
+        .arg(&oxide3d_png)
+        .arg("--report-json")
+        .arg(&oxide3d_report_path)
+        .output()
+        .expect("launch OXIDE 3D directly from MetaOS Home");
+    assert!(
+        out_3d.status.success(),
+        "Home -> PLAY OXIDE 3D failed: {}",
+        String::from_utf8_lossy(&out_3d.stderr)
+    );
+    let rep_3d: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&oxide3d_report_path).unwrap()).unwrap();
+    assert_eq!(rep_3d.final_ui_state, "game");
+    assert!(
+        rep_3d.rom_label.contains("OXIDE 3D"),
+        "expected OXIDE 3D rom_label, got {}",
+        rep_3d.rom_label
+    );
+    assert_eq!(
+        oxidenes::metaos::discover_save_slots(&saves_dir, THREE_D_DEMO_VIRTUAL_PATH),
+        vec![1],
+        "pressing R in OXIDE 3D must create save slot 1"
+    );
+    let (cw, ch, cpixels) =
+        decode_png_rgb(&fs::read(&oxide3d_png).unwrap()).expect("decode OXIDE 3D cabinet png");
+    assert_eq!((cw, ch), (1092, 880));
+    assert!(cpixels.iter().any(|&p| (p & 0x00FF_FFFF) != 0));
+
+    // 2. Build a tiny NMI frame-counter ROM ($0010 increments once per VBlank), save early with R,
+    //    advance 24 frames, open Pause, and press L while paused to restore the early state & unpause.
+    let mut counter_rom = make_ines_rom(1, 1, 0, 0x00);
+    let prg = 16usize;
+    // $C000 Reset: LDA #$00; STA $0010; LDA #$80; STA $2000; loop: JMP $C009
+    let code: [u8; 16] = [
+        0xA9, 0x00, // LDA #$00
+        0x85, 0x10, // STA $0010
+        0xA9, 0x80, // LDA #$80
+        0x8D, 0x00, 0x20, // STA $2000 (enable NMI)
+        0x4C, 0x09, 0xC0, // JMP $C009
+        // $C00C NMI: INC $0010; RTI
+        0xE6, 0x10, // INC $0010
+        0x40, // RTI
+        0xEA,
+    ];
+    counter_rom[prg..prg + code.len()].copy_from_slice(&code);
+    // NMI vector ($FFFA/$FFFB) -> $C00C; Reset vector ($FFFC/$FFFD) -> $C000
+    counter_rom[prg + 0x3FFA] = 0x0C;
+    counter_rom[prg + 0x3FFB] = 0xC0;
+    counter_rom[prg + 0x3FFC] = 0x00;
+    counter_rom[prg + 0x3FFD] = 0xC0;
+
+    let counter_path = root.join("nmi_counter.nes");
+    fs::write(&counter_path, &counter_rom).unwrap();
+    let lr_report_path = root.join("lr_anytime_report.json");
+    let out_lr = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .env("OXIDENES_LIBRARY_DIR", &vault)
+        .env("OXIDENES_DISCOVERY_ROOTS", &empty_roots)
+        .arg("--headless")
+        .arg(&counter_path)
+        .arg("--config")
+        .arg(&cfg_path)
+        .args([
+            "--frames",
+            "38",
+            "--input-script",
+            "wait:4; tap:menu:pad_r; wait:24; tap:menu:pause; wait:2; tap:menu:pad_l; wait:2",
+            "--watch-ram",
+            "0x0010",
+            "--report-json",
+        ])
+        .arg(&lr_report_path)
+        .output()
+        .expect("run R save + Pause + L load anytime test");
+    assert!(
+        out_lr.status.success(),
+        "R save + L load while paused failed: {}",
+        String::from_utf8_lossy(&out_lr.stderr)
+    );
+    let rep_lr: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&lr_report_path).unwrap()).unwrap();
+    assert_eq!(
+        rep_lr.final_ui_state, "game",
+        "pressing L while paused must restore state and unpause back to gameplay"
+    );
+    let counter_val = *rep_lr.watched_memory.get("0x0010").expect("watched 0x0010");
+    assert!(
+        (3..=12).contains(&counter_val),
+        "expected 0x0010 restored to early saved count (~5..8) instead of ~32, got {counter_val}"
+    );
+
+    // 3. Verify `tap:menu:l` also works directly as QuickLoad in gameplay (when L is unbound)
+    //    AND preserves backwards-compatible ROM linking inside SubMenu::FileBrowser!
+    let menu_l_game_report = root.join("menu_l_game_report.json");
+    let out_menu_l_game = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .env("OXIDENES_LIBRARY_DIR", &vault)
+        .env("OXIDENES_DISCOVERY_ROOTS", &empty_roots)
+        .arg("--headless")
+        .arg(&counter_path)
+        .arg("--config")
+        .arg(&cfg_path)
+        .args([
+            "--frames",
+            "28",
+            "--input-script",
+            "wait:24; tap:menu:l; wait:2",
+            "--watch-ram",
+            "0x0010",
+            "--report-json",
+        ])
+        .arg(&menu_l_game_report)
+        .output()
+        .expect("run menu:l QuickLoad in gameplay");
+    assert!(out_menu_l_game.status.success());
+    let rep_l_game: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&menu_l_game_report).unwrap()).unwrap();
+    let l_game_val = *rep_l_game
+        .watched_memory
+        .get("0x0010")
+        .expect("watched 0x0010");
+    assert!(
+        (3..=12).contains(&l_game_val),
+        "expected menu:l in gameplay to load saved state (~5..8), got {l_game_val}"
+    );
+
+    let browse_dir = root.join("browse_roms");
+    fs::create_dir_all(&browse_dir).unwrap();
+    let browse_rom = browse_dir.join("legacy_link_l.nes");
+    fs::write(&browse_rom, make_zero_page_marker_rom(1, 0, 0x3C)).unwrap();
+    let browse_cfg_path = root.join("browse_cfg.json");
+    write_test_config(&browse_cfg_path, Some(&browse_dir));
+    let browse_report_path = root.join("browse_menu_l.json");
+    let out_browse_l = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .env("OXIDENES_LIBRARY_DIR", &vault)
+        .env("OXIDENES_DISCOVERY_ROOTS", &empty_roots)
+        .args(["--headless", "--headless-menu", "--config"])
+        .arg(&browse_cfg_path)
+        .args([
+            "--frames",
+            "18",
+            "--input-script",
+            "wait:2; tap:menu:down; tap:menu:down; tap:menu:down; tap:menu:down; tap:menu:enter; wait:2; tap:menu:l; wait:2",
+            "--report-json",
+        ])
+        .arg(&browse_report_path)
+        .output()
+        .expect("run menu:l inside SubMenu::FileBrowser");
+    assert!(
+        out_browse_l.status.success(),
+        "menu:l inside FileBrowser failed: {}",
+        String::from_utf8_lossy(&out_browse_l.stderr)
+    );
+    let rep_browse_l: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&browse_report_path).unwrap()).unwrap();
+    assert_eq!(rep_browse_l.final_ui_state, "menu:file_browser");
+    assert!(
+        fs::symlink_metadata(vault.join("legacy_link_l.nes")).is_ok()
+            || fs::symlink_metadata(vault.join("legacy_link_l.nes.link")).is_ok(),
+        "menu:l inside SubMenu::FileBrowser must link selected ROM into vault"
     );
 
     let _ = fs::remove_dir_all(root);

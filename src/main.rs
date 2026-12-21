@@ -831,11 +831,14 @@ enum SubMenu {
     CartridgeInspector(CartridgeInspectorState),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+const HOME_LAUNCHER_ROW_COUNT: usize = 6;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HomeActionKind {
     LoadFavorite(usize),
     LoadRecent(usize),
     PlayTestGame,
+    PlayOxide3d,
     OpenRomShelf,
     OpenNativeFileDialog,
     OpenSettings,
@@ -1268,11 +1271,92 @@ enum PauseSoundEvent {
 struct PauseUiStepResult {
     eject_to_metaos: bool,
     save_sram_on_eject: bool,
+    clear_rewind: bool,
     sound: Option<PauseSoundEvent>,
     overlay_message: Option<(String, u32)>,
     sync_crt_enabled: Option<bool>,
     sync_audio_volume: Option<u32>,
     trigger_osd: Option<(OsdType, i32)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InGameStateHotkey {
+    LoadState,
+    SaveState,
+}
+
+fn is_key_bound_to_keyboard_player(kb: &oxidenes::config::KeyboardBindings, target: Key) -> bool {
+    [
+        kb.up.as_str(),
+        kb.down.as_str(),
+        kb.left.as_str(),
+        kb.right.as_str(),
+        kb.a.as_str(),
+        kb.b.as_str(),
+        kb.start.as_str(),
+        kb.select.as_str(),
+        kb.turbo_a.as_str(),
+        kb.turbo_b.as_str(),
+    ]
+    .iter()
+    .any(|name| minifb_key_from_binding_name(name) == Some(target))
+}
+
+fn is_key_bound_to_any_joypad(bindings: &InputBindings, target: Key) -> bool {
+    is_key_bound_to_keyboard_player(&bindings.keyboard_p1, target)
+        || is_key_bound_to_keyboard_player(&bindings.keyboard_p2, target)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_in_game_lr_state_action(
+    pad_l_held: bool,
+    pad_r_held: bool,
+    prev_pad_l_held: bool,
+    prev_pad_r_held: bool,
+    key_l_pressed: bool,
+    key_r_pressed: bool,
+    mod_held: bool,
+    shift_held: bool,
+    alt_held: bool,
+    text_entry_active: bool,
+    bindings: &InputBindings,
+) -> Option<InGameStateHotkey> {
+    let pad_load = pad_l_held && !prev_pad_l_held;
+    let pad_save = pad_r_held && !prev_pad_r_held;
+    if pad_load && pad_save {
+        return None;
+    }
+    if text_entry_active {
+        return None;
+    }
+    let allow_kb = !mod_held && !shift_held && !alt_held;
+    let kb_load = allow_kb && key_l_pressed && !is_key_bound_to_any_joypad(bindings, Key::L);
+    let kb_save = allow_kb && key_r_pressed && !is_key_bound_to_any_joypad(bindings, Key::R);
+    let want_load = pad_load || kb_load;
+    let want_save = pad_save || kb_save;
+    match (want_load, want_save) {
+        (true, false) => Some(InGameStateHotkey::LoadState),
+        (false, true) => Some(InGameStateHotkey::SaveState),
+        _ => None,
+    }
+}
+
+fn poll_connected_gamepad_lr(
+    gilrs: &mut Option<Gilrs>,
+    ctrl_p1: &oxidenes::config::ControllerBindings,
+    drain_events: bool,
+) -> (bool, bool) {
+    if let Some(ref mut g) = gilrs {
+        if drain_events {
+            while g.next_event().is_some() {}
+        }
+        if let Some((_, gamepad)) = g.gamepads().find(|(_, gp)| gp.is_connected()) {
+            return oxidenes::input_mapping::unbound_controller_lr_triggers(ctrl_p1, |btn| {
+                gamepad.is_pressed(btn)
+            });
+        }
+    }
+    (false, false)
 }
 
 struct GameUiState {
@@ -1284,12 +1368,11 @@ struct GameUiState {
     pause_vkb: VirtualKeyboardState,
     quick_overlay: bool,
     quick_overlay_selected: usize,
-    quick_overlay_lr_frames: u8,
     show_help: bool,
     quit_hold_frames: u32,
     start_select_tap_frames: u32,
-    prev_pad_save_combo: bool,
-    prev_pad_load_combo: bool,
+    prev_pad_l_held: bool,
+    prev_pad_r_held: bool,
     prev_pad_pause_combo: bool,
     game_left_column_blanked: bool,
     current_save_slot: u8,
@@ -1308,12 +1391,11 @@ impl GameUiState {
             pause_vkb: VirtualKeyboardState::default(),
             quick_overlay: false,
             quick_overlay_selected: 0,
-            quick_overlay_lr_frames: 0,
             show_help: false,
             quit_hold_frames: 0,
             start_select_tap_frames: 0,
-            prev_pad_save_combo: false,
-            prev_pad_load_combo: false,
+            prev_pad_l_held: false,
+            prev_pad_r_held: false,
             prev_pad_pause_combo: false,
             game_left_column_blanked: false,
             current_save_slot: 1,
@@ -1331,12 +1413,11 @@ impl GameUiState {
         self.pause_vkb.close();
         self.quick_overlay = false;
         self.quick_overlay_selected = 0;
-        self.quick_overlay_lr_frames = 0;
         self.show_help = false;
         self.quit_hold_frames = 0;
         self.start_select_tap_frames = 0;
-        self.prev_pad_save_combo = false;
-        self.prev_pad_load_combo = false;
+        self.prev_pad_l_held = false;
+        self.prev_pad_r_held = false;
         self.prev_pad_pause_combo = false;
         self.game_left_column_blanked = false;
         self.last_saved_slot = None;
@@ -1469,6 +1550,7 @@ struct CrtTableRefs<'a> {
 }
 
 const BEZEL_GLOW_ZONES: usize = 16;
+const UNIVERSAL_BEZEL_RASTER_RGB: [u16; 3] = [118, 128, 146];
 
 struct BezelGlowCell {
     dst_idx: u32,
@@ -1478,14 +1560,8 @@ struct BezelGlowCell {
     weight: u8,
 }
 
-struct BezelGlowSample {
-    src_idx: u32,
-    zone: u8,
-}
-
 struct BezelGlowTable {
     cells: Vec<BezelGlowCell>,
-    samples: Vec<BezelGlowSample>,
 }
 
 fn bezel_zone_and_lerp(win_x: f32, win_y: f32) -> (u8, u8, u8) {
@@ -1507,22 +1583,6 @@ fn bezel_zone_and_lerp(win_x: f32, win_y: f32) -> (u8, u8, u8) {
 }
 
 fn build_bezel_glow_table() -> BezelGlowTable {
-    let mut samples = Vec::new();
-    for y in (8..SCREEN_H.saturating_sub(8)).step_by(8) {
-        let win_y = SCREEN_Y as f32 + y as f32 + 0.5;
-        for x in (8..SCREEN_W.saturating_sub(8)).step_by(8) {
-            let win_x = SCREEN_X as f32 + x as f32 + 0.5;
-            let d = crt_tube_sdf_px(win_x, win_y);
-            if (-46.0..=-2.0).contains(&d) {
-                let (zone, _, _) = bezel_zone_and_lerp(win_x, win_y);
-                samples.push(BezelGlowSample {
-                    src_idx: (y * SCREEN_W + x) as u32,
-                    zone,
-                });
-            }
-        }
-    }
-
     let y_start = SCREEN_Y.saturating_sub(32);
     let y_end = (SCREEN_Y + SCREEN_H + 32).min(WINDOW_HEIGHT);
     let x_start = SCREEN_X.saturating_sub(32);
@@ -1559,7 +1619,7 @@ fn build_bezel_glow_table() -> BezelGlowTable {
         }
     }
 
-    BezelGlowTable { cells, samples }
+    BezelGlowTable { cells }
 }
 
 fn apply_bezel_ambient_glow(
@@ -1579,7 +1639,7 @@ fn apply_bezel_ambient_glow(
     }
 
     let had_prior = state.iter().any(|rgb| (rgb[0] | rgb[1] | rgb[2]) != 0);
-    if glow_intensity == 0 || table.samples.is_empty() {
+    if glow_intensity == 0 {
         if had_prior {
             for cell in &table.cells {
                 let idx = cell.dst_idx as usize;
@@ -1592,46 +1652,8 @@ fn apply_bezel_ambient_glow(
         return;
     }
 
-    let mut sum_r = [0u32; BEZEL_GLOW_ZONES];
-    let mut sum_g = [0u32; BEZEL_GLOW_ZONES];
-    let mut sum_b = [0u32; BEZEL_GLOW_ZONES];
-    let mut counts = [0u32; BEZEL_GLOW_ZONES];
-
-    for sample in &table.samples {
-        let p = unsafe { *crt_buffer.get_unchecked(sample.src_idx as usize) };
-        let z = sample.zone as usize;
-        sum_r[z] += (p >> 16) & 0xFF;
-        sum_g[z] += (p >> 8) & 0xFF;
-        sum_b[z] += p & 0xFF;
-        counts[z] += 1;
-    }
-
-    let mut raw = [[0u16; 3]; BEZEL_GLOW_ZONES];
-    for z in 0..BEZEL_GLOW_ZONES {
-        let c = counts[z].max(1);
-        raw[z][0] = (sum_r[z] / c) as u16;
-        raw[z][1] = (sum_g[z] / c) as u16;
-        raw[z][2] = (sum_b[z] / c) as u16;
-    }
-
-    let mut smoothed = [[0u16; 3]; BEZEL_GLOW_ZONES];
-    for z in 0..BEZEL_GLOW_ZONES {
-        let zp = (z + BEZEL_GLOW_ZONES - 1) % BEZEL_GLOW_ZONES;
-        let zn = (z + 1) % BEZEL_GLOW_ZONES;
-        for ch in 0..3 {
-            smoothed[z][ch] =
-                ((raw[zp][ch] as u32 + raw[z][ch] as u32 * 2 + raw[zn][ch] as u32) >> 2) as u16;
-        }
-    }
-
-    for z in 0..BEZEL_GLOW_ZONES {
-        for ch in 0..3 {
-            state[z][ch] = if !had_prior {
-                smoothed[z][ch]
-            } else {
-                ((state[z][ch] as u32 * 3 + smoothed[z][ch] as u32 * 5) >> 3) as u16
-            };
-        }
+    for zone in state.iter_mut() {
+        *zone = UNIVERSAL_BEZEL_RASTER_RGB;
     }
 
     let eff_i = ((glow_intensity.min(100) as u32) * 230) / 100;
@@ -1905,15 +1927,10 @@ impl CabinetCompositor {
                 SCREEN_H,
                 config.crt_config.phosphor_warmth as u32,
             );
-            let effective_glow = if is_menu {
-                ((config.crt_config.glow_intensity as u16) * 3 / 4) as u8
-            } else {
-                config.crt_config.glow_intensity
-            };
             apply_crt_halation_glow(
                 &mut self.crt_buffer,
                 &mut self.crt_glow_scratch,
-                effective_glow,
+                config.crt_config.glow_intensity,
             );
             if !is_menu && glass_intensity > 30 && self.ca_table.has_shifts {
                 apply_chromatic_aberration(
@@ -1968,21 +1985,18 @@ impl CabinetCompositor {
             effective_glass,
             crt_enabled && effective_glass > 0,
         );
-        if crt_enabled {
-            let effective_glow = if is_menu {
-                ((config.crt_config.glow_intensity as u16) * 3 / 4) as u8
-            } else {
+        apply_bezel_ambient_glow(
+            &mut self.composite_buffer,
+            &self.tv_frame_bg,
+            &self.crt_buffer,
+            &self.bezel_glow_table,
+            &mut self.bezel_glow_state,
+            if crt_enabled {
                 config.crt_config.glow_intensity
-            };
-            apply_bezel_ambient_glow(
-                &mut self.composite_buffer,
-                &self.tv_frame_bg,
-                &self.crt_buffer,
-                &self.bezel_glow_table,
-                &mut self.bezel_glow_state,
-                effective_glow,
-            );
-        }
+            } else {
+                0
+            },
+        );
         if self.osd_timer > 0 {
             render_90s_tv_osd(
                 &mut self.composite_buffer,
@@ -2564,8 +2578,8 @@ fn compute_home_layout(
     let page_end = (page_start + per_page).min(total_favs);
     let fav_page = valid_favorites[page_start..page_end].to_vec();
 
-    // Fixed launcher block: 5 actions + optional separator line above (row budget: rows 4..=23 = 20 rows)
-    let launcher_rows = 5usize;
+    // Fixed launcher block: 6 actions + optional separator line above (row budget: rows 4..=23 = 20 rows)
+    let launcher_rows = HOME_LAUNCHER_ROW_COUNT;
     let fav_block_rows = if fav_page.is_empty() {
         0
     } else {
@@ -2588,7 +2602,7 @@ fn compute_home_layout(
     let recent_items: Vec<(usize, String)> =
         recent_candidates.into_iter().take(max_recent).collect();
 
-    let mut actions = Vec::with_capacity(fav_page.len() + recent_items.len() + 5);
+    let mut actions = Vec::with_capacity(fav_page.len() + recent_items.len() + launcher_rows);
     for idx in 0..fav_page.len() {
         actions.push(HomeActionKind::LoadFavorite(idx));
     }
@@ -2596,6 +2610,7 @@ fn compute_home_layout(
         actions.push(HomeActionKind::LoadRecent(idx));
     }
     actions.push(HomeActionKind::PlayTestGame);
+    actions.push(HomeActionKind::PlayOxide3d);
     actions.push(HomeActionKind::OpenRomShelf);
     actions.push(HomeActionKind::ScanAndLinkRoms);
     actions.push(HomeActionKind::OpenNativeFileDialog);
@@ -2623,13 +2638,19 @@ fn selected_marquee_key(
                 Some(HomeActionKind::LoadRecent(i)) => {
                     format!("home:recent:{}", layout.recent_items[i].1)
                 }
-                _ => format!("home:item:{}", menu.selected),
+                _ => format!("home:item:{}:{}", layout.page, menu.selected),
             }
         }
-        Some(SubMenu::RomShelf(shelf)) => shelf
-            .selected_entry()
-            .map(|entry| format!("shelf:{}", entry.path))
-            .unwrap_or_else(|| format!("shelf:empty:{}", shelf.query)),
+        Some(SubMenu::RomShelf(shelf)) => {
+            if shelf.search_focused {
+                "shelf:search".to_string()
+            } else {
+                shelf
+                    .selected_entry()
+                    .map(|entry| format!("shelf:{}", entry.path))
+                    .unwrap_or_else(|| format!("shelf:empty:{}", shelf.query))
+            }
+        }
         Some(SubMenu::CartridgeInspector(state)) => {
             format!("inspector:{}:{}", state.info.path, state.selected_action)
         }
@@ -3106,10 +3127,12 @@ fn render_home_screen(
 
     let test_has_save = !discover_save_slots(&saves_dir, TEST_GAME_VIRTUAL_PATH).is_empty();
     let test_badge = if test_has_save { "[SAVE]" } else { "[PLAY]" };
+    let oxide3d_has_save = !discover_save_slots(&saves_dir, THREE_D_DEMO_VIRTUAL_PATH).is_empty();
+    let oxide3d_badge = if oxide3d_has_save { "[SAVE]" } else { "[PLAY]" };
     let library_badge = if menu.is_scanning {
         "[BUSY]".to_string()
     } else {
-        format!("[{}]", menu.vault_rom_count)
+        format!("[{}]", menu.vault_rom_count + 2)
     };
     let scan_badge = if menu.is_scanning {
         "[BUSY]"
@@ -3118,8 +3141,9 @@ fn render_home_screen(
     } else {
         "[FIND]"
     };
-    let launcher_rows: [(&str, Option<&str>, u32); 5] = [
+    let launcher_rows: [(&str, Option<&str>, u32); HOME_LAUNCHER_ROW_COUNT] = [
         ("PLAY OXIDE RUNNER", Some(test_badge), MENU_GOLD),
+        ("PLAY OXIDE 3D", Some(oxide3d_badge), MENU_GOLD),
         ("ALL GAMES", Some(library_badge.as_str()), MENU_LIGHT_BLUE),
         ("FIND MY GAMES", Some(scan_badge), MENU_LIGHT_BLUE),
         ("OPEN GAME FILE...", None, MENU_GRAY),
@@ -4803,8 +4827,23 @@ struct MenuInput {
 }
 
 impl MenuInput {
-    fn from_headless_events(events: &[HeadlessMenuEvent]) -> Self {
+    fn from_headless_events(
+        events: &[HeadlessMenuEvent],
+        context: MenuInputContext,
+        kb_p1: &oxidenes::config::KeyboardBindings,
+    ) -> Self {
         let mut mi = Self::default();
+        let l_bound_to_nav = [
+            kb_p1.up.as_str(),
+            kb_p1.down.as_str(),
+            kb_p1.left.as_str(),
+            kb_p1.right.as_str(),
+            kb_p1.a.as_str(),
+            kb_p1.b.as_str(),
+        ]
+        .iter()
+        .any(|b| minifb_key_from_binding_name(b) == Some(Key::L));
+
         for event in events {
             match event {
                 HeadlessMenuEvent::Up => mi.up = true,
@@ -4820,6 +4859,34 @@ impl MenuInput {
                 HeadlessMenuEvent::Select => mi.select = true,
                 HeadlessMenuEvent::Delete => mi.delete = true,
                 HeadlessMenuEvent::Link => mi.link_rom = true,
+                HeadlessMenuEvent::KeyL => match context {
+                    MenuInputContext::FolderBrowser if !l_bound_to_nav => {
+                        mi.link_rom = true;
+                    }
+                    MenuInputContext::LiveSearch | MenuInputContext::TextEntry => {
+                        mi.typed_text.push('L');
+                    }
+                    MenuInputContext::Standard | MenuInputContext::FolderBrowser => {
+                        if minifb_key_from_binding_name(&kb_p1.up) == Some(Key::L) {
+                            mi.up = true;
+                        }
+                        if minifb_key_from_binding_name(&kb_p1.down) == Some(Key::L) {
+                            mi.down = true;
+                        }
+                        if minifb_key_from_binding_name(&kb_p1.left) == Some(Key::L) {
+                            mi.left = true;
+                        }
+                        if minifb_key_from_binding_name(&kb_p1.right) == Some(Key::L) {
+                            mi.right = true;
+                        }
+                        if minifb_key_from_binding_name(&kb_p1.a) == Some(Key::L) {
+                            mi.confirm = true;
+                        }
+                        if minifb_key_from_binding_name(&kb_p1.b) == Some(Key::L) {
+                            mi.back = true;
+                        }
+                    }
+                },
                 HeadlessMenuEvent::OpenDialog => mi.open_dialog = true,
                 HeadlessMenuEvent::ToggleVkb => mi.toggle_vkb = true,
                 HeadlessMenuEvent::Pause
@@ -5326,6 +5393,32 @@ fn play_menu_sound<P: ringbuf::traits::Producer<Item = f32>>(
     }
 }
 
+fn play_pause_sound_event<P: ringbuf::traits::Producer<Item = f32>>(
+    producer: &mut P,
+    ev: PauseSoundEvent,
+    sound_cooldown: &mut u32,
+    sample_rate: u32,
+    volume: f32,
+) {
+    match ev {
+        PauseSoundEvent::Cursor => {
+            if *sound_cooldown == 0 {
+                play_menu_sound(producer, MenuSound::Cursor, sample_rate, volume);
+                *sound_cooldown = 3;
+            }
+        }
+        PauseSoundEvent::Confirm => {
+            play_menu_sound(producer, MenuSound::Confirm, sample_rate, volume);
+        }
+        PauseSoundEvent::Back => {
+            play_menu_sound(producer, MenuSound::Back, sample_rate, volume);
+        }
+        PauseSoundEvent::Error => {
+            play_menu_sound(producer, MenuSound::Error, sample_rate, volume);
+        }
+    }
+}
+
 // =====================================================================
 // Main function
 // =====================================================================
@@ -5450,13 +5543,13 @@ fn print_cli_help() {
     println!("    --quiet                      Suppress stdout summary in headless mode");
     println!();
     println!("CONTROLS:");
-    println!("    Escape / L+R             Pause / Quick Actions Menu");
-    println!("    Ctrl/Cmd+S / F5          Quick Save State");
-    println!("    Ctrl/Cmd+Shift+S / F9    Load Last Saved State");
-    println!("    R+Select / L+Select      Controller Quick Save / Load Last");
-    println!("    Ctrl/Cmd+1..5 / F2-4,F6  Select Save Slot 1-5");
-    println!("    Ctrl/Cmd+E               Eject Cartridge -> MetaOS");
-    println!("    Ctrl/Cmd+Shift+P / F8    Save PNG Screenshot");
+    println!("    Escape / Start+Select    Pause / Quick Actions Menu");
+    println!("    R / F5 / Ctrl+S (Cmd+S)  Quick Save State");
+    println!("    L / F9 / Ctrl+Shift+S    Load Last Saved State");
+    println!("    1-5 / F2-F4,F6           Select Save Slot 1-5");
+    println!("    Ctrl+D (Cmd+D)           Play OXIDE 3D");
+    println!("    Ctrl+E (Cmd+E)           Eject Cartridge -> MetaOS");
+    println!("    Ctrl+Shift+P / F8        Save PNG Screenshot");
     println!("    Shift + -/=              Volume -1 / +1");
     println!("    F11                      Toggle Fullscreen");
     println!("    Backspace / Tab          Rewind / Fast Forward (hold)");
@@ -6077,7 +6170,7 @@ fn step_home_menu_input(
     romdb: &RomDatabase,
     saves_dir: &Path,
     discovery_worker: Option<&mut DiscoveryWorker>,
-) -> SubMenuStepResult {
+) -> (SubMenuStepResult, Option<PauseSoundEvent>) {
     let layout = compute_home_layout(config, menu.favorites_page, favorites_valid);
     let total_items = layout.actions.len();
     if total_items > 0 && menu.selected >= total_items {
@@ -6085,16 +6178,23 @@ fn step_home_menu_input(
     }
 
     if input.scan_library {
-        return trigger_scan_and_open_library(
-            menu,
-            config,
-            favorites_valid,
-            recents_valid,
-            romdb,
-            saves_dir,
-            discovery_worker,
+        return (
+            trigger_scan_and_open_library(
+                menu,
+                config,
+                favorites_valid,
+                recents_valid,
+                romdb,
+                saves_dir,
+                discovery_worker,
+            ),
+            Some(PauseSoundEvent::Confirm),
         );
     }
+
+    let prev_selected = menu.selected;
+    let prev_page = menu.favorites_page;
+    let mut sound = None;
 
     if layout.total_pages > 1 {
         if input.page_down {
@@ -6128,6 +6228,9 @@ fn step_home_menu_input(
             }
         }
     }
+    if menu.selected != prev_selected || menu.favorites_page != prev_page {
+        sound = Some(PauseSoundEvent::Cursor);
+    }
 
     if input.favorite {
         let fav_target = match layout.actions.get(menu.selected).copied() {
@@ -6136,6 +6239,7 @@ fn step_home_menu_input(
                 layout.recent_items.get(i).map(|(_, p)| p.clone())
             }
             Some(HomeActionKind::PlayTestGame) => Some(TEST_GAME_VIRTUAL_PATH.to_string()),
+            Some(HomeActionKind::PlayOxide3d) => Some(THREE_D_DEMO_VIRTUAL_PATH.to_string()),
             _ => None,
         };
         if let Some(path) = fav_target {
@@ -6151,6 +6255,11 @@ fn step_home_menu_input(
             {
                 menu.selected -= 1;
             }
+            sound = Some(if added {
+                PauseSoundEvent::Confirm
+            } else {
+                PauseSoundEvent::Back
+            });
         }
     }
 
@@ -6161,6 +6270,7 @@ fn step_home_menu_input(
                 layout.recent_items.get(i).map(|(_, p)| p.clone())
             }
             Some(HomeActionKind::PlayTestGame) => Some(TEST_GAME_VIRTUAL_PATH.to_string()),
+            Some(HomeActionKind::PlayOxide3d) => Some(THREE_D_DEMO_VIRTUAL_PATH.to_string()),
             _ => None,
         }
     } else {
@@ -6169,7 +6279,10 @@ fn step_home_menu_input(
     if let Some(path) = inspect_path {
         if let Ok(inspector) = CartridgeInspectorState::open(&path, None, config, romdb, saves_dir)
         {
-            return SubMenuStepResult::ToSubMenu(SubMenu::CartridgeInspector(inspector));
+            return (
+                SubMenuStepResult::ToSubMenu(SubMenu::CartridgeInspector(inspector)),
+                Some(PauseSoundEvent::Confirm),
+            );
         }
     }
 
@@ -6181,15 +6294,21 @@ fn step_home_menu_input(
                         if let Ok(inspector) =
                             CartridgeInspectorState::open(&path, None, config, romdb, saves_dir)
                         {
-                            return SubMenuStepResult::ToSubMenu(SubMenu::CartridgeInspector(
-                                inspector,
-                            ));
+                            return (
+                                SubMenuStepResult::ToSubMenu(SubMenu::CartridgeInspector(
+                                    inspector,
+                                )),
+                                Some(PauseSoundEvent::Confirm),
+                            );
                         }
                     }
-                    return SubMenuStepResult::Action(MenuAction::LoadRom {
-                        path,
-                        resume_slot: None,
-                    });
+                    return (
+                        SubMenuStepResult::Action(MenuAction::LoadRom {
+                            path,
+                            resume_slot: None,
+                        }),
+                        Some(PauseSoundEvent::Confirm),
+                    );
                 }
             }
             Some(HomeActionKind::LoadRecent(i)) => {
@@ -6199,15 +6318,24 @@ fn step_home_menu_input(
                             if let Ok(inspector) =
                                 CartridgeInspectorState::open(&path, None, config, romdb, saves_dir)
                             {
-                                return SubMenuStepResult::ToSubMenu(SubMenu::CartridgeInspector(
-                                    inspector,
-                                ));
+                                return (
+                                    SubMenuStepResult::ToSubMenu(SubMenu::CartridgeInspector(
+                                        inspector,
+                                    )),
+                                    Some(PauseSoundEvent::Confirm),
+                                );
                             }
                         }
-                        return SubMenuStepResult::Action(MenuAction::LoadRom {
-                            path,
-                            resume_slot: None,
-                        });
+                        return (
+                            SubMenuStepResult::Action(MenuAction::LoadRom {
+                                path,
+                                resume_slot: None,
+                            }),
+                            Some(PauseSoundEvent::Confirm),
+                        );
+                    } else {
+                        menu.set_home_status("FILE NOT FOUND".to_string(), 180);
+                        return (SubMenuStepResult::Stay, Some(PauseSoundEvent::Error));
                     }
                 }
             }
@@ -6220,23 +6348,53 @@ fn step_home_menu_input(
                         romdb,
                         saves_dir,
                     ) {
-                        return SubMenuStepResult::ToSubMenu(SubMenu::CartridgeInspector(
-                            inspector,
-                        ));
+                        return (
+                            SubMenuStepResult::ToSubMenu(SubMenu::CartridgeInspector(inspector)),
+                            Some(PauseSoundEvent::Confirm),
+                        );
                     }
                 }
-                return SubMenuStepResult::Action(MenuAction::LoadRom {
-                    path: TEST_GAME_VIRTUAL_PATH.to_string(),
-                    resume_slot: None,
-                });
+                return (
+                    SubMenuStepResult::Action(MenuAction::LoadRom {
+                        path: TEST_GAME_VIRTUAL_PATH.to_string(),
+                        resume_slot: None,
+                    }),
+                    Some(PauseSoundEvent::Confirm),
+                );
+            }
+            Some(HomeActionKind::PlayOxide3d) => {
+                if !discover_save_slots(saves_dir, THREE_D_DEMO_VIRTUAL_PATH).is_empty() {
+                    if let Ok(inspector) = CartridgeInspectorState::open(
+                        THREE_D_DEMO_VIRTUAL_PATH,
+                        None,
+                        config,
+                        romdb,
+                        saves_dir,
+                    ) {
+                        return (
+                            SubMenuStepResult::ToSubMenu(SubMenu::CartridgeInspector(inspector)),
+                            Some(PauseSoundEvent::Confirm),
+                        );
+                    }
+                }
+                return (
+                    SubMenuStepResult::Action(MenuAction::LoadRom {
+                        path: THREE_D_DEMO_VIRTUAL_PATH.to_string(),
+                        resume_slot: None,
+                    }),
+                    Some(PauseSoundEvent::Confirm),
+                );
             }
             Some(HomeActionKind::OpenRomShelf) => {
-                return SubMenuStepResult::ToSubMenu(SubMenu::RomShelf(RomShelfState::open(
-                    config, romdb, saves_dir,
-                )));
+                return (
+                    SubMenuStepResult::ToSubMenu(SubMenu::RomShelf(RomShelfState::open(
+                        config, romdb, saves_dir,
+                    ))),
+                    Some(PauseSoundEvent::Confirm),
+                );
             }
             Some(HomeActionKind::OpenNativeFileDialog) => {
-                return open_rom_dialog_or_browser(
+                let res = open_rom_dialog_or_browser(
                     config,
                     explicit_config_path,
                     save_default_config,
@@ -6245,29 +6403,43 @@ fn step_home_menu_input(
                     saves_dir,
                     discovery_worker,
                 );
+                let sfx = match &res {
+                    SubMenuStepResult::Action(_) | SubMenuStepResult::ToSubMenu(_) => {
+                        Some(PauseSoundEvent::Confirm)
+                    }
+                    SubMenuStepResult::ToHome => Some(PauseSoundEvent::Back),
+                    SubMenuStepResult::Stay => sound,
+                };
+                return (res, sfx);
             }
             Some(HomeActionKind::OpenSettings) => {
-                return SubMenuStepResult::ToSubMenu(SubMenu::Settings {
-                    selected: 0,
-                    value_flash: 0,
-                });
+                return (
+                    SubMenuStepResult::ToSubMenu(SubMenu::Settings {
+                        selected: 0,
+                        value_flash: 0,
+                    }),
+                    Some(PauseSoundEvent::Confirm),
+                );
             }
             Some(HomeActionKind::ScanAndLinkRoms) => {
-                return trigger_scan_and_open_library(
-                    menu,
-                    config,
-                    favorites_valid,
-                    recents_valid,
-                    romdb,
-                    saves_dir,
-                    discovery_worker,
+                return (
+                    trigger_scan_and_open_library(
+                        menu,
+                        config,
+                        favorites_valid,
+                        recents_valid,
+                        romdb,
+                        saves_dir,
+                        discovery_worker,
+                    ),
+                    Some(PauseSoundEvent::Confirm),
                 );
             }
             None => {}
         }
     }
 
-    SubMenuStepResult::Stay
+    (SubMenuStepResult::Stay, sound)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6316,8 +6488,9 @@ fn step_rom_shelf_input(
     romdb: &RomDatabase,
     saves_dir: &Path,
     discovery_worker: Option<&mut DiscoveryWorker>,
-) -> SubMenuStepResult {
+) -> (SubMenuStepResult, Option<PauseSoundEvent>) {
     shelf.tick_status();
+    let mut sound = None;
 
     if input.scan_library {
         if let Some(worker) = discovery_worker {
@@ -6337,23 +6510,28 @@ fn step_rom_shelf_input(
                 summary.newly_linked, summary.healed_links
             ));
         }
-        return SubMenuStepResult::Stay;
+        return (SubMenuStepResult::Stay, Some(PauseSoundEvent::Confirm));
     }
 
     if !input.typed_text.is_empty() {
+        let mut pushed_any = false;
         for ch in input.typed_text.chars() {
             if shelf.query.len() < 24
                 && (ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '-' | '.' | ':' | '_' | '/'))
             {
                 shelf.query.push(ch);
+                pushed_any = true;
             }
         }
-        shelf.selected = 0;
-        shelf.scroll_offset = 0;
-        shelf.refilter();
+        if pushed_any {
+            shelf.selected = 0;
+            shelf.scroll_offset = 0;
+            shelf.refilter();
+            sound = Some(PauseSoundEvent::Cursor);
+        }
         if shelf.vkb.open {
             shelf.vkb.tick_blink();
-            return SubMenuStepResult::Stay;
+            return (SubMenuStepResult::Stay, sound);
         }
     }
 
@@ -6361,9 +6539,11 @@ fn step_rom_shelf_input(
         if input.toggle_vkb {
             shelf.vkb.close();
             shelf.search_focused = false;
-            return SubMenuStepResult::Stay;
+            return (SubMenuStepResult::Stay, Some(PauseSoundEvent::Back));
         }
-        match shelf.vkb.step(
+        let prev_vkb_pos = (shelf.vkb.row, shelf.vkb.col);
+        let prev_vkb_layout = shelf.vkb.layout;
+        let vkb_sound = match shelf.vkb.step(
             VkbInput {
                 up: input.up,
                 down: input.down,
@@ -6382,13 +6562,27 @@ fn step_rom_shelf_input(
                 shelf.selected = 0;
                 shelf.scroll_offset = 0;
                 shelf.refilter();
+                Some(PauseSoundEvent::Cursor)
             }
-            VkbOutcome::Submitted | VkbOutcome::Closed => {
+            VkbOutcome::Submitted => {
                 shelf.search_focused = false;
+                Some(PauseSoundEvent::Confirm)
             }
-            VkbOutcome::None => {}
-        }
-        return SubMenuStepResult::Stay;
+            VkbOutcome::Closed => {
+                shelf.search_focused = false;
+                Some(PauseSoundEvent::Back)
+            }
+            VkbOutcome::None => {
+                if (shelf.vkb.row, shelf.vkb.col) != prev_vkb_pos
+                    || shelf.vkb.layout != prev_vkb_layout
+                {
+                    Some(PauseSoundEvent::Cursor)
+                } else {
+                    sound
+                }
+            }
+        };
+        return (SubMenuStepResult::Stay, vkb_sound);
     }
 
     if input.backspace && !shelf.query.is_empty() {
@@ -6396,24 +6590,25 @@ fn step_rom_shelf_input(
         shelf.selected = 0;
         shelf.scroll_offset = 0;
         shelf.refilter();
+        sound = Some(PauseSoundEvent::Cursor);
     }
 
     if input.toggle_vkb {
         shelf.vkb.open_with_mode(VkbMode::Search);
         shelf.search_focused = true;
-        return SubMenuStepResult::Stay;
+        return (SubMenuStepResult::Stay, Some(PauseSoundEvent::Confirm));
     }
 
     if shelf.search_focused {
         if input.confirm {
             shelf.vkb.open_with_mode(VkbMode::Search);
-            return SubMenuStepResult::Stay;
+            return (SubMenuStepResult::Stay, Some(PauseSoundEvent::Confirm));
         }
         if input.down || input.select {
             shelf.search_focused = false;
             shelf.selected = 0;
             shelf.scroll_offset = 0;
-            return SubMenuStepResult::Stay;
+            return (SubMenuStepResult::Stay, Some(PauseSoundEvent::Cursor));
         }
         if input.up {
             let count = shelf.filtered.len();
@@ -6421,8 +6616,9 @@ fn step_rom_shelf_input(
                 shelf.search_focused = false;
                 shelf.selected = count - 1;
                 shelf.scroll_offset = shelf.selected.saturating_sub(ROM_SHELF_VISIBLE_ROWS - 1);
+                return (SubMenuStepResult::Stay, Some(PauseSoundEvent::Cursor));
             }
-            return SubMenuStepResult::Stay;
+            return (SubMenuStepResult::Stay, sound);
         }
         if input.back {
             if !shelf.query.is_empty() {
@@ -6430,21 +6626,22 @@ fn step_rom_shelf_input(
                 shelf.selected = 0;
                 shelf.scroll_offset = 0;
                 shelf.refilter();
-                return SubMenuStepResult::Stay;
+                return (SubMenuStepResult::Stay, Some(PauseSoundEvent::Back));
             }
             shelf.search_focused = false;
-            return SubMenuStepResult::ToHome;
+            return (SubMenuStepResult::ToHome, Some(PauseSoundEvent::Back));
         }
-        return SubMenuStepResult::Stay;
+        return (SubMenuStepResult::Stay, sound);
     }
 
     if input.up && shelf.selected == 0 {
         shelf.search_focused = true;
-        return SubMenuStepResult::Stay;
+        return (SubMenuStepResult::Stay, Some(PauseSoundEvent::Cursor));
     }
 
     let count = shelf.filtered.len();
     if count > 0 {
+        let prev_sel = shelf.selected;
         if input.up && shelf.selected > 0 {
             shelf.selected -= 1;
             if shelf.selected < shelf.scroll_offset {
@@ -6471,6 +6668,9 @@ fn step_rom_shelf_input(
                 shelf.scroll_offset = shelf.selected.saturating_sub(ROM_SHELF_VISIBLE_ROWS - 1);
             }
         }
+        if shelf.selected != prev_sel {
+            sound = Some(PauseSoundEvent::Cursor);
+        }
         if input.favorite && input.typed_text.is_empty() {
             if let Some(&entry_idx) = shelf.filtered.get(shelf.selected) {
                 let path = shelf.entries[entry_idx].path.clone();
@@ -6478,6 +6678,11 @@ fn step_rom_shelf_input(
                 persist_config_target(config, explicit_config_path, save_default_config);
                 refresh_valid_lists(config, favorites_valid, recents_valid);
                 shelf.entries[entry_idx].is_favorite = added;
+                sound = Some(if added {
+                    PauseSoundEvent::Confirm
+                } else {
+                    PauseSoundEvent::Back
+                });
             }
         }
         if input.delete {
@@ -6489,8 +6694,10 @@ fn step_rom_shelf_input(
                             refresh_valid_lists(config, favorites_valid, recents_valid);
                             shelf.refresh_entries(config, romdb, saves_dir);
                             shelf.set_status("UNLINKED (ROM KEPT)".to_string());
+                            sound = Some(PauseSoundEvent::Confirm);
                         } else {
                             shelf.set_status("UNLINK FAILED".to_string());
+                            sound = Some(PauseSoundEvent::Error);
                         }
                     }
                     RomProvenance::VaultCopy => {
@@ -6510,16 +6717,21 @@ fn step_rom_shelf_input(
                                 inspector.confirm_delete = true;
                                 inspector.status_message = Some("PRESS A TO DELETE".to_string());
                             }
-                            return SubMenuStepResult::ToSubMenu(SubMenu::CartridgeInspector(
-                                inspector,
-                            ));
+                            return (
+                                SubMenuStepResult::ToSubMenu(SubMenu::CartridgeInspector(
+                                    inspector,
+                                )),
+                                Some(PauseSoundEvent::Confirm),
+                            );
                         }
                     }
                     RomProvenance::Builtin => {
                         shelf.set_status("BUILT-IN CARTRIDGE".to_string());
+                        sound = Some(PauseSoundEvent::Error);
                     }
                     RomProvenance::ExternalFile => {
                         shelf.set_status("EXTERNAL FILE (NOT LINK)".to_string());
+                        sound = Some(PauseSoundEvent::Error);
                     }
                 }
             }
@@ -6541,15 +6753,21 @@ fn step_rom_shelf_input(
                                 romdb,
                                 saves_dir,
                             ) {
-                                return SubMenuStepResult::ToSubMenu(SubMenu::CartridgeInspector(
-                                    inspector,
-                                ));
+                                return (
+                                    SubMenuStepResult::ToSubMenu(SubMenu::CartridgeInspector(
+                                        inspector,
+                                    )),
+                                    Some(PauseSoundEvent::Confirm),
+                                );
                             }
                         }
-                        return SubMenuStepResult::Action(MenuAction::LoadRom {
-                            path: healed_str,
-                            resume_slot: None,
-                        });
+                        return (
+                            SubMenuStepResult::Action(MenuAction::LoadRom {
+                                path: healed_str,
+                                resume_slot: None,
+                            }),
+                            Some(PauseSoundEvent::Confirm),
+                        );
                     }
                     if let Ok(inspector) = CartridgeInspectorState::open(
                         &entry.path,
@@ -6558,10 +6776,12 @@ fn step_rom_shelf_input(
                         romdb,
                         saves_dir,
                     ) {
-                        return SubMenuStepResult::ToSubMenu(SubMenu::CartridgeInspector(
-                            inspector,
-                        ));
+                        return (
+                            SubMenuStepResult::ToSubMenu(SubMenu::CartridgeInspector(inspector)),
+                            Some(PauseSoundEvent::Confirm),
+                        );
                     }
+                    sound = Some(PauseSoundEvent::Error);
                 } else {
                     if !discover_save_slots(saves_dir, &entry.path).is_empty() {
                         if let Ok(inspector) = CartridgeInspectorState::open(
@@ -6571,15 +6791,21 @@ fn step_rom_shelf_input(
                             romdb,
                             saves_dir,
                         ) {
-                            return SubMenuStepResult::ToSubMenu(SubMenu::CartridgeInspector(
-                                inspector,
-                            ));
+                            return (
+                                SubMenuStepResult::ToSubMenu(SubMenu::CartridgeInspector(
+                                    inspector,
+                                )),
+                                Some(PauseSoundEvent::Confirm),
+                            );
                         }
                     }
-                    return SubMenuStepResult::Action(MenuAction::LoadRom {
-                        path: entry.path,
-                        resume_slot: None,
-                    });
+                    return (
+                        SubMenuStepResult::Action(MenuAction::LoadRom {
+                            path: entry.path,
+                            resume_slot: None,
+                        }),
+                        Some(PauseSoundEvent::Confirm),
+                    );
                 }
             }
         }
@@ -6593,7 +6819,10 @@ fn step_rom_shelf_input(
                     romdb,
                     saves_dir,
                 ) {
-                    return SubMenuStepResult::ToSubMenu(SubMenu::CartridgeInspector(inspector));
+                    return (
+                        SubMenuStepResult::ToSubMenu(SubMenu::CartridgeInspector(inspector)),
+                        Some(PauseSoundEvent::Confirm),
+                    );
                 }
             }
         }
@@ -6605,12 +6834,12 @@ fn step_rom_shelf_input(
             shelf.selected = 0;
             shelf.scroll_offset = 0;
             shelf.refilter();
-            return SubMenuStepResult::Stay;
+            return (SubMenuStepResult::Stay, Some(PauseSoundEvent::Back));
         }
-        return SubMenuStepResult::ToHome;
+        return (SubMenuStepResult::ToHome, Some(PauseSoundEvent::Back));
     }
 
-    SubMenuStepResult::Stay
+    (SubMenuStepResult::Stay, sound)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6624,10 +6853,12 @@ fn step_cartridge_inspector_input(
     recents_valid: &mut Vec<bool>,
     romdb: &RomDatabase,
     saves_dir: &Path,
-) -> SubMenuStepResult {
+) -> (SubMenuStepResult, Option<PauseSoundEvent>) {
+    let mut sound = None;
     let actions = state.available_actions();
     let action_count = actions.len();
     if action_count > 0 {
+        let prev_action = state.selected_action;
         if input.up {
             state.selected_action = if state.selected_action == 0 {
                 action_count - 1
@@ -6642,6 +6873,9 @@ fn step_cartridge_inspector_input(
             state.confirm_delete = false;
             state.status_message = None;
         }
+        if state.selected_action != prev_action {
+            sound = Some(PauseSoundEvent::Cursor);
+        }
     }
 
     let current_action = actions.get(state.selected_action).copied();
@@ -6650,9 +6884,11 @@ fn step_cartridge_inspector_input(
         if input.left {
             state.slot_index = (state.slot_index + num_slots - 1) % num_slots;
             state.reload_thumbnail(saves_dir);
+            sound = Some(PauseSoundEvent::Cursor);
         } else if input.right {
             state.slot_index = (state.slot_index + 1) % num_slots;
             state.reload_thumbnail(saves_dir);
+            sound = Some(PauseSoundEvent::Cursor);
         }
     }
 
@@ -6660,16 +6896,22 @@ fn step_cartridge_inspector_input(
     if input.confirm {
         match current_action {
             Some(InspectorAction::ResumeSlot) => {
-                return SubMenuStepResult::Action(MenuAction::LoadRom {
-                    path: state.info.path.clone(),
-                    resume_slot: state.current_slot(),
-                });
+                return (
+                    SubMenuStepResult::Action(MenuAction::LoadRom {
+                        path: state.info.path.clone(),
+                        resume_slot: state.current_slot(),
+                    }),
+                    Some(PauseSoundEvent::Confirm),
+                );
             }
             Some(InspectorAction::StartFresh) => {
-                return SubMenuStepResult::Action(MenuAction::LoadRom {
-                    path: state.info.path.clone(),
-                    resume_slot: None,
-                });
+                return (
+                    SubMenuStepResult::Action(MenuAction::LoadRom {
+                        path: state.info.path.clone(),
+                        resume_slot: None,
+                    }),
+                    Some(PauseSoundEvent::Confirm),
+                );
             }
             Some(InspectorAction::ToggleFavorite) => do_toggle_fav = true,
             Some(InspectorAction::LinkToLibrary) => {
@@ -6686,8 +6928,12 @@ fn step_cartridge_inspector_input(
                         if let Some(ref mut shelf) = state.return_to_shelf {
                             shelf.refresh_entries(config, romdb, saves_dir);
                         }
+                        sound = Some(PauseSoundEvent::Confirm);
                     }
-                    Ok(_) | Err(_) => state.status_message = Some("LINK FAILED".to_string()),
+                    Ok(_) | Err(_) => {
+                        state.status_message = Some("LINK FAILED".to_string());
+                        sound = Some(PauseSoundEvent::Error);
+                    }
                 }
             }
             Some(InspectorAction::ConsolidateCopy) => {
@@ -6700,8 +6946,12 @@ fn step_cartridge_inspector_input(
                         if let Some(ref mut shelf) = state.return_to_shelf {
                             shelf.refresh_entries(config, romdb, saves_dir);
                         }
+                        sound = Some(PauseSoundEvent::Confirm);
                     }
-                    Err(_) => state.status_message = Some("COPY FAILED".to_string()),
+                    Err(_) => {
+                        state.status_message = Some("COPY FAILED".to_string());
+                        sound = Some(PauseSoundEvent::Error);
+                    }
                 }
             }
             Some(InspectorAction::UnlinkFromLibrary) => {
@@ -6709,37 +6959,44 @@ fn step_cartridge_inspector_input(
                 match unlink_rom_from_library(Path::new(&state.info.path), &lib_dir) {
                     Ok(()) => {
                         refresh_valid_lists(config, favorites_valid, recents_valid);
-                        return if let Some(mut shelf) = state.return_to_shelf.take() {
+                        let next = if let Some(mut shelf) = state.return_to_shelf.take() {
                             shelf.refresh_entries(config, romdb, saves_dir);
                             shelf.set_status("UNLINKED (ROM KEPT)".to_string());
                             SubMenuStepResult::ToSubMenu(SubMenu::RomShelf(shelf))
                         } else {
                             SubMenuStepResult::ToHome
                         };
+                        return (next, Some(PauseSoundEvent::Confirm));
                     }
-                    Err(_) => state.status_message = Some("UNLINK FAILED".to_string()),
+                    Err(_) => {
+                        state.status_message = Some("UNLINK FAILED".to_string());
+                        sound = Some(PauseSoundEvent::Error);
+                    }
                 }
             }
             Some(InspectorAction::DeleteVaultCopy) => {
                 if !state.confirm_delete {
                     state.confirm_delete = true;
                     state.status_message = Some("PRESS ENT TO DEL".to_string());
+                    sound = Some(PauseSoundEvent::Confirm);
                 } else {
                     let lib_dir = default_rom_library_dir();
                     match delete_vault_copy_from_library(Path::new(&state.info.path), &lib_dir) {
                         Ok(()) => {
                             refresh_valid_lists(config, favorites_valid, recents_valid);
-                            return if let Some(mut shelf) = state.return_to_shelf.take() {
+                            let next = if let Some(mut shelf) = state.return_to_shelf.take() {
                                 shelf.refresh_entries(config, romdb, saves_dir);
                                 shelf.set_status("DELETED VAULT COPY".to_string());
                                 SubMenuStepResult::ToSubMenu(SubMenu::RomShelf(shelf))
                             } else {
                                 SubMenuStepResult::ToHome
                             };
+                            return (next, Some(PauseSoundEvent::Confirm));
                         }
                         Err(_) => {
                             state.confirm_delete = false;
                             state.status_message = Some("DELETE FAILED".to_string());
+                            sound = Some(PauseSoundEvent::Error);
                         }
                     }
                 }
@@ -6752,19 +7009,22 @@ fn step_cartridge_inspector_input(
                 let _ = state.reload_from_path(&path, config, romdb, saves_dir);
                 if state.info.is_broken_link {
                     state.status_message = Some("TARGET MISSING".to_string());
+                    sound = Some(PauseSoundEvent::Error);
                 } else {
                     state.status_message = Some("LINK HEALED!".to_string());
                     if let Some(ref mut shelf) = state.return_to_shelf {
                         shelf.refresh_entries(config, romdb, saves_dir);
                     }
+                    sound = Some(PauseSoundEvent::Confirm);
                 }
             }
             Some(InspectorAction::Back) | None => {
-                return if let Some(shelf) = state.return_to_shelf.take() {
+                let next = if let Some(shelf) = state.return_to_shelf.take() {
                     SubMenuStepResult::ToSubMenu(SubMenu::RomShelf(shelf))
                 } else {
                     SubMenuStepResult::ToHome
                 };
+                return (next, Some(PauseSoundEvent::Back));
             }
         }
     }
@@ -6779,17 +7039,23 @@ fn step_cartridge_inspector_input(
         }
         persist_config_target(config, explicit_config_path, save_default_config);
         refresh_valid_lists(config, favorites_valid, recents_valid);
+        sound = Some(if added {
+            PauseSoundEvent::Confirm
+        } else {
+            PauseSoundEvent::Back
+        });
     }
 
     if input.back {
-        return if let Some(shelf) = state.return_to_shelf.take() {
+        let next = if let Some(shelf) = state.return_to_shelf.take() {
             SubMenuStepResult::ToSubMenu(SubMenu::RomShelf(shelf))
         } else {
             SubMenuStepResult::ToHome
         };
+        return (next, Some(PauseSoundEvent::Back));
     }
 
-    SubMenuStepResult::Stay
+    (SubMenuStepResult::Stay, sound)
 }
 
 fn add_watch_directory_and_persist(
@@ -7611,7 +7877,7 @@ fn apply_menu_mouse_interaction(
                 current_row += 1;
             }
 
-            for _ in 0..5 {
+            for _ in 0..HOME_LAUNCHER_ROW_COUNT {
                 if current_row >= 24 {
                     break;
                 }
@@ -7870,7 +8136,11 @@ fn step_headless_menu_frame(
         }
     }
 
-    let input = MenuInput::from_headless_events(events);
+    let input = MenuInput::from_headless_events(
+        events,
+        menu.input_context(),
+        &config.input_bindings.keyboard_p1,
+    );
     if input.open_dialog {
         match open_rom_dialog_or_browser(
             config,
@@ -7900,7 +8170,7 @@ fn step_headless_menu_frame(
 
     match menu.submenu {
         None => {
-            match step_home_menu_input(
+            let (step, _) = step_home_menu_input(
                 menu,
                 &input,
                 config,
@@ -7911,7 +8181,8 @@ fn step_headless_menu_frame(
                 romdb,
                 &saves_dir,
                 None,
-            ) {
+            );
+            match step {
                 SubMenuStepResult::Stay => {}
                 SubMenuStepResult::ToHome => {
                     menu.submenu = None;
@@ -7925,7 +8196,7 @@ fn step_headless_menu_frame(
             }
         }
         Some(SubMenu::RomShelf(ref mut shelf)) => {
-            let res = step_rom_shelf_input(
+            let (res, _) = step_rom_shelf_input(
                 shelf,
                 &input,
                 config,
@@ -7952,7 +8223,7 @@ fn step_headless_menu_frame(
             }
         }
         Some(SubMenu::CartridgeInspector(ref mut state)) => {
-            match step_cartridge_inspector_input(
+            let (step, _) = step_cartridge_inspector_input(
                 state,
                 &input,
                 config,
@@ -7962,7 +8233,8 @@ fn step_headless_menu_frame(
                 recents_valid,
                 romdb,
                 &saves_dir,
-            ) {
+            );
+            match step {
                 SubMenuStepResult::Stay => {}
                 SubMenuStepResult::ToHome => {
                     menu.submenu = None;
@@ -8986,6 +9258,7 @@ fn step_pause_ui_interaction(
                     if input.backspace && !text_keys.contains(&Key::Backspace) {
                         input_buffer.pop();
                     }
+                    result.sound = Some(PauseSoundEvent::Cursor);
                     if input.back {
                         cancel = true;
                     }
@@ -8993,6 +9266,7 @@ fn step_pause_ui_interaction(
                         submit = true;
                     }
                 } else {
+                    let prev_pos = (ui.pause_vkb.row, ui.pause_vkb.col);
                     match ui.pause_vkb.step(
                         VkbInput {
                             up: input.up,
@@ -9011,7 +9285,11 @@ fn step_pause_ui_interaction(
                         VkbOutcome::Edited => result.sound = Some(PauseSoundEvent::Cursor),
                         VkbOutcome::Submitted => submit = true,
                         VkbOutcome::Closed => cancel = true,
-                        VkbOutcome::None => {}
+                        VkbOutcome::None => {
+                            if (ui.pause_vkb.row, ui.pause_vkb.col) != prev_pos {
+                                result.sound = Some(PauseSoundEvent::Cursor);
+                            }
+                        }
                     }
                 }
                 if cancel {
@@ -9192,6 +9470,7 @@ fn step_pause_ui_interaction(
                     if input.backspace && !text_keys.contains(&Key::Backspace) {
                         netplay_port_input.pop();
                     }
+                    result.sound = Some(PauseSoundEvent::Cursor);
                     if input.back {
                         cancel = true;
                     }
@@ -9199,6 +9478,7 @@ fn step_pause_ui_interaction(
                         finish = true;
                     }
                 } else {
+                    let prev_pos = (ui.pause_vkb.row, ui.pause_vkb.col);
                     match ui.pause_vkb.step(
                         VkbInput {
                             up: input.up,
@@ -9217,7 +9497,11 @@ fn step_pause_ui_interaction(
                         VkbOutcome::Edited => result.sound = Some(PauseSoundEvent::Cursor),
                         VkbOutcome::Submitted => finish = true,
                         VkbOutcome::Closed => cancel = true,
-                        VkbOutcome::None => {}
+                        VkbOutcome::None => {
+                            if (ui.pause_vkb.row, ui.pause_vkb.col) != prev_pos {
+                                result.sound = Some(PauseSoundEvent::Cursor);
+                            }
+                        }
                     }
                 }
                 if finish || cancel {
@@ -9322,6 +9606,7 @@ fn step_pause_ui_interaction(
                     if input.backspace && !text_keys.contains(&Key::Backspace) {
                         netplay_ip_input.pop();
                     }
+                    result.sound = Some(PauseSoundEvent::Cursor);
                     if input.back {
                         cancel = true;
                     }
@@ -9329,6 +9614,7 @@ fn step_pause_ui_interaction(
                         submit = true;
                     }
                 } else {
+                    let prev_pos = (ui.pause_vkb.row, ui.pause_vkb.col);
                     match ui.pause_vkb.step(
                         VkbInput {
                             up: input.up,
@@ -9347,7 +9633,11 @@ fn step_pause_ui_interaction(
                         VkbOutcome::Edited => result.sound = Some(PauseSoundEvent::Cursor),
                         VkbOutcome::Submitted => submit = true,
                         VkbOutcome::Closed => cancel = true,
-                        VkbOutcome::None => {}
+                        VkbOutcome::None => {
+                            if (ui.pause_vkb.row, ui.pause_vkb.col) != prev_pos {
+                                result.sound = Some(PauseSoundEvent::Cursor);
+                            }
+                        }
                     }
                 }
                 if cancel {
@@ -9722,6 +10012,7 @@ fn step_pause_ui_interaction(
                             config,
                         ) {
                             Ok(slot) => {
+                                result.clear_rewind = true;
                                 result.overlay_message =
                                     Some((format!("LAST STATE {slot} LOADED"), 90));
                                 result.sound = Some(PauseSoundEvent::Confirm);
@@ -9898,6 +10189,7 @@ fn step_quick_overlay_interaction(
             2 => {
                 match execute_quick_load_last(ui, bus, cpu, saves_dir, current_rom_path, config) {
                     Ok(slot) => {
+                        result.clear_rewind = true;
                         result.overlay_message = Some((format!("LAST STATE {slot} LOADED"), 90));
                         result.sound = Some(PauseSoundEvent::Confirm);
                     }
@@ -10013,8 +10305,8 @@ fn render_pause_ui_to_fb(
                 ("VOL", "SH+-/="),
             ];
             let sys_right: [(&str, &str); 6] = [
-                ("P.SAV", "R+SEL"),
-                ("P.LOD", "L+SEL"),
+                ("P.SAV", "R/F5"),
+                ("P.LOD", "L/F9"),
                 ("P.MNU", "ST+SL"),
                 ("SHOT", "F8"),
                 ("RW/FF", "BS/TB"),
@@ -10483,13 +10775,13 @@ fn render_pause_ui_to_fb(
             }
             let subhint = match PauseMainItem::from_index(ui.pause_selected) {
                 Some(PauseMainItem::SaveState) => {
-                    format!("L/R:SLOT  {}/F5:SAVE", save_hotkey_tag())
+                    format!("LF/RT:SLOT {}/R:SAVE", save_hotkey_tag())
                 }
                 Some(PauseMainItem::LoadLastState) => {
-                    format!("L/R:SLOT {}/F9:LOAD", load_hotkey_tag())
+                    format!("LF/RT:SLOT {}/L:LOAD", load_hotkey_tag())
                 }
                 Some(PauseMainItem::SaveScreenshot) => "SAVE PNG SCREENSHOT".to_string(),
-                Some(PauseMainItem::QuickVolume) => "L/R:VOL +/-1  ENT:MUTE".to_string(),
+                Some(PauseMainItem::QuickVolume) => "LF/RT:VOL +/-1 ENT:MUTE".to_string(),
                 Some(PauseMainItem::ToggleCrtFilter) => "TOGGLE 90S CRT SHADER".to_string(),
                 Some(PauseMainItem::EjectCartridge) => "SAVE & RETURN TO TV MENU".to_string(),
                 _ => "SEL:NEXT  EJECT:NEW GAME".to_string(),
@@ -10563,7 +10855,7 @@ fn render_quick_overlay_to_fb(
         draw_text_8x8(fb, item, 5, row, color);
     }
 
-    draw_text_centered_8x8(fb, "ESC/J:CLOSE  L/R:SLOT", 20, MENU_DARK_GRAY);
+    draw_text_centered_8x8(fb, "ESC/J:CLOSE  LF/RT:SLOT", 20, MENU_DARK_GRAY);
 }
 
 fn render_help_overlay_on_composite(composite_buffer: &mut [u32]) {
@@ -10620,11 +10912,11 @@ fn render_help_overlay_on_composite(composite_buffer: &mut [u32]) {
     let save_line = format!("{}/F5    QUICK SAVE STATE", save_hotkey_tag());
     let load_line = format!("{}/F9   LOAD LAST STATE", load_hotkey_tag());
     let emu_lines: [&str; 12] = [
-        "ESC / L+R    PAUSE / QUICK ACT",
+        "ESC / ST+SEL PAUSE / QUICK ACT",
         &eject_line,
         &save_line,
         &load_line,
-        "R+SEL/L+SEL  PAD SAVE / LOAD",
+        "R / L        SAVE / LOAD STATE",
         "TAB / BKSP   FFWD / REWIND",
         "SHIFT + -/=  VOLUME -1 / +1",
         "M            MUTE / UNMUTE",
@@ -10974,31 +11266,47 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                                 game_ui.open_pause(&config, &saves_dir, &current_rom_path);
                             }
                         }
-                        if frame_input
-                            .menu_events
-                            .contains(&HeadlessMenuEvent::QuickSave)
-                        {
-                            let _ = execute_quick_save(
+                        let allow_headless_lr = !game_ui.paused
+                            || (!game_ui.pause_vkb.open
+                                && !matches!(game_ui.input_context(), MenuInputContext::TextEntry));
+                        if allow_headless_lr
+                            && frame_input
+                                .menu_events
+                                .contains(&HeadlessMenuEvent::QuickSave)
+                            && execute_quick_save(
                                 &mut game_ui,
                                 bus,
                                 cpu,
                                 &saves_dir,
                                 &current_rom_path,
                                 &config,
-                            );
+                            )
+                            .is_ok()
+                        {
+                            game_ui.paused = false;
+                            game_ui.submenu = PauseSubMenu::None;
+                            game_ui.quick_overlay = false;
                         }
-                        if frame_input
+                        let wants_headless_quickload = frame_input
                             .menu_events
                             .contains(&HeadlessMenuEvent::QuickLoad)
-                        {
-                            let _ = execute_quick_load_last(
+                            || (frame_input.menu_events.contains(&HeadlessMenuEvent::KeyL)
+                                && !is_key_bound_to_any_joypad(&config.input_bindings, Key::L));
+                        if allow_headless_lr
+                            && wants_headless_quickload
+                            && execute_quick_load_last(
                                 &mut game_ui,
                                 bus,
                                 cpu,
                                 &saves_dir,
                                 &current_rom_path,
                                 &config,
-                            );
+                            )
+                            .is_ok()
+                        {
+                            game_ui.paused = false;
+                            game_ui.submenu = PauseSubMenu::None;
+                            game_ui.quick_overlay = false;
                         }
 
                         if (frame_input.p1_mask & 0x0C) == 0x0C {
@@ -11044,7 +11352,11 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                                 game_ui.pause_cursor_visible = !game_ui.pause_cursor_visible;
                             }
                             if !toggled_pause && !frame_input.menu_events.is_empty() {
-                                let mi = MenuInput::from_headless_events(&frame_input.menu_events);
+                                let mi = MenuInput::from_headless_events(
+                                    &frame_input.menu_events,
+                                    game_ui.input_context(),
+                                    &config.input_bindings.keyboard_p1,
+                                );
                                 let step_res = step_pause_ui_interaction(
                                     &mut game_ui,
                                     &mi,
@@ -11886,6 +12198,11 @@ fn main() {
                 current_rom_name = game_name;
                 current_rom_path = rom_path;
                 game_ui.reset_for_eject();
+                (game_ui.prev_pad_l_held, game_ui.prev_pad_r_held) = poll_connected_gamepad_lr(
+                    &mut gilrs,
+                    &config.input_bindings.controller_p1,
+                    true,
+                );
                 game_ui.sync_slots_for_loaded_rom(
                     &save_state_dir(),
                     &current_rom_path,
@@ -11963,11 +12280,12 @@ fn main() {
             push_unique_action(DesktopMenuAction::ToggleFullscreen);
         }
 
-        if mod_held
-            && !(matches!(emulator_state, EmulatorState::Game)
-                && game_ui.paused
-                && matches!(game_ui.input_context(), MenuInputContext::TextEntry))
-        {
+        let in_game_text_entry = matches!(emulator_state, EmulatorState::Game)
+            && game_ui.paused
+            && (game_ui.pause_vkb.open
+                || matches!(game_ui.input_context(), MenuInputContext::TextEntry));
+
+        if mod_held && !in_game_text_entry {
             if window.is_key_pressed(Key::O, KeyRepeat::No) {
                 if shift_held {
                     push_unique_action(DesktopMenuAction::OpenRomFolder);
@@ -11977,6 +12295,9 @@ fn main() {
             }
             if window.is_key_pressed(Key::T, KeyRepeat::No) {
                 push_unique_action(DesktopMenuAction::PlayOxideRunner);
+            }
+            if !shift_held && window.is_key_pressed(Key::D, KeyRepeat::No) {
+                push_unique_action(DesktopMenuAction::PlayOxide3d);
             }
             if window.is_key_pressed(Key::L, KeyRepeat::No) {
                 if shift_held {
@@ -12011,27 +12332,58 @@ fn main() {
                     push_unique_action(DesktopMenuAction::QuickSaveState);
                 }
             }
-            if matches!(emulator_state, EmulatorState::Game) && !shift_held && !alt_held {
-                for (key, slot) in [
-                    (Key::Key1, 1u8),
-                    (Key::Key2, 2u8),
-                    (Key::Key3, 3u8),
-                    (Key::Key4, 4u8),
-                    (Key::Key5, 5u8),
-                ] {
-                    if window.is_key_pressed(key, KeyRepeat::No) {
-                        game_ui.current_save_slot = slot;
-                        osd_type = OsdType::ChannelSlot { slot };
-                        osd_value = slot as i32;
-                        osd_timer = 105;
-                    }
-                }
-            }
             if window.is_key_pressed(Key::Comma, KeyRepeat::No) {
                 push_unique_action(DesktopMenuAction::OpenSettings);
             }
             if window.is_key_pressed(Key::Q, KeyRepeat::No) {
                 push_unique_action(DesktopMenuAction::QuitApp);
+            }
+        }
+
+        if matches!(emulator_state, EmulatorState::Game)
+            && !in_game_text_entry
+            && !shift_held
+            && !alt_held
+        {
+            let mut chosen_slot: Option<u8> = None;
+            for (key, slot) in [
+                (Key::Key1, 1u8),
+                (Key::Key2, 2u8),
+                (Key::Key3, 3u8),
+                (Key::Key4, 4u8),
+                (Key::Key5, 5u8),
+            ] {
+                if window.is_key_pressed(key, KeyRepeat::No)
+                    && (mod_held || !is_key_bound_to_any_joypad(&config.input_bindings, key))
+                {
+                    chosen_slot = Some(slot);
+                }
+            }
+            if !mod_held {
+                for (key, slot) in [
+                    (Key::F2, 1u8),
+                    (Key::F3, 2u8),
+                    (Key::F4, 3u8),
+                    (Key::F6, 4u8),
+                ] {
+                    if window.is_key_pressed(key, KeyRepeat::No)
+                        && !is_key_bound_to_any_joypad(&config.input_bindings, key)
+                    {
+                        chosen_slot = Some(slot);
+                    }
+                }
+            }
+            if let Some(slot) = chosen_slot {
+                game_ui.current_save_slot = slot;
+                osd_type = OsdType::ChannelSlot { slot };
+                osd_value = slot as i32;
+                osd_timer = 105;
+                play_menu_sound(
+                    &mut producer,
+                    MenuSound::Cursor,
+                    actual_sample_rate,
+                    audio_volume as f32 / 100.0,
+                );
             }
         }
 
@@ -12313,8 +12665,22 @@ fn main() {
                         &saves_dir,
                         Some(&mut discovery_worker),
                     ) {
-                        SubMenuStepResult::Action(act) => action = Some(act),
+                        SubMenuStepResult::Action(act) => {
+                            play_menu_sound(
+                                &mut producer,
+                                MenuSound::Confirm,
+                                actual_sample_rate,
+                                audio_volume as f32 / 100.0,
+                            );
+                            action = Some(act);
+                        }
                         SubMenuStepResult::ToSubMenu(sub) => {
+                            play_menu_sound(
+                                &mut producer,
+                                MenuSound::Confirm,
+                                actual_sample_rate,
+                                audio_volume as f32 / 100.0,
+                            );
                             menu.submenu = Some(sub);
                             menu.cursor_timer = 0;
                             menu.cursor_visible = true;
@@ -12322,6 +12688,12 @@ fn main() {
                             menu.transition_out = false;
                         }
                         SubMenuStepResult::ToHome => {
+                            play_menu_sound(
+                                &mut producer,
+                                MenuSound::Back,
+                                actual_sample_rate,
+                                audio_volume as f32 / 100.0,
+                            );
                             menu.submenu = None;
                             menu.transition_timer = 6;
                         }
@@ -12343,8 +12715,22 @@ fn main() {
                                     &saves_dir,
                                     Some(&mut discovery_worker),
                                 ) {
-                                    SubMenuStepResult::Action(load_act) => action = Some(load_act),
+                                    SubMenuStepResult::Action(load_act) => {
+                                        play_menu_sound(
+                                            &mut producer,
+                                            MenuSound::Confirm,
+                                            actual_sample_rate,
+                                            audio_volume as f32 / 100.0,
+                                        );
+                                        action = Some(load_act);
+                                    }
                                     SubMenuStepResult::ToSubMenu(sub) => {
+                                        play_menu_sound(
+                                            &mut producer,
+                                            MenuSound::Confirm,
+                                            actual_sample_rate,
+                                            audio_volume as f32 / 100.0,
+                                        );
                                         menu.submenu = Some(sub);
                                         menu.cursor_timer = 0;
                                         menu.cursor_visible = true;
@@ -12352,6 +12738,12 @@ fn main() {
                                         menu.transition_out = false;
                                     }
                                     SubMenuStepResult::ToHome => {
+                                        play_menu_sound(
+                                            &mut producer,
+                                            MenuSound::Back,
+                                            actual_sample_rate,
+                                            audio_volume as f32 / 100.0,
+                                        );
                                         menu.submenu = None;
                                         menu.transition_timer = 6;
                                     }
@@ -12390,6 +12782,12 @@ fn main() {
                                     return_to: FolderSetupReturn::RomLibrary,
                                 });
                             }
+                            play_menu_sound(
+                                &mut producer,
+                                MenuSound::Confirm,
+                                actual_sample_rate,
+                                audio_volume as f32 / 100.0,
+                            );
                             menu.cursor_timer = 0;
                             menu.cursor_visible = true;
                             menu.transition_timer = 6;
@@ -12397,6 +12795,12 @@ fn main() {
                         }
                         DesktopMenuAction::PlayOxideRunner => {
                             if action.is_none() {
+                                play_menu_sound(
+                                    &mut producer,
+                                    MenuSound::Confirm,
+                                    actual_sample_rate,
+                                    audio_volume as f32 / 100.0,
+                                );
                                 if !discover_save_slots(&saves_dir, TEST_GAME_VIRTUAL_PATH)
                                     .is_empty()
                                 {
@@ -12421,7 +12825,45 @@ fn main() {
                                 }
                             }
                         }
+                        DesktopMenuAction::PlayOxide3d => {
+                            if action.is_none() {
+                                play_menu_sound(
+                                    &mut producer,
+                                    MenuSound::Confirm,
+                                    actual_sample_rate,
+                                    audio_volume as f32 / 100.0,
+                                );
+                                if !discover_save_slots(&saves_dir, THREE_D_DEMO_VIRTUAL_PATH)
+                                    .is_empty()
+                                {
+                                    if let Ok(inspector) = CartridgeInspectorState::open(
+                                        THREE_D_DEMO_VIRTUAL_PATH,
+                                        None,
+                                        &config,
+                                        &romdb,
+                                        &saves_dir,
+                                    ) {
+                                        menu.submenu = Some(SubMenu::CartridgeInspector(inspector));
+                                        menu.cursor_timer = 0;
+                                        menu.cursor_visible = true;
+                                        menu.transition_timer = 6;
+                                        menu.transition_out = false;
+                                    }
+                                } else {
+                                    action = Some(MenuAction::LoadRom {
+                                        path: THREE_D_DEMO_VIRTUAL_PATH.to_string(),
+                                        resume_slot: None,
+                                    });
+                                }
+                            }
+                        }
                         DesktopMenuAction::OpenRomShelf => {
+                            play_menu_sound(
+                                &mut producer,
+                                MenuSound::Confirm,
+                                actual_sample_rate,
+                                audio_volume as f32 / 100.0,
+                            );
                             menu.submenu = Some(SubMenu::RomShelf(RomShelfState::open(
                                 &config, &romdb, &saves_dir,
                             )));
@@ -12432,11 +12874,23 @@ fn main() {
                         }
                         DesktopMenuAction::CloseRomToMetaOs => {
                             if menu.submenu.is_some() {
+                                play_menu_sound(
+                                    &mut producer,
+                                    MenuSound::Back,
+                                    actual_sample_rate,
+                                    audio_volume as f32 / 100.0,
+                                );
                                 menu.submenu = None;
                                 menu.transition_timer = 6;
                             }
                         }
                         DesktopMenuAction::OpenSettings | DesktopMenuAction::ToggleHelp => {
+                            play_menu_sound(
+                                &mut producer,
+                                MenuSound::Confirm,
+                                actual_sample_rate,
+                                audio_volume as f32 / 100.0,
+                            );
                             menu.submenu = Some(SubMenu::Settings {
                                 selected: 0,
                                 value_flash: 0,
@@ -12447,9 +12901,25 @@ fn main() {
                             menu.transition_out = false;
                         }
                         DesktopMenuAction::SaveScreenshot => {
-                            let _ = save_screenshot(&menu_framebuffer);
+                            let ok = save_screenshot(&menu_framebuffer).is_some();
+                            play_menu_sound(
+                                &mut producer,
+                                if ok {
+                                    MenuSound::Confirm
+                                } else {
+                                    MenuSound::Error
+                                },
+                                actual_sample_rate,
+                                audio_volume as f32 / 100.0,
+                            );
                         }
                         DesktopMenuAction::ScanRomLibrary => {
+                            play_menu_sound(
+                                &mut producer,
+                                MenuSound::Confirm,
+                                actual_sample_rate,
+                                audio_volume as f32 / 100.0,
+                            );
                             let started = discovery_worker.trigger_manual_scan(&config);
                             menu.is_scanning = discovery_worker.is_scanning();
                             let msg = if started {
@@ -12479,6 +12949,12 @@ fn main() {
                             }
                         }
                         DesktopMenuAction::RevealRomLibrary => {
+                            play_menu_sound(
+                                &mut producer,
+                                MenuSound::Confirm,
+                                actual_sample_rate,
+                                audio_volume as f32 / 100.0,
+                            );
                             let lib_dir = default_rom_library_dir();
                             let _ = fs::create_dir_all(&lib_dir);
                             let _ = reveal_local_folder(&lib_dir);
@@ -12572,6 +13048,12 @@ fn main() {
                     input = MenuInput::default();
                     action = None;
                 } else {
+                    let pre_mouse_key = selected_marquee_key(menu, &config, &favorites_valid);
+                    let pre_mouse_vkb = if let Some(SubMenu::RomShelf(ref s)) = menu.submenu {
+                        Some((s.vkb.open, s.vkb.row, s.vkb.col))
+                    } else {
+                        None
+                    };
                     let mouse_input = apply_menu_mouse_interaction(
                         menu,
                         &config,
@@ -12581,6 +13063,61 @@ fn main() {
                         mouse_left_click,
                         mouse_right_click,
                     );
+                    let post_mouse_key = selected_marquee_key(menu, &config, &favorites_valid);
+                    let post_mouse_vkb = if let Some(SubMenu::RomShelf(ref s)) = menu.submenu {
+                        Some((s.vkb.open, s.vkb.row, s.vkb.col))
+                    } else {
+                        None
+                    };
+                    if let (Some((was_open, r0, c0)), Some((now_open, r1, c1))) =
+                        (pre_mouse_vkb, post_mouse_vkb)
+                    {
+                        if !was_open && now_open {
+                            menu.cursor_timer = 0;
+                            menu.cursor_visible = true;
+                            play_menu_sound(
+                                &mut producer,
+                                MenuSound::Confirm,
+                                actual_sample_rate,
+                                audio_volume as f32 / 100.0,
+                            );
+                        } else if was_open && !now_open && !mouse_input.confirm {
+                            menu.cursor_timer = 0;
+                            menu.cursor_visible = true;
+                            play_menu_sound(
+                                &mut producer,
+                                MenuSound::Back,
+                                actual_sample_rate,
+                                audio_volume as f32 / 100.0,
+                            );
+                        } else if now_open && !mouse_left_click && (r0, c0) != (r1, c1) {
+                            play_pause_sound_event(
+                                &mut producer,
+                                PauseSoundEvent::Cursor,
+                                &mut sound_cooldown,
+                                actual_sample_rate,
+                                audio_volume as f32 / 100.0,
+                            );
+                        }
+                    }
+                    let direct_mouse_nav = post_mouse_key != pre_mouse_key
+                        && (!mouse_left_click
+                            || (!mouse_input.confirm
+                                && !mouse_input.left
+                                && !mouse_input.right
+                                && !mouse_input.back
+                                && !mouse_input.select));
+                    if direct_mouse_nav {
+                        menu.cursor_timer = 0;
+                        menu.cursor_visible = true;
+                        play_pause_sound_event(
+                            &mut producer,
+                            PauseSoundEvent::Cursor,
+                            &mut sound_cooldown,
+                            actual_sample_rate,
+                            audio_volume as f32 / 100.0,
+                        );
+                    }
                     input.merge(&mouse_input);
                     if let Some(ref panel_mi) = tv_panel_nav {
                         input.merge(panel_mi);
@@ -12601,8 +13138,22 @@ fn main() {
                         &saves_dir,
                         Some(&mut discovery_worker),
                     ) {
-                        SubMenuStepResult::Action(act) => action = Some(act),
+                        SubMenuStepResult::Action(act) => {
+                            play_menu_sound(
+                                &mut producer,
+                                MenuSound::Confirm,
+                                actual_sample_rate,
+                                audio_volume as f32 / 100.0,
+                            );
+                            action = Some(act);
+                        }
                         SubMenuStepResult::ToSubMenu(sub) => {
+                            play_menu_sound(
+                                &mut producer,
+                                MenuSound::Confirm,
+                                actual_sample_rate,
+                                audio_volume as f32 / 100.0,
+                            );
                             menu.submenu = Some(sub);
                             menu.cursor_timer = 0;
                             menu.cursor_visible = true;
@@ -12610,6 +13161,12 @@ fn main() {
                             menu.transition_out = false;
                         }
                         SubMenuStepResult::ToHome => {
+                            play_menu_sound(
+                                &mut producer,
+                                MenuSound::Back,
+                                actual_sample_rate,
+                                audio_volume as f32 / 100.0,
+                            );
                             menu.submenu = None;
                             menu.transition_timer = 6;
                         }
@@ -12620,7 +13177,8 @@ fn main() {
                 match menu.submenu {
                     None => {
                         let prev_selected = menu.selected;
-                        let step = step_home_menu_input(
+                        let prev_page = menu.favorites_page;
+                        let (step, sound) = step_home_menu_input(
                             menu,
                             &input,
                             &mut config,
@@ -12632,18 +13190,18 @@ fn main() {
                             &saves_dir,
                             Some(&mut discovery_worker),
                         );
-                        if menu.selected != prev_selected {
+                        if menu.selected != prev_selected || menu.favorites_page != prev_page {
                             menu.cursor_timer = 0;
                             menu.cursor_visible = true;
-                            if sound_cooldown == 0 {
-                                play_menu_sound(
-                                    &mut producer,
-                                    MenuSound::Cursor,
-                                    actual_sample_rate,
-                                    audio_volume as f32 / 100.0,
-                                );
-                                sound_cooldown = 3;
-                            }
+                        }
+                        if let Some(ev) = sound {
+                            play_pause_sound_event(
+                                &mut producer,
+                                ev,
+                                &mut sound_cooldown,
+                                actual_sample_rate,
+                                audio_volume as f32 / 100.0,
+                            );
                         }
                         match step {
                             SubMenuStepResult::Stay => {}
@@ -12652,12 +13210,6 @@ fn main() {
                                 menu.transition_timer = 6;
                             }
                             SubMenuStepResult::ToSubMenu(sub) => {
-                                play_menu_sound(
-                                    &mut producer,
-                                    MenuSound::Confirm,
-                                    actual_sample_rate,
-                                    audio_volume as f32 / 100.0,
-                                );
                                 menu.submenu = Some(sub);
                                 menu.cursor_timer = 0;
                                 menu.cursor_visible = true;
@@ -12665,12 +13217,6 @@ fn main() {
                                 menu.transition_out = false;
                             }
                             SubMenuStepResult::Action(act) => {
-                                play_menu_sound(
-                                    &mut producer,
-                                    MenuSound::Confirm,
-                                    actual_sample_rate,
-                                    audio_volume as f32 / 100.0,
-                                );
                                 action = Some(act);
                             }
                         }
@@ -12685,14 +13231,28 @@ fn main() {
                                     };
                                     open_external_url(&url);
                                     update_dismissed = true;
+                                    play_menu_sound(
+                                        &mut producer,
+                                        MenuSound::Confirm,
+                                        actual_sample_rate,
+                                        audio_volume as f32 / 100.0,
+                                    );
                                 } else if input.back {
                                     update_dismissed = true;
+                                    play_menu_sound(
+                                        &mut producer,
+                                        MenuSound::Back,
+                                        actual_sample_rate,
+                                        audio_volume as f32 / 100.0,
+                                    );
                                 }
                             }
                         }
                     }
                     Some(SubMenu::RomShelf(ref mut shelf)) => {
-                        let step = step_rom_shelf_input(
+                        let prev_sel = shelf.selected;
+                        let prev_focus = shelf.search_focused;
+                        let (step, sound) = step_rom_shelf_input(
                             shelf,
                             &input,
                             &mut config,
@@ -12704,27 +13264,28 @@ fn main() {
                             &saves_dir,
                             Some(&mut discovery_worker),
                         );
+                        if shelf.selected != prev_sel || shelf.search_focused != prev_focus {
+                            menu.cursor_timer = 0;
+                            menu.cursor_visible = true;
+                        }
+                        if let Some(ev) = sound {
+                            play_pause_sound_event(
+                                &mut producer,
+                                ev,
+                                &mut sound_cooldown,
+                                actual_sample_rate,
+                                audio_volume as f32 / 100.0,
+                            );
+                        }
                         menu.is_scanning = discovery_worker.is_scanning();
                         menu.refresh_vault_count(&config);
                         match step {
                             SubMenuStepResult::Stay => {}
                             SubMenuStepResult::ToHome => {
-                                play_menu_sound(
-                                    &mut producer,
-                                    MenuSound::Back,
-                                    actual_sample_rate,
-                                    audio_volume as f32 / 100.0,
-                                );
                                 menu.submenu = None;
                                 menu.transition_timer = 6;
                             }
                             SubMenuStepResult::ToSubMenu(sub) => {
-                                play_menu_sound(
-                                    &mut producer,
-                                    MenuSound::Confirm,
-                                    actual_sample_rate,
-                                    audio_volume as f32 / 100.0,
-                                );
                                 menu.submenu = Some(sub);
                                 menu.cursor_timer = 0;
                                 menu.cursor_visible = true;
@@ -12732,18 +13293,14 @@ fn main() {
                                 menu.transition_out = false;
                             }
                             SubMenuStepResult::Action(act) => {
-                                play_menu_sound(
-                                    &mut producer,
-                                    MenuSound::Confirm,
-                                    actual_sample_rate,
-                                    audio_volume as f32 / 100.0,
-                                );
                                 action = Some(act);
                             }
                         }
                     }
                     Some(SubMenu::CartridgeInspector(ref mut state)) => {
-                        let step = step_cartridge_inspector_input(
+                        let prev_sel = state.selected_action;
+                        let prev_slot = state.slot_index;
+                        let (step, sound) = step_cartridge_inspector_input(
                             state,
                             &input,
                             &mut config,
@@ -12754,25 +13311,26 @@ fn main() {
                             &romdb,
                             &saves_dir,
                         );
+                        if state.selected_action != prev_sel || state.slot_index != prev_slot {
+                            menu.cursor_timer = 0;
+                            menu.cursor_visible = true;
+                        }
+                        if let Some(ev) = sound {
+                            play_pause_sound_event(
+                                &mut producer,
+                                ev,
+                                &mut sound_cooldown,
+                                actual_sample_rate,
+                                audio_volume as f32 / 100.0,
+                            );
+                        }
                         match step {
                             SubMenuStepResult::Stay => {}
                             SubMenuStepResult::ToHome => {
-                                play_menu_sound(
-                                    &mut producer,
-                                    MenuSound::Back,
-                                    actual_sample_rate,
-                                    audio_volume as f32 / 100.0,
-                                );
                                 menu.submenu = None;
                                 menu.transition_timer = 6;
                             }
                             SubMenuStepResult::ToSubMenu(sub) => {
-                                play_menu_sound(
-                                    &mut producer,
-                                    MenuSound::Back,
-                                    actual_sample_rate,
-                                    audio_volume as f32 / 100.0,
-                                );
                                 menu.submenu = Some(sub);
                                 menu.cursor_timer = 0;
                                 menu.cursor_visible = true;
@@ -12780,12 +13338,6 @@ fn main() {
                                 menu.transition_out = false;
                             }
                             SubMenuStepResult::Action(act) => {
-                                play_menu_sound(
-                                    &mut producer,
-                                    MenuSound::Confirm,
-                                    actual_sample_rate,
-                                    audio_volume as f32 / 100.0,
-                                );
                                 action = Some(act);
                             }
                         }
@@ -12988,12 +13540,15 @@ fn main() {
                                 browser.selected -= 1;
                                 menu.cursor_timer = 0;
                                 menu.cursor_visible = true;
-                                play_menu_sound(
-                                    &mut producer,
-                                    MenuSound::Cursor,
-                                    actual_sample_rate,
-                                    audio_volume as f32 / 100.0,
-                                );
+                                if sound_cooldown == 0 {
+                                    play_menu_sound(
+                                        &mut producer,
+                                        MenuSound::Cursor,
+                                        actual_sample_rate,
+                                        audio_volume as f32 / 100.0,
+                                    );
+                                    sound_cooldown = 3;
+                                }
                                 if browser.selected < browser.scroll_offset {
                                     browser.scroll_offset = browser.selected;
                                 }
@@ -13666,7 +14221,9 @@ fn main() {
                         }
                         match step {
                             SubMenuStepResult::Stay => {
-                                if input.confirm && sound_cooldown == 0 {
+                                if (input.confirm || (input.delete && prev_selected == 2))
+                                    && sound_cooldown == 0
+                                {
                                     play_menu_sound(
                                         &mut producer,
                                         MenuSound::Confirm,
@@ -13695,6 +14252,12 @@ fn main() {
                                 menu.transition_out = false;
                             }
                             SubMenuStepResult::ToHome => {
+                                play_menu_sound(
+                                    &mut producer,
+                                    MenuSound::Back,
+                                    actual_sample_rate,
+                                    audio_volume as f32 / 100.0,
+                                );
                                 menu.submenu = None;
                                 menu.transition_timer = 6;
                             }
@@ -14002,17 +14565,35 @@ fn main() {
                                         SCREEN_H,
                                         config.crt_config.phosphor_warmth as u32,
                                     );
+                                    apply_crt_halation_glow(
+                                        &mut crt_buffer,
+                                        &mut crt_glow_scratch,
+                                        config.crt_config.glow_intensity,
+                                    );
                                 } else {
                                     scale_simple(&menu_framebuffer, &mut crt_buffer);
                                 }
+                                let loading_glass = glass_intensity.min(MENU_GLASS_INTENSITY_CAP);
                                 composite_screen_with_glass(
                                     &mut composite_buffer,
                                     &tv_frame_bg,
                                     &crt_buffer,
                                     &composite_table,
                                     WINDOW_WIDTH,
-                                    0,
-                                    false,
+                                    loading_glass,
+                                    crt_enabled && loading_glass > 0,
+                                );
+                                apply_bezel_ambient_glow(
+                                    &mut composite_buffer,
+                                    &tv_frame_bg,
+                                    &crt_buffer,
+                                    &bezel_glow_table,
+                                    &mut bezel_glow_state,
+                                    if crt_enabled {
+                                        config.crt_config.glow_intensity
+                                    } else {
+                                        0
+                                    },
                                 );
                                 let _ = present_window_buffer(&mut window, &composite_buffer);
 
@@ -14097,6 +14678,12 @@ fn main() {
                                         current_rom_name = game_name;
                                         current_rom_path = path_str.clone();
                                         game_ui.reset_for_eject();
+                                        (game_ui.prev_pad_l_held, game_ui.prev_pad_r_held) =
+                                            poll_connected_gamepad_lr(
+                                                &mut gilrs,
+                                                &config.input_bindings.controller_p1,
+                                                true,
+                                            );
                                         game_ui.sync_slots_for_loaded_rom(
                                             &saves_dir,
                                             &current_rom_path,
@@ -14345,7 +14932,7 @@ fn main() {
                         apply_crt_halation_glow(
                             &mut crt_buffer,
                             &mut crt_glow_scratch,
-                            ((config.crt_config.glow_intensity as u16) * 3 / 4) as u8,
+                            config.crt_config.glow_intensity,
                         );
                     } else {
                         scale_simple(&menu_framebuffer, &mut crt_buffer);
@@ -14360,16 +14947,18 @@ fn main() {
                         menu_glass_intensity,
                         crt_enabled && menu_glass_intensity > 0,
                     );
-                    if crt_enabled {
-                        apply_bezel_ambient_glow(
-                            &mut composite_buffer,
-                            &tv_frame_bg,
-                            &crt_buffer,
-                            &bezel_glow_table,
-                            &mut bezel_glow_state,
-                            ((config.crt_config.glow_intensity as u16) * 3 / 4) as u8,
-                        );
-                    }
+                    apply_bezel_ambient_glow(
+                        &mut composite_buffer,
+                        &tv_frame_bg,
+                        &crt_buffer,
+                        &bezel_glow_table,
+                        &mut bezel_glow_state,
+                        if crt_enabled {
+                            config.crt_config.glow_intensity
+                        } else {
+                            0
+                        },
+                    );
                     if osd_timer > 0 {
                         render_90s_tv_osd(
                             &mut composite_buffer,
@@ -14504,6 +15093,34 @@ fn main() {
                                 } else {
                                     pending_menu_load = Some(MenuAction::LoadRom {
                                         path: TEST_GAME_VIRTUAL_PATH.to_string(),
+                                        resume_slot: None,
+                                    });
+                                }
+                                exit_game_for_menu = Some(m);
+                                break;
+                            }
+                            DesktopMenuAction::PlayOxide3d => {
+                                let mut m = MenuState::new();
+                                if !discover_save_slots(&saves_dir, THREE_D_DEMO_VIRTUAL_PATH)
+                                    .is_empty()
+                                {
+                                    if let Ok(inspector) = CartridgeInspectorState::open(
+                                        THREE_D_DEMO_VIRTUAL_PATH,
+                                        None,
+                                        &config,
+                                        &romdb,
+                                        &saves_dir,
+                                    ) {
+                                        m.submenu = Some(SubMenu::CartridgeInspector(inspector));
+                                    } else {
+                                        pending_menu_load = Some(MenuAction::LoadRom {
+                                            path: THREE_D_DEMO_VIRTUAL_PATH.to_string(),
+                                            resume_slot: None,
+                                        });
+                                    }
+                                } else {
+                                    pending_menu_load = Some(MenuAction::LoadRom {
+                                        path: THREE_D_DEMO_VIRTUAL_PATH.to_string(),
                                         resume_slot: None,
                                     });
                                 }
@@ -14707,6 +15324,8 @@ fn main() {
                     // Handle pause menu input
                     if game_ui.paused {
                         let input_ctx = game_ui.input_context();
+                        let text_entry_active = game_ui.pause_vkb.open
+                            || matches!(input_ctx, MenuInputContext::TextEntry);
                         let text_keys = if matches!(input_ctx, MenuInputContext::TextEntry) {
                             window.get_keys_pressed(KeyRepeat::Yes)
                         } else {
@@ -14721,182 +15340,286 @@ fn main() {
                             &mut stick_state_menu,
                             game_ui.pause_vkb.open,
                         );
-                        let mouse_input = apply_pause_mouse_interaction(
-                            &mut game_ui,
-                            bus.cheats.len(),
-                            mouse_nes_pos,
-                            hover_moved,
-                            mouse_left_click,
-                            mouse_right_click,
+                        let (pad_l_held, pad_r_held) = poll_connected_gamepad_lr(
+                            &mut gilrs,
+                            &config.input_bindings.controller_p1,
+                            false,
                         );
-                        input.merge(&mouse_input);
-                        if let Some(ref panel_mi) = tv_panel_nav {
-                            input.merge(panel_mi);
-                        }
+                        let lr_action = resolve_in_game_lr_state_action(
+                            pad_l_held,
+                            pad_r_held,
+                            game_ui.prev_pad_l_held,
+                            game_ui.prev_pad_r_held,
+                            window.is_key_pressed(Key::L, KeyRepeat::No),
+                            window.is_key_pressed(Key::R, KeyRepeat::No),
+                            mod_held,
+                            shift_held,
+                            alt_held,
+                            text_entry_active,
+                            &config.input_bindings,
+                        );
+                        game_ui.prev_pad_l_held = pad_l_held;
+                        game_ui.prev_pad_r_held = pad_r_held;
+                        game_ui.prev_pad_pause_combo = false;
 
-                        let step_res = step_pause_ui_interaction(
-                            &mut game_ui,
-                            &input,
-                            &text_keys,
-                            bus,
-                            cpu,
-                            &mut config,
-                            &mut favorites_valid,
-                            &mut recents_valid,
-                            &mut netplay,
-                            &mut script_engine,
-                            cli_opts.script_path.as_deref(),
-                            &mut recorder,
-                            &mut netplay_port_input,
-                            &mut netplay_ip_input,
-                            &current_rom_name,
-                            &current_rom_path,
-                            &saves_dir,
-                        );
-                        if let Some(c) = step_res.sync_crt_enabled {
-                            crt_enabled = c;
-                        }
-                        if let Some(v) = step_res.sync_audio_volume {
-                            audio_volume = v;
-                            if v > 0 {
-                                muted_restore_volume = v;
-                            }
-                        }
-                        if let Some((kind, val)) = step_res.trigger_osd {
-                            osd_type = kind;
-                            osd_value = val;
-                            osd_timer = 120;
-                        }
-                        if let Some((msg, frames)) = step_res.overlay_message {
-                            overlay_message = Some(msg);
-                            overlay_timer = frames;
-                        }
-                        if let Some(ev) = step_res.sound {
-                            match ev {
-                                PauseSoundEvent::Cursor => {
-                                    if sound_cooldown == 0 {
-                                        play_menu_sound(
-                                            &mut producer,
-                                            MenuSound::Cursor,
-                                            actual_sample_rate,
-                                            audio_volume as f32 / 100.0,
-                                        );
-                                        sound_cooldown = 3;
+                        if let Some(hotkey) = lr_action {
+                            match hotkey {
+                                InGameStateHotkey::SaveState => {
+                                    match execute_quick_save(
+                                        &mut game_ui,
+                                        bus,
+                                        cpu,
+                                        &saves_dir,
+                                        &current_rom_path,
+                                        &config,
+                                    ) {
+                                        Ok(slot) => {
+                                            game_ui.paused = false;
+                                            game_ui.submenu = PauseSubMenu::None;
+                                            game_ui.quick_overlay = false;
+                                            overlay_message = Some(format!("STATE {slot} SAVED"));
+                                            play_menu_sound(
+                                                &mut producer,
+                                                MenuSound::Confirm,
+                                                actual_sample_rate,
+                                                audio_volume as f32 / 100.0,
+                                            );
+                                        }
+                                        Err(()) => {
+                                            overlay_message = Some("SAVE FAILED".to_string());
+                                            play_menu_sound(
+                                                &mut producer,
+                                                MenuSound::Error,
+                                                actual_sample_rate,
+                                                audio_volume as f32 / 100.0,
+                                            );
+                                        }
                                     }
+                                    overlay_timer = 90;
                                 }
-                                PauseSoundEvent::Confirm => play_menu_sound(
+                                InGameStateHotkey::LoadState => {
+                                    match execute_quick_load_last(
+                                        &mut game_ui,
+                                        bus,
+                                        cpu,
+                                        &saves_dir,
+                                        &current_rom_path,
+                                        &config,
+                                    ) {
+                                        Ok(slot) => {
+                                            rewind_buffer.clear();
+                                            game_ui.paused = false;
+                                            game_ui.submenu = PauseSubMenu::None;
+                                            game_ui.quick_overlay = false;
+                                            overlay_message =
+                                                Some(format!("LAST STATE {slot} LOADED"));
+                                            play_menu_sound(
+                                                &mut producer,
+                                                MenuSound::Confirm,
+                                                actual_sample_rate,
+                                                audio_volume as f32 / 100.0,
+                                            );
+                                        }
+                                        Err(()) => {
+                                            overlay_message = Some("NO SAVED STATE".to_string());
+                                            play_menu_sound(
+                                                &mut producer,
+                                                MenuSound::Error,
+                                                actual_sample_rate,
+                                                audio_volume as f32 / 100.0,
+                                            );
+                                        }
+                                    }
+                                    overlay_timer = 90;
+                                }
+                            }
+                        } else {
+                            if !text_entry_active {
+                                input.page_up = false;
+                                input.page_down = false;
+                            }
+                            let pre_pause_hover = (
+                                game_ui.pause_selected,
+                                game_ui.submenu.clone(),
+                                game_ui.pause_vkb.row,
+                                game_ui.pause_vkb.col,
+                            );
+                            let mouse_input = apply_pause_mouse_interaction(
+                                &mut game_ui,
+                                bus.cheats.len(),
+                                mouse_nes_pos,
+                                hover_moved,
+                                mouse_left_click,
+                                mouse_right_click,
+                            );
+                            let post_pause_hover = (
+                                game_ui.pause_selected,
+                                game_ui.submenu.clone(),
+                                game_ui.pause_vkb.row,
+                                game_ui.pause_vkb.col,
+                            );
+                            if !mouse_left_click
+                                && !mouse_right_click
+                                && post_pause_hover != pre_pause_hover
+                            {
+                                game_ui.pause_cursor_timer = 0;
+                                game_ui.pause_cursor_visible = true;
+                                play_pause_sound_event(
                                     &mut producer,
-                                    MenuSound::Confirm,
+                                    PauseSoundEvent::Cursor,
+                                    &mut sound_cooldown,
                                     actual_sample_rate,
                                     audio_volume as f32 / 100.0,
-                                ),
-                                PauseSoundEvent::Back => play_menu_sound(
-                                    &mut producer,
-                                    MenuSound::Back,
-                                    actual_sample_rate,
-                                    audio_volume as f32 / 100.0,
-                                ),
-                                PauseSoundEvent::Error => play_menu_sound(
-                                    &mut producer,
-                                    MenuSound::Error,
-                                    actual_sample_rate,
-                                    audio_volume as f32 / 100.0,
-                                ),
+                                );
                             }
-                        }
-                        if !step_res.eject_to_metaos
-                            && !mod_held
-                            && matches!(game_ui.submenu, PauseSubMenu::None)
-                        {
-                            if window.is_key_pressed(Key::F5, KeyRepeat::No) {
-                                match execute_quick_save(
-                                    &mut game_ui,
-                                    bus,
-                                    cpu,
-                                    &saves_dir,
-                                    &current_rom_path,
-                                    &config,
-                                ) {
-                                    Ok(slot) => {
-                                        game_ui.paused = false;
-                                        overlay_message = Some(format!("STATE {slot} SAVED"));
-                                        play_menu_sound(
-                                            &mut producer,
-                                            MenuSound::Confirm,
-                                            actual_sample_rate,
-                                            audio_volume as f32 / 100.0,
-                                        );
-                                    }
-                                    Err(()) => {
-                                        overlay_message = Some("SAVE FAILED".to_string());
-                                        play_menu_sound(
-                                            &mut producer,
-                                            MenuSound::Error,
-                                            actual_sample_rate,
-                                            audio_volume as f32 / 100.0,
-                                        );
-                                    }
-                                }
-                                overlay_timer = 90;
-                            } else if window.is_key_pressed(Key::F9, KeyRepeat::No) {
-                                match execute_quick_load_last(
-                                    &mut game_ui,
-                                    bus,
-                                    cpu,
-                                    &saves_dir,
-                                    &current_rom_path,
-                                    &config,
-                                ) {
-                                    Ok(slot) => {
-                                        rewind_buffer.clear();
-                                        game_ui.paused = false;
-                                        overlay_message = Some(format!("LAST STATE {slot} LOADED"));
-                                        play_menu_sound(
-                                            &mut producer,
-                                            MenuSound::Confirm,
-                                            actual_sample_rate,
-                                            audio_volume as f32 / 100.0,
-                                        );
-                                    }
-                                    Err(()) => {
-                                        overlay_message = Some("NO SAVED STATE".to_string());
-                                        play_menu_sound(
-                                            &mut producer,
-                                            MenuSound::Error,
-                                            actual_sample_rate,
-                                            audio_volume as f32 / 100.0,
-                                        );
-                                    }
-                                }
-                                overlay_timer = 90;
+                            input.merge(&mouse_input);
+                            if let Some(ref panel_mi) = tv_panel_nav {
+                                input.merge(panel_mi);
                             }
-                        }
-                        if step_res.eject_to_metaos {
-                            if config_save_debounce > 0 {
-                                save_config(&config);
-                                config_save_debounce = 0;
-                            }
-                            let menu = eject_game_to_metaos(
-                                &mut game_bus,
-                                &mut game_cpu,
-                                &config,
+
+                            let step_res = step_pause_ui_interaction(
+                                &mut game_ui,
+                                &input,
+                                &text_keys,
+                                bus,
+                                cpu,
+                                &mut config,
                                 &mut favorites_valid,
                                 &mut recents_valid,
                                 &mut netplay,
                                 &mut script_engine,
-                                &mut game_ui,
-                                &mut repeat_tracker,
-                                &mut achievement_engine,
+                                cli_opts.script_path.as_deref(),
                                 &mut recorder,
-                                &mut rom_sha256,
-                                &mut current_rom_name,
-                                &mut current_rom_path,
-                                step_res.save_sram_on_eject,
+                                &mut netplay_port_input,
+                                &mut netplay_ip_input,
+                                &current_rom_name,
+                                &current_rom_path,
+                                &saves_dir,
                             );
-                            emulator_state = EmulatorState::Menu(menu);
-                            window_title = version_banner();
-                            window.set_title(&window_title);
-                            continue;
+                            if step_res.clear_rewind {
+                                rewind_buffer.clear();
+                            }
+                            if let Some(c) = step_res.sync_crt_enabled {
+                                crt_enabled = c;
+                            }
+                            if let Some(v) = step_res.sync_audio_volume {
+                                audio_volume = v;
+                                if v > 0 {
+                                    muted_restore_volume = v;
+                                }
+                            }
+                            if let Some((kind, val)) = step_res.trigger_osd {
+                                osd_type = kind;
+                                osd_value = val;
+                                osd_timer = 120;
+                            }
+                            if let Some((msg, frames)) = step_res.overlay_message {
+                                overlay_message = Some(msg);
+                                overlay_timer = frames;
+                            }
+                            if let Some(ev) = step_res.sound {
+                                play_pause_sound_event(
+                                    &mut producer,
+                                    ev,
+                                    &mut sound_cooldown,
+                                    actual_sample_rate,
+                                    audio_volume as f32 / 100.0,
+                                );
+                            }
+                            if !step_res.eject_to_metaos && !mod_held && !text_entry_active {
+                                if window.is_key_pressed(Key::F5, KeyRepeat::No) {
+                                    match execute_quick_save(
+                                        &mut game_ui,
+                                        bus,
+                                        cpu,
+                                        &saves_dir,
+                                        &current_rom_path,
+                                        &config,
+                                    ) {
+                                        Ok(slot) => {
+                                            game_ui.paused = false;
+                                            game_ui.submenu = PauseSubMenu::None;
+                                            overlay_message = Some(format!("STATE {slot} SAVED"));
+                                            play_menu_sound(
+                                                &mut producer,
+                                                MenuSound::Confirm,
+                                                actual_sample_rate,
+                                                audio_volume as f32 / 100.0,
+                                            );
+                                        }
+                                        Err(()) => {
+                                            overlay_message = Some("SAVE FAILED".to_string());
+                                            play_menu_sound(
+                                                &mut producer,
+                                                MenuSound::Error,
+                                                actual_sample_rate,
+                                                audio_volume as f32 / 100.0,
+                                            );
+                                        }
+                                    }
+                                    overlay_timer = 90;
+                                } else if window.is_key_pressed(Key::F9, KeyRepeat::No) {
+                                    match execute_quick_load_last(
+                                        &mut game_ui,
+                                        bus,
+                                        cpu,
+                                        &saves_dir,
+                                        &current_rom_path,
+                                        &config,
+                                    ) {
+                                        Ok(slot) => {
+                                            rewind_buffer.clear();
+                                            game_ui.paused = false;
+                                            game_ui.submenu = PauseSubMenu::None;
+                                            overlay_message =
+                                                Some(format!("LAST STATE {slot} LOADED"));
+                                            play_menu_sound(
+                                                &mut producer,
+                                                MenuSound::Confirm,
+                                                actual_sample_rate,
+                                                audio_volume as f32 / 100.0,
+                                            );
+                                        }
+                                        Err(()) => {
+                                            overlay_message = Some("NO SAVED STATE".to_string());
+                                            play_menu_sound(
+                                                &mut producer,
+                                                MenuSound::Error,
+                                                actual_sample_rate,
+                                                audio_volume as f32 / 100.0,
+                                            );
+                                        }
+                                    }
+                                    overlay_timer = 90;
+                                }
+                            }
+                            if step_res.eject_to_metaos {
+                                if config_save_debounce > 0 {
+                                    save_config(&config);
+                                    config_save_debounce = 0;
+                                }
+                                let menu = eject_game_to_metaos(
+                                    &mut game_bus,
+                                    &mut game_cpu,
+                                    &config,
+                                    &mut favorites_valid,
+                                    &mut recents_valid,
+                                    &mut netplay,
+                                    &mut script_engine,
+                                    &mut game_ui,
+                                    &mut repeat_tracker,
+                                    &mut achievement_engine,
+                                    &mut recorder,
+                                    &mut rom_sha256,
+                                    &mut current_rom_name,
+                                    &mut current_rom_path,
+                                    step_res.save_sram_on_eject,
+                                );
+                                emulator_state = EmulatorState::Menu(menu);
+                                window_title = version_banner();
+                                window.set_title(&window_title);
+                                continue;
+                            }
                         }
                     } else {
                         let mut help_dismissed_this_frame = false;
@@ -15031,25 +15754,7 @@ fn main() {
                         // Handle input when not paused
                         frame_counter = frame_counter.wrapping_add(1);
                         let pad = if game_ui.quick_overlay {
-                            // When overlay is open, don't consume gilrs events — let poll_menu_input handle them.
-                            // But we still need L+R state for dismissal. Read from raw gamepad state (no event drain).
-                            let mut l = false;
-                            let mut r = false;
-                            if let Some(ref mut g) = gilrs {
-                                if let Some((_, gamepad)) =
-                                    g.gamepads().find(|(_, gp)| gp.is_connected())
-                                {
-                                    l = gamepad.is_pressed(Button::LeftTrigger)
-                                        || gamepad.is_pressed(Button::LeftTrigger2);
-                                    r = gamepad.is_pressed(Button::RightTrigger)
-                                        || gamepad.is_pressed(Button::RightTrigger2);
-                                }
-                            }
-                            InGamePadSignals {
-                                l_held: l,
-                                r_held: r,
-                                ..Default::default()
-                            }
+                            InGamePadSignals::default()
                         } else {
                             handle_input(
                                 &window,
@@ -15223,32 +15928,6 @@ fn main() {
                             game_ui.start_select_tap_frames = 0;
                         }
 
-                        // Slot selection: F2=slot 1, F3=slot 2, F4=slot 3, F6=slot 4
-                        if window.is_key_pressed(Key::F2, KeyRepeat::No) {
-                            game_ui.current_save_slot = 1;
-                            osd_type = OsdType::ChannelSlot { slot: 1 };
-                            osd_value = 1;
-                            osd_timer = 105;
-                        }
-                        if window.is_key_pressed(Key::F3, KeyRepeat::No) {
-                            game_ui.current_save_slot = 2;
-                            osd_type = OsdType::ChannelSlot { slot: 2 };
-                            osd_value = 2;
-                            osd_timer = 105;
-                        }
-                        if window.is_key_pressed(Key::F4, KeyRepeat::No) {
-                            game_ui.current_save_slot = 3;
-                            osd_type = OsdType::ChannelSlot { slot: 3 };
-                            osd_value = 3;
-                            osd_timer = 105;
-                        }
-                        if window.is_key_pressed(Key::F6, KeyRepeat::No) {
-                            game_ui.current_save_slot = 4;
-                            osd_type = OsdType::ChannelSlot { slot: 4 };
-                            osd_value = 4;
-                            osd_timer = 105;
-                        }
-
                         // F5 quick save, F9 load last saved state
                         if !mod_held && window.is_key_pressed(Key::F5, KeyRepeat::No) {
                             match execute_quick_save(
@@ -15290,6 +15969,7 @@ fn main() {
                                 &config,
                             ) {
                                 Ok(slot) => {
+                                    rewind_buffer.clear();
                                     overlay_message = Some(format!("LAST STATE {slot} LOADED"));
                                     play_menu_sound(
                                         &mut producer,
@@ -15480,77 +16160,96 @@ fn main() {
 
                         let was_quick_overlay = game_ui.quick_overlay;
 
-                        // Controller shortcuts (rising-edge triggered while playing):
-                        // - R+Select: Quick Save current state
-                        // - L+Select: Load last saved state
-                        // - L+R or Guide/Home: Open Pause & Quick Actions Menu
+                        // Direct state hotkeys (rising-edge triggered at any time in game):
+                        // - R (controller R/ZR or unbound keyboard R): Quick Save current state
+                        // - L (controller L/ZL or unbound keyboard L): Load last saved state
+                        // - Guide/Home: Open Pause & Quick Actions Menu
                         if !game_ui.quick_overlay {
-                            let pad_save_combo = pad.r_held && !pad.l_held && pad.pad_raw_select;
-                            let pad_load_combo = pad.l_held && !pad.r_held && pad.pad_raw_select;
-                            let pad_pause_combo =
-                                (pad.l_held && pad.r_held && !pad.pad_raw_select) || pad.guide_held;
+                            let lr_action = resolve_in_game_lr_state_action(
+                                pad.l_held,
+                                pad.r_held,
+                                game_ui.prev_pad_l_held,
+                                game_ui.prev_pad_r_held,
+                                window.is_key_pressed(Key::L, KeyRepeat::No),
+                                window.is_key_pressed(Key::R, KeyRepeat::No),
+                                mod_held,
+                                shift_held,
+                                alt_held,
+                                false,
+                                &config.input_bindings,
+                            );
+                            let pad_pause_combo = pad.guide_held;
+                            let prev_pause_combo = game_ui.prev_pad_pause_combo;
+                            game_ui.prev_pad_l_held = pad.l_held;
+                            game_ui.prev_pad_r_held = pad.r_held;
+                            game_ui.prev_pad_pause_combo = pad_pause_combo;
 
-                            if pad_save_combo && !game_ui.prev_pad_save_combo {
-                                match execute_quick_save(
-                                    &mut game_ui,
-                                    bus,
-                                    cpu,
-                                    &saves_dir,
-                                    &current_rom_path,
-                                    &config,
-                                ) {
-                                    Ok(slot) => {
-                                        overlay_message = Some(format!("STATE {slot} SAVED"));
-                                        play_menu_sound(
-                                            &mut producer,
-                                            MenuSound::Confirm,
-                                            actual_sample_rate,
-                                            audio_volume as f32 / 100.0,
-                                        );
+                            match lr_action {
+                                Some(InGameStateHotkey::SaveState) => {
+                                    match execute_quick_save(
+                                        &mut game_ui,
+                                        bus,
+                                        cpu,
+                                        &saves_dir,
+                                        &current_rom_path,
+                                        &config,
+                                    ) {
+                                        Ok(slot) => {
+                                            overlay_message = Some(format!("STATE {slot} SAVED"));
+                                            play_menu_sound(
+                                                &mut producer,
+                                                MenuSound::Confirm,
+                                                actual_sample_rate,
+                                                audio_volume as f32 / 100.0,
+                                            );
+                                        }
+                                        Err(()) => {
+                                            overlay_message = Some("SAVE FAILED".to_string());
+                                            play_menu_sound(
+                                                &mut producer,
+                                                MenuSound::Error,
+                                                actual_sample_rate,
+                                                audio_volume as f32 / 100.0,
+                                            );
+                                        }
                                     }
-                                    Err(()) => {
-                                        overlay_message = Some("SAVE FAILED".to_string());
-                                        play_menu_sound(
-                                            &mut producer,
-                                            MenuSound::Error,
-                                            actual_sample_rate,
-                                            audio_volume as f32 / 100.0,
-                                        );
-                                    }
+                                    overlay_timer = 90;
                                 }
-                                overlay_timer = 90;
-                            }
-                            if pad_load_combo && !game_ui.prev_pad_load_combo {
-                                match execute_quick_load_last(
-                                    &mut game_ui,
-                                    bus,
-                                    cpu,
-                                    &saves_dir,
-                                    &current_rom_path,
-                                    &config,
-                                ) {
-                                    Ok(slot) => {
-                                        overlay_message = Some(format!("LAST STATE {slot} LOADED"));
-                                        play_menu_sound(
-                                            &mut producer,
-                                            MenuSound::Confirm,
-                                            actual_sample_rate,
-                                            audio_volume as f32 / 100.0,
-                                        );
+                                Some(InGameStateHotkey::LoadState) => {
+                                    match execute_quick_load_last(
+                                        &mut game_ui,
+                                        bus,
+                                        cpu,
+                                        &saves_dir,
+                                        &current_rom_path,
+                                        &config,
+                                    ) {
+                                        Ok(slot) => {
+                                            rewind_buffer.clear();
+                                            overlay_message =
+                                                Some(format!("LAST STATE {slot} LOADED"));
+                                            play_menu_sound(
+                                                &mut producer,
+                                                MenuSound::Confirm,
+                                                actual_sample_rate,
+                                                audio_volume as f32 / 100.0,
+                                            );
+                                        }
+                                        Err(()) => {
+                                            overlay_message = Some("NO SAVED STATE".to_string());
+                                            play_menu_sound(
+                                                &mut producer,
+                                                MenuSound::Error,
+                                                actual_sample_rate,
+                                                audio_volume as f32 / 100.0,
+                                            );
+                                        }
                                     }
-                                    Err(()) => {
-                                        overlay_message = Some("NO SAVED STATE".to_string());
-                                        play_menu_sound(
-                                            &mut producer,
-                                            MenuSound::Error,
-                                            actual_sample_rate,
-                                            audio_volume as f32 / 100.0,
-                                        );
-                                    }
+                                    overlay_timer = 90;
                                 }
-                                overlay_timer = 90;
+                                None => {}
                             }
-                            if pad_pause_combo && !game_ui.prev_pad_pause_combo {
+                            if pad_pause_combo && !prev_pause_combo {
                                 game_ui.open_pause(&config, &saves_dir, &current_rom_path);
                                 play_menu_sound(
                                     &mut producer,
@@ -15559,11 +16258,6 @@ fn main() {
                                     audio_volume as f32 / 100.0,
                                 );
                             }
-                            game_ui.prev_pad_save_combo = pad_save_combo;
-                            game_ui.prev_pad_load_combo = pad_load_combo;
-                            game_ui.prev_pad_pause_combo = pad_pause_combo;
-                        } else {
-                            game_ui.quick_overlay_lr_frames = 0;
                         }
 
                         // Quick overlay input handling
@@ -15577,92 +16271,181 @@ fn main() {
                                 &mut stick_state_menu,
                                 false,
                             );
-                            let mouse_input = apply_quick_overlay_mouse_interaction(
-                                &mut game_ui,
-                                mouse_nes_pos,
-                                hover_moved,
-                                mouse_left_click,
-                                mouse_right_click,
+                            input.page_up = false;
+                            input.page_down = false;
+                            let (pad_l_held, pad_r_held) = poll_connected_gamepad_lr(
+                                &mut gilrs,
+                                &config.input_bindings.controller_p1,
+                                false,
                             );
-                            input.merge(&mouse_input);
-                            if let Some(ref panel_mi) = tv_panel_nav {
-                                input.merge(panel_mi);
-                            }
+                            let lr_action = resolve_in_game_lr_state_action(
+                                pad_l_held,
+                                pad_r_held,
+                                game_ui.prev_pad_l_held,
+                                game_ui.prev_pad_r_held,
+                                window.is_key_pressed(Key::L, KeyRepeat::No),
+                                window.is_key_pressed(Key::R, KeyRepeat::No),
+                                mod_held,
+                                shift_held,
+                                alt_held,
+                                false,
+                                &config.input_bindings,
+                            );
+                            game_ui.prev_pad_l_held = pad_l_held;
+                            game_ui.prev_pad_r_held = pad_r_held;
+                            game_ui.prev_pad_pause_combo = false;
 
-                            let step_res = step_quick_overlay_interaction(
-                                &mut game_ui,
-                                &input,
-                                bus,
-                                cpu,
-                                &mut config,
-                                &mut favorites_valid,
-                                &mut recents_valid,
-                                &current_rom_path,
-                                &saves_dir,
-                            );
-                            if let Some((msg, frames)) = step_res.overlay_message {
-                                overlay_message = Some(msg);
-                                overlay_timer = frames;
-                            }
-                            if let Some(ev) = step_res.sound {
-                                match ev {
-                                    PauseSoundEvent::Cursor => {
-                                        if sound_cooldown == 0 {
-                                            play_menu_sound(
-                                                &mut producer,
-                                                MenuSound::Cursor,
-                                                actual_sample_rate,
-                                                audio_volume as f32 / 100.0,
-                                            );
-                                            sound_cooldown = 3;
+                            if let Some(hotkey) = lr_action {
+                                match hotkey {
+                                    InGameStateHotkey::SaveState => {
+                                        match execute_quick_save(
+                                            &mut game_ui,
+                                            bus,
+                                            cpu,
+                                            &saves_dir,
+                                            &current_rom_path,
+                                            &config,
+                                        ) {
+                                            Ok(slot) => {
+                                                game_ui.quick_overlay = false;
+                                                overlay_message =
+                                                    Some(format!("STATE {slot} SAVED"));
+                                                play_menu_sound(
+                                                    &mut producer,
+                                                    MenuSound::Confirm,
+                                                    actual_sample_rate,
+                                                    audio_volume as f32 / 100.0,
+                                                );
+                                            }
+                                            Err(()) => {
+                                                overlay_message = Some("SAVE FAILED".to_string());
+                                                play_menu_sound(
+                                                    &mut producer,
+                                                    MenuSound::Error,
+                                                    actual_sample_rate,
+                                                    audio_volume as f32 / 100.0,
+                                                );
+                                            }
                                         }
+                                        overlay_timer = 90;
                                     }
-                                    PauseSoundEvent::Confirm => play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Confirm,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    ),
-                                    PauseSoundEvent::Back => play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Back,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    ),
-                                    PauseSoundEvent::Error => play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Error,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    ),
+                                    InGameStateHotkey::LoadState => {
+                                        match execute_quick_load_last(
+                                            &mut game_ui,
+                                            bus,
+                                            cpu,
+                                            &saves_dir,
+                                            &current_rom_path,
+                                            &config,
+                                        ) {
+                                            Ok(slot) => {
+                                                rewind_buffer.clear();
+                                                game_ui.quick_overlay = false;
+                                                overlay_message =
+                                                    Some(format!("LAST STATE {slot} LOADED"));
+                                                play_menu_sound(
+                                                    &mut producer,
+                                                    MenuSound::Confirm,
+                                                    actual_sample_rate,
+                                                    audio_volume as f32 / 100.0,
+                                                );
+                                            }
+                                            Err(()) => {
+                                                overlay_message =
+                                                    Some("NO SAVED STATE".to_string());
+                                                play_menu_sound(
+                                                    &mut producer,
+                                                    MenuSound::Error,
+                                                    actual_sample_rate,
+                                                    audio_volume as f32 / 100.0,
+                                                );
+                                            }
+                                        }
+                                        overlay_timer = 90;
+                                    }
                                 }
-                            }
-                            if step_res.eject_to_metaos {
-                                if config_save_debounce > 0 {
-                                    save_config(&config);
-                                    config_save_debounce = 0;
+                            } else {
+                                let pre_q_sel = game_ui.quick_overlay_selected;
+                                let mouse_input = apply_quick_overlay_mouse_interaction(
+                                    &mut game_ui,
+                                    mouse_nes_pos,
+                                    hover_moved,
+                                    mouse_left_click,
+                                    mouse_right_click,
+                                );
+                                if !mouse_left_click
+                                    && !mouse_right_click
+                                    && game_ui.quick_overlay_selected != pre_q_sel
+                                {
+                                    game_ui.pause_cursor_timer = 0;
+                                    game_ui.pause_cursor_visible = true;
+                                    play_pause_sound_event(
+                                        &mut producer,
+                                        PauseSoundEvent::Cursor,
+                                        &mut sound_cooldown,
+                                        actual_sample_rate,
+                                        audio_volume as f32 / 100.0,
+                                    );
                                 }
-                                let menu = eject_game_to_metaos(
-                                    &mut game_bus,
-                                    &mut game_cpu,
-                                    &config,
+                                input.merge(&mouse_input);
+                                if let Some(ref panel_mi) = tv_panel_nav {
+                                    input.merge(panel_mi);
+                                }
+
+                                let step_res = step_quick_overlay_interaction(
+                                    &mut game_ui,
+                                    &input,
+                                    bus,
+                                    cpu,
+                                    &mut config,
                                     &mut favorites_valid,
                                     &mut recents_valid,
-                                    &mut netplay,
-                                    &mut script_engine,
-                                    &mut game_ui,
-                                    &mut repeat_tracker,
-                                    &mut achievement_engine,
-                                    &mut recorder,
-                                    &mut rom_sha256,
-                                    &mut current_rom_name,
-                                    &mut current_rom_path,
-                                    step_res.save_sram_on_eject,
+                                    &current_rom_path,
+                                    &saves_dir,
                                 );
-                                emulator_state = EmulatorState::Menu(menu);
-                                window_title = version_banner();
-                                window.set_title(&window_title);
-                                continue;
+                                if step_res.clear_rewind {
+                                    rewind_buffer.clear();
+                                }
+                                if let Some((msg, frames)) = step_res.overlay_message {
+                                    overlay_message = Some(msg);
+                                    overlay_timer = frames;
+                                }
+                                if let Some(ev) = step_res.sound {
+                                    play_pause_sound_event(
+                                        &mut producer,
+                                        ev,
+                                        &mut sound_cooldown,
+                                        actual_sample_rate,
+                                        audio_volume as f32 / 100.0,
+                                    );
+                                }
+                                if step_res.eject_to_metaos {
+                                    if config_save_debounce > 0 {
+                                        save_config(&config);
+                                        config_save_debounce = 0;
+                                    }
+                                    let menu = eject_game_to_metaos(
+                                        &mut game_bus,
+                                        &mut game_cpu,
+                                        &config,
+                                        &mut favorites_valid,
+                                        &mut recents_valid,
+                                        &mut netplay,
+                                        &mut script_engine,
+                                        &mut game_ui,
+                                        &mut repeat_tracker,
+                                        &mut achievement_engine,
+                                        &mut recorder,
+                                        &mut rom_sha256,
+                                        &mut current_rom_name,
+                                        &mut current_rom_path,
+                                        step_res.save_sram_on_eject,
+                                    );
+                                    emulator_state = EmulatorState::Menu(menu);
+                                    window_title = version_banner();
+                                    window.set_title(&window_title);
+                                    continue;
+                                }
                             }
                         }
 
@@ -15779,16 +16562,18 @@ fn main() {
                             glass_intensity,
                             crt_enabled && glass_intensity > 0,
                         );
-                        if crt_enabled {
-                            apply_bezel_ambient_glow(
-                                &mut composite_buffer,
-                                &tv_frame_bg,
-                                &crt_buffer,
-                                &bezel_glow_table,
-                                &mut bezel_glow_state,
-                                config.crt_config.glow_intensity,
-                            );
-                        }
+                        apply_bezel_ambient_glow(
+                            &mut composite_buffer,
+                            &tv_frame_bg,
+                            &crt_buffer,
+                            &bezel_glow_table,
+                            &mut bezel_glow_state,
+                            if crt_enabled {
+                                config.crt_config.glow_intensity
+                            } else {
+                                0
+                            },
+                        );
                         if let Some(t) = t_composite {
                             perf_snapshot.composite_us = t.elapsed().as_micros() as u32;
                             perf_snapshot.glass_us = 0;
@@ -16050,31 +16835,6 @@ fn main() {
                             0x00DDDD,
                             WINDOW_WIDTH,
                         );
-                    }
-
-                    // Overlay message display
-                    if overlay_timer > 0 {
-                        overlay_timer -= 1;
-                        if let Some(ref msg) = overlay_message {
-                            let text_w = msg.len() * 4; // approximate pixel width at small scale
-                            let ox = SCREEN_X + SCREEN_W / 2 - text_w;
-                            let oy = SCREEN_Y + 20;
-                            // Dark background bar
-                            for y in oy.saturating_sub(2)..=(oy + 8) {
-                                for x in (ox.saturating_sub(4))..=(ox + text_w * 2 + 4) {
-                                    if y < WINDOW_HEIGHT && x < WINDOW_WIDTH {
-                                        let idx = y * WINDOW_WIDTH + x;
-                                        if idx < composite_buffer.len() {
-                                            composite_buffer[idx] = 0x222222;
-                                        }
-                                    }
-                                }
-                            }
-                            draw_text(&mut composite_buffer, msg, ox, oy, 0x44FF44, WINDOW_WIDTH);
-                        }
-                        if overlay_timer == 0 {
-                            overlay_message = None;
-                        }
                     }
 
                     // Achievement notification toasts (top-right, gold background)
@@ -16340,7 +17100,7 @@ fn main() {
                             apply_crt_halation_glow(
                                 &mut crt_buffer,
                                 &mut crt_glow_scratch,
-                                ((config.crt_config.glow_intensity as u16) * 3 / 4) as u8,
+                                config.crt_config.glow_intensity,
                             );
                         } else {
                             scale_simple(&menu_framebuffer, &mut crt_buffer);
@@ -16355,16 +17115,18 @@ fn main() {
                             effective_glass,
                             crt_enabled && effective_glass > 0,
                         );
-                        if crt_enabled {
-                            apply_bezel_ambient_glow(
-                                &mut composite_buffer,
-                                &tv_frame_bg,
-                                &crt_buffer,
-                                &bezel_glow_table,
-                                &mut bezel_glow_state,
-                                ((config.crt_config.glow_intensity as u16) * 3 / 4) as u8,
-                            );
-                        }
+                        apply_bezel_ambient_glow(
+                            &mut composite_buffer,
+                            &tv_frame_bg,
+                            &crt_buffer,
+                            &bezel_glow_table,
+                            &mut bezel_glow_state,
+                            if crt_enabled {
+                                config.crt_config.glow_intensity
+                            } else {
+                                0
+                            },
+                        );
                     } else if game_ui.quick_overlay {
                         game_ui.pause_cursor_timer += 1;
                         if game_ui.pause_cursor_timer >= 30 {
@@ -16411,7 +17173,7 @@ fn main() {
                             apply_crt_halation_glow(
                                 &mut crt_buffer,
                                 &mut crt_glow_scratch,
-                                ((config.crt_config.glow_intensity as u16) * 3 / 4) as u8,
+                                config.crt_config.glow_intensity,
                             );
                         } else {
                             scale_simple(&menu_framebuffer, &mut crt_buffer);
@@ -16426,15 +17188,41 @@ fn main() {
                             effective_glass,
                             crt_enabled && effective_glass > 0,
                         );
-                        if crt_enabled {
-                            apply_bezel_ambient_glow(
-                                &mut composite_buffer,
-                                &tv_frame_bg,
-                                &crt_buffer,
-                                &bezel_glow_table,
-                                &mut bezel_glow_state,
-                                ((config.crt_config.glow_intensity as u16) * 3 / 4) as u8,
-                            );
+                        apply_bezel_ambient_glow(
+                            &mut composite_buffer,
+                            &tv_frame_bg,
+                            &crt_buffer,
+                            &bezel_glow_table,
+                            &mut bezel_glow_state,
+                            if crt_enabled {
+                                config.crt_config.glow_intensity
+                            } else {
+                                0
+                            },
+                        );
+                    }
+
+                    // Overlay message display (drawn above gameplay, Pause, and QuickOverlay)
+                    if overlay_timer > 0 {
+                        overlay_timer -= 1;
+                        if let Some(ref msg) = overlay_message {
+                            let text_w = msg.len() * 4;
+                            let ox = SCREEN_X + SCREEN_W / 2 - text_w;
+                            let oy = SCREEN_Y + 20;
+                            for y in oy.saturating_sub(2)..=(oy + 8) {
+                                for x in (ox.saturating_sub(4))..=(ox + text_w * 2 + 4) {
+                                    if y < WINDOW_HEIGHT && x < WINDOW_WIDTH {
+                                        let idx = y * WINDOW_WIDTH + x;
+                                        if idx < composite_buffer.len() {
+                                            composite_buffer[idx] = 0x222222;
+                                        }
+                                    }
+                                }
+                            }
+                            draw_text(&mut composite_buffer, msg, ox, oy, 0x44FF44, WINDOW_WIDTH);
+                        }
+                        if overlay_timer == 0 {
+                            overlay_message = None;
                         }
                     }
 
@@ -16620,7 +17408,6 @@ struct InGamePadSignals {
     select_held: bool,
     l_held: bool,
     r_held: bool,
-    pad_raw_select: bool,
     guide_held: bool,
 }
 
@@ -16639,7 +17426,6 @@ fn handle_input(
         keyboard_pair_from_minifb_keys(input_bindings, |key| window.is_key_down(key), turbo_active);
     let mut l_trigger = false;
     let mut r_trigger = false;
-    let mut pad_raw_select = false;
     let mut guide_held = false;
 
     // Controllers - Poll gamepad events and read state
@@ -16662,13 +17448,8 @@ fn handle_input(
                 stick_state_p1,
                 turbo_active,
             );
-            pad_raw_select = polled.state.select;
             guide_held = gamepad.is_pressed(Button::Mode);
-            let mut p1_pad = polled.state;
-            if polled.left_trigger || polled.right_trigger {
-                p1_pad.select = false;
-            }
-            input_pair.p1.merge(p1_pad);
+            input_pair.p1.merge(polled.state);
             l_trigger |= polled.left_trigger;
             r_trigger |= polled.right_trigger;
         }
@@ -16697,7 +17478,6 @@ fn handle_input(
         select_held: input_pair.p1.select,
         l_held: l_trigger,
         r_held: r_trigger,
-        pad_raw_select,
         guide_held,
     }
 }
@@ -20546,39 +21326,661 @@ mod tests {
         }
 
         #[test]
-        fn bezel_ambient_glow_illuminates_funnel_only_when_screen_edge_is_bright() {
+        fn bezel_ambient_glow_is_universal_across_dark_and_bright_games() {
             let mut tv_bg = Vec::new();
             build_tv_frame(&mut tv_bg);
-            let mut comp = tv_bg.clone();
             let table = build_bezel_glow_table();
             assert!(!table.cells.is_empty());
-            assert!(!table.samples.is_empty());
 
-            let black_crt = vec![0u32; SCREEN_W * SCREEN_H];
-            let mut state = [[0u16; 3]; BEZEL_GLOW_ZONES];
-            apply_bezel_ambient_glow(&mut comp, &tv_bg, &black_crt, &table, &mut state, 80);
-            assert_eq!(
-                comp, tv_bg,
-                "black CRT content should not brighten bezel funnel"
+            let dark_space_crt = vec![0u32; SCREEN_W * SCREEN_H];
+            let bright_sky_crt = vec![0x0080FFu32; SCREEN_W * SCREEN_H];
+
+            let mut comp_dark = tv_bg.clone();
+            let mut state_dark = [[0u16; 3]; BEZEL_GLOW_ZONES];
+            apply_bezel_ambient_glow(
+                &mut comp_dark,
+                &tv_bg,
+                &dark_space_crt,
+                &table,
+                &mut state_dark,
+                80,
             );
-
-            let bright_crt = vec![0x0080FFu32; SCREEN_W * SCREEN_H];
-            apply_bezel_ambient_glow(&mut comp, &tv_bg, &bright_crt, &table, &mut state, 80);
             assert_ne!(
-                comp, tv_bg,
-                "bright CRT edge should cast ambient phosphor light onto curved bezel"
+                comp_dark, tv_bg,
+                "powered CRT tube must cast universal ambient phosphor light onto curved bezel even on dark space games"
             );
+
+            let mut comp_bright = tv_bg.clone();
+            let mut state_bright = [[0u16; 3]; BEZEL_GLOW_ZONES];
+            apply_bezel_ambient_glow(
+                &mut comp_bright,
+                &tv_bg,
+                &bright_sky_crt,
+                &table,
+                &mut state_bright,
+                80,
+            );
+            assert_eq!(
+                comp_dark, comp_bright,
+                "bezel ambient glow must be universal across dark and bright games at equal glow_intensity"
+            );
+
             let probe_idx = table.cells[table.cells.len() / 2].dst_idx as usize;
-            let lit_b = comp[probe_idx] & 0xFF;
+            let lit_b = comp_dark[probe_idx] & 0xFF;
             let base_b = tv_bg[probe_idx] & 0xFF;
             assert!(
-                lit_b >= base_b,
-                "expected bezel blue channel with cyan edge glow >= unlit bezel ({lit_b} vs {base_b})"
+                lit_b > base_b,
+                "expected lit bezel blue channel > unlit bezel ({lit_b} vs {base_b})"
             );
 
-            // Setting glow_intensity to 0 restores exact unlit tv_frame_bg
-            apply_bezel_ambient_glow(&mut comp, &tv_bg, &bright_crt, &table, &mut state, 0);
-            assert_eq!(comp, tv_bg);
+            // Setting glow_intensity to 0 (or disabling CRT filter) restores exact unlit tv_frame_bg
+            apply_bezel_ambient_glow(
+                &mut comp_dark,
+                &tv_bg,
+                &bright_sky_crt,
+                &table,
+                &mut state_dark,
+                0,
+            );
+            assert_eq!(comp_dark, tv_bg);
+        }
+
+        #[test]
+        fn home_menu_lists_oxide_3d_front_and_center_and_emits_sound_events() {
+            let mut cfg = EmulatorConfig::default();
+            let mut fav_valid = Vec::new();
+            let mut rec_valid = Vec::new();
+            let romdb = RomDatabase::new();
+            let root =
+                std::env::temp_dir().join(format!("oxidenes-home-3d-unit-{}", std::process::id()));
+            let _ = fs::create_dir_all(&root);
+
+            let layout = compute_home_layout(&cfg, 0, &fav_valid);
+            assert_eq!(layout.actions.len(), HOME_LAUNCHER_ROW_COUNT);
+            assert_eq!(layout.actions[0], HomeActionKind::PlayTestGame);
+            assert_eq!(layout.actions[1], HomeActionKind::PlayOxide3d);
+            assert_eq!(layout.actions[2], HomeActionKind::OpenRomShelf);
+
+            let mut menu = MenuState::new();
+            let down = MenuInput {
+                down: true,
+                ..Default::default()
+            };
+            let (step_down, sfx_down) = step_home_menu_input(
+                &mut menu,
+                &down,
+                &mut cfg,
+                None,
+                false,
+                &mut fav_valid,
+                &mut rec_valid,
+                &romdb,
+                &root,
+                None,
+            );
+            assert!(matches!(step_down, SubMenuStepResult::Stay));
+            assert_eq!(menu.selected, 1);
+            assert_eq!(sfx_down, Some(PauseSoundEvent::Cursor));
+
+            let fav = MenuInput {
+                favorite: true,
+                ..Default::default()
+            };
+            let (_, sfx_fav_add) = step_home_menu_input(
+                &mut menu,
+                &fav,
+                &mut cfg,
+                None,
+                false,
+                &mut fav_valid,
+                &mut rec_valid,
+                &romdb,
+                &root,
+                None,
+            );
+            assert_eq!(sfx_fav_add, Some(PauseSoundEvent::Confirm));
+            assert!(cfg
+                .favorite_games
+                .contains(&THREE_D_DEMO_VIRTUAL_PATH.to_string()));
+            cfg.favorite_games.clear();
+            fav_valid.clear();
+            menu.selected = 1;
+
+            let confirm = MenuInput {
+                confirm: true,
+                ..Default::default()
+            };
+            let (step_play, sfx_play) = step_home_menu_input(
+                &mut menu,
+                &confirm,
+                &mut cfg,
+                None,
+                false,
+                &mut fav_valid,
+                &mut rec_valid,
+                &romdb,
+                &root,
+                None,
+            );
+            assert_eq!(sfx_play, Some(PauseSoundEvent::Confirm));
+            match step_play {
+                SubMenuStepResult::Action(MenuAction::LoadRom { path, resume_slot }) => {
+                    assert_eq!(path, THREE_D_DEMO_VIRTUAL_PATH);
+                    assert_eq!(resume_slot, None);
+                }
+                _ => panic!("expected PLAY OXIDE 3D to emit LoadRom(THREE_D_DEMO_VIRTUAL_PATH)"),
+            }
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn rom_shelf_and_inspector_emit_ui_sound_events_for_every_interaction() {
+            let root = std::env::temp_dir()
+                .join(format!("oxidenes-shelf-sfx-unit-{}", std::process::id()));
+            let saves = root.join("saves");
+            let empty_dir = root.join("empty");
+            let _ = fs::create_dir_all(&saves);
+            let _ = fs::create_dir_all(&empty_dir);
+
+            let mut cfg = EmulatorConfig {
+                rom_directory: Some(empty_dir.to_string_lossy().to_string()),
+                auto_discover_roms: false,
+                ..Default::default()
+            };
+            let mut fav_valid = Vec::new();
+            let mut rec_valid = Vec::new();
+            let romdb = RomDatabase::new();
+
+            let mut shelf = RomShelfState::open(&cfg, &romdb, &saves);
+            assert!(
+                shelf.filtered.len() >= 2,
+                "All Games must always include OXIDE 3D and OXIDE RUNNER"
+            );
+
+            // Down emits Cursor
+            let down = MenuInput {
+                down: true,
+                ..Default::default()
+            };
+            let (res, sfx) = step_rom_shelf_input(
+                &mut shelf,
+                &down,
+                &mut cfg,
+                None,
+                false,
+                &mut fav_valid,
+                &mut rec_valid,
+                &romdb,
+                &saves,
+                None,
+            );
+            assert!(matches!(res, SubMenuStepResult::Stay));
+            assert_eq!(sfx, Some(PauseSoundEvent::Cursor));
+
+            // Up to row 0 then Up again focuses SEARCH: bar with Cursor
+            let up = MenuInput {
+                up: true,
+                ..Default::default()
+            };
+            let (_, sfx_up1) = step_rom_shelf_input(
+                &mut shelf,
+                &up,
+                &mut cfg,
+                None,
+                false,
+                &mut fav_valid,
+                &mut rec_valid,
+                &romdb,
+                &saves,
+                None,
+            );
+            assert_eq!(sfx_up1, Some(PauseSoundEvent::Cursor));
+            let (_, sfx_focus) = step_rom_shelf_input(
+                &mut shelf,
+                &up,
+                &mut cfg,
+                None,
+                false,
+                &mut fav_valid,
+                &mut rec_valid,
+                &romdb,
+                &saves,
+                None,
+            );
+            assert!(shelf.search_focused);
+            assert_eq!(sfx_focus, Some(PauseSoundEvent::Cursor));
+
+            // Confirm on focused SEARCH: opens VKB with Confirm; VKB D-Pad emits Cursor; toggle_vkb closes with Back
+            let confirm = MenuInput {
+                confirm: true,
+                ..Default::default()
+            };
+            let (_, sfx_vkb_open) = step_rom_shelf_input(
+                &mut shelf,
+                &confirm,
+                &mut cfg,
+                None,
+                false,
+                &mut fav_valid,
+                &mut rec_valid,
+                &romdb,
+                &saves,
+                None,
+            );
+            assert!(shelf.vkb.open);
+            assert_eq!(sfx_vkb_open, Some(PauseSoundEvent::Confirm));
+
+            let (_, sfx_vkb_move) = step_rom_shelf_input(
+                &mut shelf,
+                &down,
+                &mut cfg,
+                None,
+                false,
+                &mut fav_valid,
+                &mut rec_valid,
+                &romdb,
+                &saves,
+                None,
+            );
+            assert_eq!(sfx_vkb_move, Some(PauseSoundEvent::Cursor));
+
+            let (_, sfx_vkb_edit) = step_rom_shelf_input(
+                &mut shelf,
+                &confirm,
+                &mut cfg,
+                None,
+                false,
+                &mut fav_valid,
+                &mut rec_valid,
+                &romdb,
+                &saves,
+                None,
+            );
+            assert_eq!(sfx_vkb_edit, Some(PauseSoundEvent::Cursor));
+            assert!(!shelf.query.is_empty());
+
+            let toggle_vkb = MenuInput {
+                toggle_vkb: true,
+                ..Default::default()
+            };
+            let (_, sfx_vkb_close) = step_rom_shelf_input(
+                &mut shelf,
+                &toggle_vkb,
+                &mut cfg,
+                None,
+                false,
+                &mut fav_valid,
+                &mut rec_valid,
+                &romdb,
+                &saves,
+                None,
+            );
+            assert!(!shelf.vkb.open);
+            assert_eq!(sfx_vkb_close, Some(PauseSoundEvent::Back));
+
+            // Back clears non-empty query with Back, then second Back exits to Home with Back
+            let back = MenuInput {
+                back: true,
+                ..Default::default()
+            };
+            let (res_clear, sfx_clear) = step_rom_shelf_input(
+                &mut shelf,
+                &back,
+                &mut cfg,
+                None,
+                false,
+                &mut fav_valid,
+                &mut rec_valid,
+                &romdb,
+                &saves,
+                None,
+            );
+            assert!(matches!(res_clear, SubMenuStepResult::Stay));
+            assert!(shelf.query.is_empty());
+            assert_eq!(sfx_clear, Some(PauseSoundEvent::Back));
+
+            // Delete on built-in cartridge emits Error
+            let del = MenuInput {
+                delete: true,
+                ..Default::default()
+            };
+            let (_, sfx_del_builtin) = step_rom_shelf_input(
+                &mut shelf,
+                &del,
+                &mut cfg,
+                None,
+                false,
+                &mut fav_valid,
+                &mut rec_valid,
+                &romdb,
+                &saves,
+                None,
+            );
+            assert_eq!(sfx_del_builtin, Some(PauseSoundEvent::Error));
+
+            // Favorite add emits Confirm, remove emits Back
+            let fav = MenuInput {
+                favorite: true,
+                ..Default::default()
+            };
+            let (_, sfx_fav1) = step_rom_shelf_input(
+                &mut shelf,
+                &fav,
+                &mut cfg,
+                None,
+                false,
+                &mut fav_valid,
+                &mut rec_valid,
+                &romdb,
+                &saves,
+                None,
+            );
+            assert_eq!(sfx_fav1, Some(PauseSoundEvent::Confirm));
+            let (_, sfx_fav2) = step_rom_shelf_input(
+                &mut shelf,
+                &fav,
+                &mut cfg,
+                None,
+                false,
+                &mut fav_valid,
+                &mut rec_valid,
+                &romdb,
+                &saves,
+                None,
+            );
+            assert_eq!(sfx_fav2, Some(PauseSoundEvent::Back));
+
+            // Right opens CartridgeInspector with Confirm, and Inspector navigation/back emit Cursor & Back
+            let right = MenuInput {
+                right: true,
+                ..Default::default()
+            };
+            let (res_insp, sfx_insp_open) = step_rom_shelf_input(
+                &mut shelf,
+                &right,
+                &mut cfg,
+                None,
+                false,
+                &mut fav_valid,
+                &mut rec_valid,
+                &romdb,
+                &saves,
+                None,
+            );
+            assert_eq!(sfx_insp_open, Some(PauseSoundEvent::Confirm));
+            let SubMenuStepResult::ToSubMenu(SubMenu::CartridgeInspector(mut inspector)) = res_insp
+            else {
+                panic!("expected ToSubMenu(CartridgeInspector)");
+            };
+            let (_, sfx_insp_down) = step_cartridge_inspector_input(
+                &mut inspector,
+                &down,
+                &mut cfg,
+                None,
+                false,
+                &mut fav_valid,
+                &mut rec_valid,
+                &romdb,
+                &saves,
+            );
+            assert_eq!(sfx_insp_down, Some(PauseSoundEvent::Cursor));
+            let (res_insp_back, sfx_insp_back) = step_cartridge_inspector_input(
+                &mut inspector,
+                &back,
+                &mut cfg,
+                None,
+                false,
+                &mut fav_valid,
+                &mut rec_valid,
+                &romdb,
+                &saves,
+            );
+            assert!(matches!(
+                res_insp_back,
+                SubMenuStepResult::ToSubMenu(SubMenu::RomShelf(_))
+            ));
+            assert_eq!(sfx_insp_back, Some(PauseSoundEvent::Back));
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn in_game_lr_state_hotkeys_work_anytime_and_respect_modifiers_vkb_and_custom_bindings() {
+            let default_bindings = InputBindings::default();
+            assert!(!is_key_bound_to_any_joypad(&default_bindings, Key::L));
+            assert!(!is_key_bound_to_any_joypad(&default_bindings, Key::R));
+
+            // Direct gamepad L loads state and R saves state on rising edge without needing Select
+            assert_eq!(
+                resolve_in_game_lr_state_action(
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    &default_bindings,
+                ),
+                Some(InGameStateHotkey::LoadState)
+            );
+            assert_eq!(
+                resolve_in_game_lr_state_action(
+                    false,
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    &default_bindings,
+                ),
+                Some(InGameStateHotkey::SaveState)
+            );
+            // Holding gamepad L or R across frames does not auto-repeat
+            assert_eq!(
+                resolve_in_game_lr_state_action(
+                    true,
+                    false,
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    &default_bindings,
+                ),
+                None
+            );
+            // Simultaneous rising L+R cancels out instead of colliding
+            assert_eq!(
+                resolve_in_game_lr_state_action(
+                    true,
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    &default_bindings,
+                ),
+                None
+            );
+
+            // Direct keyboard L loads state and R saves state when unmodified & unbound
+            assert_eq!(
+                resolve_in_game_lr_state_action(
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    &default_bindings,
+                ),
+                Some(InGameStateHotkey::LoadState)
+            );
+            assert_eq!(
+                resolve_in_game_lr_state_action(
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    &default_bindings,
+                ),
+                Some(InGameStateHotkey::SaveState)
+            );
+
+            // Modifiers (Ctrl/Cmd+R reset, Shift+R record, Ctrl/Cmd+L shelf, Alt) suppress bare L/R
+            assert_eq!(
+                resolve_in_game_lr_state_action(
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                    true,
+                    false,
+                    false,
+                    false,
+                    &default_bindings,
+                ),
+                None
+            );
+            assert_eq!(
+                resolve_in_game_lr_state_action(
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                    false,
+                    true,
+                    false,
+                    false,
+                    &default_bindings,
+                ),
+                None
+            );
+
+            // Active Pause VKB / text entry suppresses both keyboard and controller L/R
+            assert_eq!(
+                resolve_in_game_lr_state_action(
+                    true,
+                    false,
+                    false,
+                    false,
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                    &default_bindings,
+                ),
+                None
+            );
+
+            // Custom joypad binding using L on P2 suppresses keyboard L state-load while preserving gamepad L
+            let mut custom_bindings = default_bindings;
+            custom_bindings.keyboard_p2.right = "L".to_string();
+            assert!(is_key_bound_to_any_joypad(&custom_bindings, Key::L));
+            assert_eq!(
+                resolve_in_game_lr_state_action(
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    &custom_bindings,
+                ),
+                None
+            );
+            assert_eq!(
+                resolve_in_game_lr_state_action(
+                    true,
+                    false,
+                    false,
+                    false,
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    &custom_bindings,
+                ),
+                Some(InGameStateHotkey::LoadState)
+            );
+        }
+
+        #[test]
+        fn headless_menu_l_routes_folder_browser_link_search_typing_and_custom_nav_cleanly() {
+            let kb_default = oxidenes::config::KeyboardBindings::default();
+            let events = [HeadlessMenuEvent::KeyL];
+
+            // In SubMenu::FileBrowser (FolderBrowser) with default bindings, menu:l links ROM
+            let browser_mi = MenuInput::from_headless_events(
+                &events,
+                MenuInputContext::FolderBrowser,
+                &kb_default,
+            );
+            assert!(browser_mi.link_rom);
+            assert!(browser_mi.typed_text.is_empty());
+
+            // In RomShelf live search (LiveSearch) or Pause VKB (TextEntry), menu:l types 'L'
+            let search_mi =
+                MenuInput::from_headless_events(&events, MenuInputContext::LiveSearch, &kb_default);
+            assert!(!search_mi.link_rom);
+            assert_eq!(search_mi.typed_text, "L");
+            let text_mi =
+                MenuInput::from_headless_events(&events, MenuInputContext::TextEntry, &kb_default);
+            assert_eq!(text_mi.typed_text, "L");
+
+            // In Standard menu with default bindings, menu:l is inert
+            let std_mi =
+                MenuInput::from_headless_events(&events, MenuInputContext::Standard, &kb_default);
+            assert_eq!(std_mi, MenuInput::default());
+
+            // If P1 custom-binds Key::L to Right, FolderBrowser suppresses link_rom and moves right
+            let mut kb_custom = kb_default;
+            kb_custom.right = "L".to_string();
+            let custom_browser_mi = MenuInput::from_headless_events(
+                &events,
+                MenuInputContext::FolderBrowser,
+                &kb_custom,
+            );
+            assert!(!custom_browser_mi.link_rom);
+            assert!(custom_browser_mi.right);
         }
     }
 }

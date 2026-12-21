@@ -494,6 +494,37 @@ pub fn analog_stick_to_dpad(
     state
 }
 
+pub fn is_controller_button_bound(bindings: &ControllerBindings, target: GilrsButton) -> bool {
+    [
+        bindings.a.as_str(),
+        bindings.b.as_str(),
+        bindings.turbo_a.as_str(),
+        bindings.turbo_b.as_str(),
+        bindings.start.as_str(),
+        bindings.select.as_str(),
+    ]
+    .iter()
+    .any(|name| gilrs_button_from_binding_name(name) == Some(target))
+}
+
+pub fn unbound_controller_lr_triggers<F>(
+    bindings: &ControllerBindings,
+    mut is_button_pressed: F,
+) -> (bool, bool)
+where
+    F: FnMut(GilrsButton) -> bool,
+{
+    let l = (!is_controller_button_bound(bindings, GilrsButton::LeftTrigger)
+        && is_button_pressed(GilrsButton::LeftTrigger))
+        || (!is_controller_button_bound(bindings, GilrsButton::LeftTrigger2)
+            && is_button_pressed(GilrsButton::LeftTrigger2));
+    let r = (!is_controller_button_bound(bindings, GilrsButton::RightTrigger)
+        && is_button_pressed(GilrsButton::RightTrigger))
+        || (!is_controller_button_bound(bindings, GilrsButton::RightTrigger2)
+            && is_button_pressed(GilrsButton::RightTrigger2));
+    (l, r)
+}
+
 pub fn controller_state_from_gilrs_poll<F>(
     bindings: &ControllerBindings,
     mut is_button_pressed: F,
@@ -524,13 +555,13 @@ where
         left_stick,
         turbo_active,
     );
+    let (left_trigger, right_trigger) =
+        unbound_controller_lr_triggers(bindings, &mut is_button_pressed);
 
     PolledControllerInput {
         state,
-        left_trigger: is_button_pressed(GilrsButton::LeftTrigger)
-            || is_button_pressed(GilrsButton::LeftTrigger2),
-        right_trigger: is_button_pressed(GilrsButton::RightTrigger)
-            || is_button_pressed(GilrsButton::RightTrigger2),
+        left_trigger,
+        right_trigger,
         dpad,
         left_stick,
     }

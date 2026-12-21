@@ -104,26 +104,27 @@ OxideNES maintains full feature parity across its Windows (Win32 / MSI) and macO
 
 ## First Run & MetaOS Home
 
-OxideNES boots directly to the **MetaOS Home** screen without blocking on a folder setup screen. Every `.nes` ROM and `.zip` ROM archive discovered anywhere on your system is automatically symlinked into your central **ROM Library** (`~/.nes-emulator/roms`) so one scan covers your whole collection without duplicating files. On Home you will find your pinned **Favorites**, **Recent** cartridges, an empty-library onboarding guide when no ROMs are linked yet, and a clean 5-item launcher block:
+OxideNES boots directly to the **MetaOS Home** screen without blocking on a folder setup screen. Every `.nes` ROM and `.zip` ROM archive discovered anywhere on your system is automatically symlinked into your central **ROM Library** (`~/.nes-emulator/roms`) so one scan covers your whole collection without duplicating files. On Home you will find your pinned **Favorites**, **Recent** cartridges, an empty-library onboarding guide when no external ROMs are linked yet, and a clean 6-item launcher block:
 
-- **PLAY OXIDE RUNNER** — Launches the built-in synthetic NES test game immediately (or opens Cartridge Inspector when save states exist).
-- **ROM LIBRARY** (`[N]` linked count / `[SCAN]` live badge) — The unified centralized library displaying all symlinked ROMs from everywhere (`~/.nes-emulator/roms` vault plus any unlinked stragglers from active/watched folders, using `.library_index.json` v2 metadata caching and filtering out non-ROM `.zip` archives). Type letters, digits, `:`, `_`, or `/` (`Backspace` edits) for separator-insensitive fuzzy, acronym, subsequence, and origin-path search (e.g., typing `downloads`, `dropbox`, or `openemu`) ranked by relevance, or structured tokens like `m:4`, `mapper:4`, `mapper 2`, `is:zip`, `zip`, `is:fav`, `has:save`, `has:sram`, `link`, `copy`, or `broken`. Press `F5` (or click `[SCAN]` in the header) to rescan all folders without leaving the library, press `Right` to quick-play immediately (attempting instant self-heal on broken links), `Tab` to toggle favorites, and `Del` to unlink a symlinked ROM cleanly while leaving the source `.nes` or `.zip` file untouched. The selected row shows an origin provenance banner (`FROM: ~/...`, `ZIP: ~/...`, `BROKEN: ...`, `VAULT: LOCAL ROM COPY`, or `BUILT-IN TEST CARTRIDGE`) alongside provenance/slot badges (`[S]` saved, `[Z]` `.zip` archive/pack, `[L]` symlink/pointer, `M#` mapper, `[!LINK]` broken link).
-- **SCAN ALL ROMS** (`[AUTO]` / `[LINK]` / `[SCAN]`) — Triggers a single full sweep across `$HOME` (prioritizing Downloads, Desktop, Documents, ROM folders, cloud drives, and sibling emulator libraries while skipping protected caches/dev trees), configured/watched folders, and mounted external volumes (`/Volumes` / `/media`) to symlink all `.nes` and `.zip` ROMs into the central library and opens **ROM Library** with live progress.
-- **ADD EXTRA ROM...** — Optional manual picker (`Ctrl+O` / `Cmd+O` or `[ADD]` in **ROM Library**) for opening or linking an extra `.nes` file, `.zip` archive, or folder (falling back to the CRT file browser if cancelled or unavailable). Opening or dropping external `.nes`/`.zip` files or folders links them straight into the vault.
-- **SETTINGS** — Audio, video/CRT filters, input remapping, and **Vault & Sync** maintenance.
+- **PLAY OXIDE RUNNER** — Launches the built-in original MMC3 (`Mapper 4`) platformer and hardware verification cartridge immediately (or opens Cartridge Inspector when save states exist).
+- **PLAY OXIDE 3D** — Launches the built-in original 3D wireframe showcase cartridge immediately (or opens Cartridge Inspector when save states exist).
+- **ALL GAMES** (`[N]` total cartridge count including the 2 built-ins / `[BUSY]` live badge) — The unified centralized library displaying both built-in cartridges plus all symlinked ROMs from everywhere (`~/.nes-emulator/roms` vault plus any unlinked stragglers from active/watched folders, using `.library_index.json` v2 metadata caching and filtering out non-ROM `.zip` archives). Type letters, digits, `:`, `_`, or `/` (`Backspace` edits) for separator-insensitive fuzzy, acronym, subsequence, and origin-path search (e.g., typing `downloads`, `dropbox`, or `openemu`) ranked by relevance, or structured tokens like `m:4`, `mapper:4`, `mapper 2`, `is:zip`, `zip`, `is:fav`, `has:save`, `has:sram`, `link`, `copy`, or `broken`. Press `F5` (or click `[FIND]` in the header) to rescan all folders without leaving the library, press `Right` to inspect cartridge metadata & save thumbnails, `Tab` to toggle favorites, and `Del` to unlink a symlinked ROM cleanly while leaving the source `.nes` or `.zip` file untouched. The selected row shows an origin provenance banner (`FROM: ~/...`, `ZIP: ~/...`, `BROKEN: ...`, `VAULT: LOCAL ROM COPY`, or `BUILT-IN TEST CARTRIDGE`) alongside provenance/slot badges (`[S]` saved, `[Z]` `.zip` archive/pack, `[L]` symlink/pointer, `M#` mapper, `[!LINK]` broken link).
+- **FIND MY GAMES** (`[AUTO]` / `[FIND]` / `[BUSY]`) — Triggers a single full sweep across `$HOME` (prioritizing Downloads, Desktop, Documents, ROM folders, cloud drives, and sibling emulator libraries while skipping protected caches/dev trees), configured/watched folders, and mounted external volumes (`/Volumes` / `/media`) to symlink all `.nes` and `.zip` ROMs into the central library and opens **ALL GAMES** with live progress.
+- **OPEN GAME FILE...** — Optional manual picker (`Ctrl+O` / `Cmd+O` or `[OPEN]` in **ALL GAMES**) for opening or linking an extra `.nes` file, `.zip` archive, or folder (falling back to the CRT file browser if cancelled or unavailable). Opening or dropping external `.nes`/`.zip` files or folders links them straight into the vault.
+- **TV & CONTROLS** — Audio, video/CRT filters (including universal scene-normalized CRT halation and ambient bezel glow), input remapping, and **Vault & Sync** maintenance.
 
-Selecting a `.nes` file, `.zip` archive, or virtual `.nes.link` pack entry with saved slots or choosing it from **ROM Library** opens the **Cartridge Inspector** (automatically attempting instant self-healing if a link target moved), displaying iNES/RomDB metadata (mapper, PRG/CHR sizes, mirroring, battery flag), link provenance (`SRC: SYMLINK`, `SRC: ZIP LINK`, `SRC: ZIP ARCHIVE`, `SRC: VAULT COPY`, or `SRC: BROKEN LINK`), a framed `64x60` thumbnail preview of the selected save slot (`.thumb`), and actions to **RESUME SAVE [SLOT N]** (cycle slots with Left/Right), **START FRESH**, **FAVORITE**, **UNLINK (KEEP ROM)** / **CONSOLIDATE COPY** (turns a symlink or `.zip` member pointer into a standalone `.nes` vault copy), **HEAL LINK** / **REMOVE BROKEN LINK** (on broken links), or **DELETE COPY** (requires confirmation).
+Selecting a `.nes` file, `.zip` archive, or virtual `.nes.link` pack entry with saved slots or inspecting it (`Right`) from **ALL GAMES** opens the **Cartridge Inspector** (automatically attempting instant self-healing if a link target moved), displaying iNES/RomDB metadata (mapper, PRG/CHR sizes, mirroring, battery flag), link provenance (`SRC: SYMLINK`, `SRC: ZIP LINK`, `SRC: ZIP ARCHIVE`, `SRC: VAULT COPY`, or `SRC: BROKEN LINK`), a framed `64x60` thumbnail preview of the selected save slot (`.thumb`), and actions to **RESUME SAVE [SLOT N]** (cycle slots with Left/Right), **START FRESH**, **FAVORITE**, **UNLINK (KEEP ROM)** / **CONSOLIDATE COPY** (turns a symlink or `.zip` member pointer into a standalone `.nes` vault copy), **HEAL LINK** / **REMOVE BROKEN LINK** (on broken links), or **DELETE COPY** (requires confirmation).
 
 | Action | Keyboard | Mouse / Controller |
 | --- | --- | --- |
 | Move selection | Arrow keys or WASD | Mouse hover, TV `CH` buttons, or D-pad / Left Stick |
-| Open / Inspect / Launch | Enter or K (`Right` quick-plays in ROM Library) | Left-click row or South/A button / Start |
-| Rescan all ROMs | `F5` (Home / ROM Library) or `Ctrl+Shift+R` / `Cmd+Shift+R` | Click `[SCAN]` header in ROM Library or `SCAN ALL ROMS` on Home |
-| Go back | Escape (`Esc`) or J (`Backspace`/J up folder in Browsers; `Esc` cancels Setup) | Right-click, outside modal click, TV `POWER` (in submenus), or East/B |
-| Add extra ROM or folder | Ctrl+O / Cmd+O | Click `[ADD]` in ROM Library or OS File Menu (`Add Extra ROM or Folder...`) |
-| Toggle Favorite | F (Home/Inspector/Browser) / Tab (ROM Library) | West/X button |
+| Open / Launch | Enter or K (`Right` opens Game Info) | Left-click row or East/A button / Start |
+| Rescan all ROMs | `F5` (Home / All Games) or `Ctrl+Shift+R` / `Cmd+Shift+R` | Click `[FIND]` header in All Games or `FIND MY GAMES` on Home |
+| Go back | Escape (`Esc`) or J (`Backspace`/J up folder in Browsers; `Esc` cancels Setup) | Right-click, outside modal click, TV `POWER` (in submenus), or South/B |
+| Add extra ROM or folder | Ctrl+O / Cmd+O | Click `[OPEN]` in All Games or OS File Menu (`Add Extra ROM or Folder...`) |
+| Toggle Favorite | F (Home/Inspector/Browser) / Tab (All Games) | West/Y button |
 | Link file, `.zip`, or folder into vault | L (CRT File Browser) | — |
-| Unlink symlink / open Delete prompt | Del (ROM Library) | — |
+| Unlink symlink / open Delete prompt | Del (All Games) | — |
 | Cycle folder bookmarks (File Browser) | Tab | Select |
 
 ### Ejecting a Cartridge & Returning to MetaOS
@@ -132,8 +133,8 @@ You can eject an active cartridge back to **MetaOS Home** (automatically saving 
 
 1. **Pause Menu**: Press `Esc` (or `Ctrl+P` / `Cmd+P`), choose **Eject Cartridge** at the bottom of the Pause Menu, and press `Enter` / `K` (or left-click it).
 2. **Shortcut / Menu Bar**: Press `Cmd+E` (`Emulation > Eject Cartridge`) or `Cmd+W` (`File > Close ROM to MetaOS`) on macOS, or `Ctrl+E` / `Ctrl+W` on Windows and Linux.
-3. **CRT TV Front Panel**: Click the TV bezel's **POWER** button at any time during gameplay (or click **AV** while the Pause Menu is open).
-4. **Controller Quick Menu**: Hold `L+R` briefly to open the Quick Menu and select **Eject Cartridge**.
+3. **CRT TV Front Panel**: Click the TV bezel's **POWER** button at any time during gameplay.
+4. **Controller Pause Menu**: Press `Home`/`Guide` or quick-tap `Start+Select` during gameplay to open the Pause & Quick Actions menu and select **Eject Cartridge**.
 5. **Controller Combo**: Hold `Start+Select` for ~1 second during gameplay until the **EJECTING CARTRIDGE** bar fills.
 
 You can also launch a specific ROM or `.zip` archive directly (including symlinks and `.nes.link` pointers):
@@ -143,7 +144,7 @@ oxidenes path/to/game.nes
 oxidenes path/to/game.zip
 ```
 
-To configure vault maintenance or background folder watching inside OxideNES, open **Settings > Vault & Sync** (or launch **SCAN ALL ROMS** right from Home / `F5`). The screen displays the vault path, active folder, and watched root count.
+To configure vault maintenance or background folder watching inside OxideNES, open **TV & CONTROLS > Vault & Sync** (or launch **FIND MY GAMES** right from Home / `F5`). The screen displays the vault path, active folder, and watched root count.
 
 | Action | Result |
 | --- | --- |
@@ -182,28 +183,29 @@ vault feature works identically to macOS and Linux.
 
 Input bindings can be changed in-app from the Settings menu. Defaults are:
 
-| Action | Keyboard P1 | Keyboard P2 | Controller |
+| Action | Keyboard P1 | Keyboard P2 | Controller (Standard) |
 | --- | --- | --- | --- |
 | D-pad | WASD | Arrow keys | D-pad or left stick |
-| A | K | Period | South button |
-| B | J | Comma | West button |
+| A | K | Period | East (`A`) button |
+| B | J | Comma | South (`B`) button |
 | Start | Enter | Slash | Start |
 | Select | Right Shift | Right Ctrl | Select |
-| Turbo A | Z | Semicolon | East button |
-| Turbo B | X | Apostrophe | North button |
+| Turbo A | Z | Semicolon | North (`X`) button |
+| Turbo B | X | Apostrophe | West (`Y`) button |
+| Save / Load State | R / L (or F5 / F9) | — | R (`ZR`) / L (`ZL`) triggers |
 
 Menu controls:
 
 | Action | Keyboard | Mouse / Controller |
 | --- | --- | --- |
 | Move | Arrow keys or WASD | Mouse hover, TV `CH v/^`, or D-pad / Left Stick |
-| Confirm/open | Enter or K | Left-click row, South/A button, or Start |
-| Back | Escape (`Esc`) or J (`Backspace`/J up folder in Browsers; `Esc` cancels Setup) | Right-click, outside modal click, TV `POWER`, or East/B |
+| Confirm/open | Enter or K | Left-click row, East (`A`) button, or Start |
+| Back | Escape (`Esc`) or J (`Backspace`/J up folder in Browsers; `Esc` cancels Setup) | Right-click, outside modal click, TV `POWER`, or South (`B`) |
 | Page | Page Up / Page Down | Left/right trigger |
-| Favorite / Remove selected ROM link | F (or Tab / Del in ROM Library) | West/X button |
+| Favorite / Remove selected ROM link | F (or Tab / Del in All Games) | West (`Y`) button |
 | Select current folder in setup | Tab | Select |
 
-> **CRT TV Front-Panel Buttons:** Click `POWER` to eject an active game (or return Home from submenus), `AV` to toggle Pause / Eject in-game or open ROM Library in MetaOS, `VOL -/+` to step audio volume by 10%, and `CH v/^` to cycle save slots 1–5 in gameplay or step menu selection.
+> **CRT TV Front-Panel Buttons:** Click `POWER` to eject an active game (or return Home from submenus, or toggle CRT Standby on Home), `AV` to toggle Pause in-game or switch between Home and All Games in MetaOS, `VOL -/+` to step audio volume by 1%, and `CH v/^` to cycle save slots 1–5 in gameplay or step menu selection.
 
 Desktop & gameplay shortcuts (Windows `Ctrl` and macOS `Cmd` / Menu Bar):
 
@@ -215,29 +217,32 @@ Desktop & gameplay shortcuts (Windows `Ctrl` and macOS `Cmd` / Menu Bar):
 | Ctrl+O / Cmd+O | Add extra ROM or folder via native picker |
 | Ctrl+Shift+O / Cmd+Shift+O | Link / watch ROM folder via native picker |
 | Ctrl+T / Cmd+T | Launch `OXIDE RUNNER` |
-| Ctrl+L / Cmd+L | Open centralized ROM Library |
+| Ctrl+D / Cmd+D | Launch `OXIDE 3D` |
+| Ctrl+L / Cmd+L | Open centralized ROM Library (`ALL GAMES`) |
 | Ctrl+Shift+L / Cmd+Shift+L | Show ROM Vault in Explorer / Finder |
-| F5 / Ctrl+Shift+R / Cmd+Shift+R | Scan & link all ROMs into centralized Library |
+| F5 (in menu) / Ctrl+Shift+R / Cmd+Shift+R | Scan & link all ROMs into centralized Library |
 | Ctrl+P / Cmd+P | Toggle Pause / Resume |
 | Ctrl+R / Cmd+R / F7 | Reset loaded game |
-| Ctrl+S / Cmd+S / F8 | Save PNG screenshot |
+| R / F5 / Ctrl+S / Cmd+S (in game) | Quick Save state to current slot (at any time in game) |
+| L / F9 / Ctrl+Shift+S / Cmd+Shift+S | Load last saved state (at any time in game) |
+| 1–5 / Ctrl+1..5 / Cmd+1..5 / F2-F4, F6 | Select save slot 1–5 (Pause menu & TV `CH` also cycle slots 1–5) |
+| Ctrl+Shift+P / Cmd+Shift+P / F8 | Save PNG screenshot |
 | Ctrl+, / Cmd+, | Open Settings |
 | Ctrl+Q / Cmd+Q | Quit application (auto-saves SRAM) |
 | F1 | Toggle CRT filter |
-| F2/F3/F4/F6 | Select save slot 1/2/3/4 (Pause menu & TV `CH` support slots 1–5) |
-| F5 (in game) | Save state to current slot |
-| F9 | Load state from current slot |
 | F10 | Cycle performance overlay |
 | F11 / Alt+Enter / Ctrl+Cmd+F | Toggle fullscreen |
 | F12 | Toggle help overlay (press `Esc`, `Enter`, `F12`, P1 `B`/`J`, or click to close) |
 | Backspace | Rewind while held |
 | Tab | Fast forward while held |
 | M | Toggle mute |
+| Shift + - / = | Decrease/increase audio volume (±1%) |
 | - / = | Decrease/increase brightness |
 | [ / ] | Decrease/increase contrast |
 | Shift+R | Start/stop input recording |
 | Shift+P | Start/stop input playback |
-| L+R (controller hold) | Open controller Quick Menu (Save/Load/Favorite/Full Pause/Eject) |
+| R / L (controller triggers) | Quick Save state / Load last saved state at any time |
+| Start+Select tap (or Guide/Home) | Open Pause & Quick Actions menu |
 | Start+Select held (~1s) | Eject cartridge back to MetaOS Home from gameplay |
 
 ## Data Locations

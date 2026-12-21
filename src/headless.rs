@@ -49,6 +49,7 @@ pub enum HeadlessMenuEvent {
     Select,
     Delete,
     Link,
+    KeyL,
     OpenDialog,
     Pause,
     Eject,
@@ -248,13 +249,16 @@ fn parse_actions(actions_raw: &str) -> Result<HeadlessFrameInput, String> {
                 "fav" | "favorite" | "f" => HeadlessMenuEvent::Favorite,
                 "tab" | "select" | "sel" => HeadlessMenuEvent::Select,
                 "del" | "delete" => HeadlessMenuEvent::Delete,
-                "link" | "l" => HeadlessMenuEvent::Link,
+                "link" => HeadlessMenuEvent::Link,
+                "l" => HeadlessMenuEvent::KeyL,
                 "open" | "opendialog" => HeadlessMenuEvent::OpenDialog,
                 "pause" => HeadlessMenuEvent::Pause,
                 "eject" | "close" => HeadlessMenuEvent::Eject,
                 "scan" | "f5" => HeadlessMenuEvent::Scan,
-                "quicksave" | "save" => HeadlessMenuEvent::QuickSave,
-                "quickload" | "load" | "loadlast" => HeadlessMenuEvent::QuickLoad,
+                "quicksave" | "save" | "r" | "pad_r" | "pad:r" => HeadlessMenuEvent::QuickSave,
+                "quickload" | "load" | "loadlast" | "pad_l" | "pad:l" => {
+                    HeadlessMenuEvent::QuickLoad
+                }
                 "vkb" | "x" | "keyboard" => HeadlessMenuEvent::ToggleVkb,
                 "pwr" | "power" | "panel_pwr" => HeadlessMenuEvent::PanelPower,
                 "av" | "panel_av" => HeadlessMenuEvent::PanelAv,
@@ -574,6 +578,36 @@ mod tests {
         assert_eq!(
             pause_eject.frame_input(10).menu_events,
             vec![HeadlessMenuEvent::QuickLoad]
+        );
+
+        let lr_state_aliases = HeadlessInputScript::parse(
+            "0:menu:r; 2:menu:l; 4:menu:pad_r; 6:menu:pad_l; 7:menu:pad:l; 8:left+right; 9:menu:link",
+        )
+        .unwrap();
+        assert_eq!(
+            lr_state_aliases.frame_input(0).menu_events,
+            vec![HeadlessMenuEvent::QuickSave]
+        );
+        assert_eq!(
+            lr_state_aliases.frame_input(2).menu_events,
+            vec![HeadlessMenuEvent::KeyL]
+        );
+        assert_eq!(
+            lr_state_aliases.frame_input(4).menu_events,
+            vec![HeadlessMenuEvent::QuickSave]
+        );
+        assert_eq!(
+            lr_state_aliases.frame_input(6).menu_events,
+            vec![HeadlessMenuEvent::QuickLoad]
+        );
+        assert_eq!(
+            lr_state_aliases.frame_input(7).menu_events,
+            vec![HeadlessMenuEvent::QuickLoad]
+        );
+        assert_eq!(lr_state_aliases.frame_input(8).p1_mask, 0xC0);
+        assert_eq!(
+            lr_state_aliases.frame_input(9).menu_events,
+            vec![HeadlessMenuEvent::Link]
         );
     }
 

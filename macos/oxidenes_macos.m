@@ -36,6 +36,7 @@ enum {
     OXIDE_ACTION_REVEAL_LIBRARY = 14,
     OXIDE_ACTION_QUICK_SAVE_STATE = 15,
     OXIDE_ACTION_QUICK_LOAD_STATE = 16,
+    OXIDE_ACTION_PLAY_OXIDE_3D = 17,
 };
 
 static pthread_mutex_t g_queue_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -357,6 +358,8 @@ void oxidenes_macos_init_after_window(const char *version_utf8) {
         [fileMenu addItem:[NSMenuItem separatorItem]];
         [fileMenu addItem:make_action_item(
             @"Play OXIDE RUNNER", @"t", NSEventModifierFlagCommand, OXIDE_ACTION_PLAY_OXIDE_RUNNER)];
+        [fileMenu addItem:make_action_item(
+            @"Play OXIDE 3D", @"d", NSEventModifierFlagCommand, OXIDE_ACTION_PLAY_OXIDE_3D)];
         [fileMenu addItem:[NSMenuItem separatorItem]];
         [fileMenu addItem:make_action_item(
             @"Close ROM to MetaOS", @"w", NSEventModifierFlagCommand, OXIDE_ACTION_CLOSE_TO_METAOS)];
