@@ -37,6 +37,7 @@ enum {
     OXIDE_ACTION_QUICK_SAVE_STATE = 15,
     OXIDE_ACTION_QUICK_LOAD_STATE = 16,
     OXIDE_ACTION_PLAY_OXIDE_3D = 17,
+    OXIDE_ACTION_TOGGLE_TV_POWER = 18,
 };
 
 static pthread_mutex_t g_queue_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -384,6 +385,11 @@ void oxidenes_macos_init_after_window(const char *version_utf8) {
             @"Reset Cartridge", @"r", NSEventModifierFlagCommand, OXIDE_ACTION_RESET_CARTRIDGE)];
         [emuMenu addItem:make_action_item(
             @"Eject Cartridge", @"e", NSEventModifierFlagCommand, OXIDE_ACTION_CLOSE_TO_METAOS)];
+        [emuMenu addItem:make_action_item(
+            @"TV Power (Standby)",
+            @"p",
+            (NSEventModifierFlagCommand | NSEventModifierFlagOption),
+            OXIDE_ACTION_TOGGLE_TV_POWER)];
         [emuMenu addItem:[NSMenuItem separatorItem]];
         [emuMenu addItem:make_action_item(
             @"Save Screenshot",

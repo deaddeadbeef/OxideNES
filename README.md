@@ -134,6 +134,7 @@ On first launch with zero external cartridges, **MetaOS** boots cleanly inside t
 |  Mute / Restore Audio     |  M                     |  Pause > VOL (Confirm) |
 |  CRT Shader On / Off      |  F1                    |  Pause > CRT: ON/OFF   |
 |  Cycle TV Cabinet Theme   |  Shift + F1            |  Pause / TV & Controls |
+|  Toggle TV Power (Standby)|  Ctrl+Alt+P / Cmd+Opt+P|  Click TV POWER Button |
 |  Fast Forward / Rewind    |  Tab / Backspace       |  —                     |
 +---------------------------+------------------------+------------------------+
 ```
@@ -143,12 +144,12 @@ On first launch with zero external cartridges, **MetaOS** boots cleanly inside t
 ### 1990s TV Bezel Controls
 
 Every physical button along the bottom television grille is live and clickable:
-- **`PWR`** — Powers off an active cartridge back to **MetaOS Home** (auto-saving battery SRAM), or toggles **CRT Standby** (phosphor beam collapse + red standby LED; press any button to wake) from Home.
+- **`PWR`** — Toggles **TV Power / Standby** from any screen (MetaOS, Gameplay, Pause, or Quick Overlay): saves battery SRAM, collapses the CRT beam into smoked reflective glass with a red standby LED, and pauses audio/emulation. Only clicking `POWER` or pressing `Ctrl+Alt+P` (`Cmd+Option+P` on macOS) turns the TV back on.
 - **`AV`** — Toggles **In-Game Pause & Quick Actions** on and off during gameplay, or switches between **Home** and **All Games** in MetaOS.
 - **`VOL -` / `VOL +`** — Fine **1-unit** (`±1`) audio step per click, or hold to ramp smoothly with the lime-green 32-pipe OSD.
 - **`CH -` / `CH +`** — Cycles Save Slots `1..5` during gameplay or navigates menu cursors.
 
-Switch live between 6 procedural late-80s / early-90s cabinets (`1a` Charcoal XBR, `1b` Titanium Hi-Fi, `2a` Walnut & Silver, `2b` Rosewood & Brass, `3a` Stereo91 Wings, `3b` Anthracite Visor) via **TV & Controls**, the **Pause** menu, **`Shift+F1`**, or `--tv-theme <THEME>`.
+Switch live between 6 photorealistic late-80s / early-90s cabinets (`1a` Charcoal XBR, `1b` Titanium Hi-Fi, `2a` Walnut & Silver, `2b` Rosewood & Brass, `3a` Stereo91 Wings, `3b` Anthracite Visor) via **TV & Controls**, the **Pause** menu, **`Shift+F1`**, or `--tv-theme <THEME>`.
 
 ### Gamepad Layouts (`Settings > Input`)
 

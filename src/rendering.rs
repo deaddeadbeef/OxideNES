@@ -2052,11 +2052,11 @@ pub fn glass_inner_loop(
                         b = b.saturating_sub((tint * 171) >> 9);
                     }
 
-                    let glare =
-                        (glare_base * intensity_factor * (200_u32.saturating_sub(grey)) * 29) >> 19;
+                    let dark_mask = 224_u32.saturating_sub(grey);
+                    let glare = (glare_base * intensity_factor * dark_mask * dark_mask) >> 22;
                     r = (r + glare).min(255);
-                    g = (g + glare + ((glare * 9) >> 7)).min(255);
-                    b = (b + glare + ((glare * 29) >> 7)).min(255);
+                    g = (g + glare + ((glare * 4) >> 7)).min(255);
+                    b = (b + glare + ((glare * 11) >> 7)).min(255);
 
                     if let Some(src_row) = ghost_src_row {
                         if x < ghost_w {
