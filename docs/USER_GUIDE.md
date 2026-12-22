@@ -222,6 +222,7 @@ Desktop & gameplay shortcuts (Windows `Ctrl` and macOS `Cmd` / Menu Bar):
 | Ctrl+Shift+L / Cmd+Shift+L | Show ROM Vault in Explorer / Finder |
 | F5 (in menu) / Ctrl+Shift+R / Cmd+Shift+R | Scan & link all ROMs into centralized Library |
 | Ctrl+P / Cmd+P | Toggle Pause / Resume |
+| Ctrl+Alt+P / Cmd+Option+P | Toggle TV Power (Standby), same as clicking the TV `POWER` button |
 | Ctrl+R / Cmd+R / F7 | Reset loaded game |
 | R / F5 / Ctrl+S / Cmd+S (in game) | Quick Save state to current slot (at any time in game) |
 | L / F9 / Ctrl+Shift+S / Cmd+Shift+S | Load last saved state (at any time in game) |
@@ -230,7 +231,7 @@ Desktop & gameplay shortcuts (Windows `Ctrl` and macOS `Cmd` / Menu Bar):
 | Ctrl+, / Cmd+, | Open Settings |
 | Ctrl+Q / Cmd+Q | Quit application (auto-saves SRAM) |
 | F1 | Toggle CRT filter |
-| Shift+F1 | Cycle TV cabinet theme (6 late-80s / early-90s procedural cabinets) |
+| Shift+F1 | Cycle TV cabinet theme (6 late-80s / early-90s photorealistic cabinets) |
 | F10 | Cycle performance overlay |
 | F11 / Alt+Enter / Ctrl+Cmd+F | Toggle fullscreen |
 | F12 | Toggle help overlay (press `Esc`, `Enter`, `F12`, P1 `B`/`J`, or click to close) |

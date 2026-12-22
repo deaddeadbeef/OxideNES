@@ -1254,12 +1254,12 @@ fn dumb_kid_six_year_old_intuitive_navigation_and_tv_buttons_suite() {
             "--frames",
             "30",
             "--input-script",
-            "wait:1; tap:menu:select; tap:menu:select; tap:menu:a; wait:2; tap:menu:select; tap:menu:select; tap:menu:a; wait:4; tap:menu:quicksave; wait:1; tap:menu:pwr; wait:2",
+            "wait:1; tap:menu:select; tap:menu:select; tap:menu:a; wait:2; tap:menu:select; tap:menu:select; tap:menu:a; wait:4; tap:menu:quicksave; wait:1; tap:menu:eject; wait:2",
             "--report-json",
         ])
         .arg(&r_create_save)
         .output()
-        .expect("create save and PWR eject");
+        .expect("create save and eject");
     assert!(out_c1.status.success());
     let rep_c1: HeadlessRunReport =
         serde_json::from_str(&fs::read_to_string(&r_create_save).unwrap()).unwrap();
@@ -1384,8 +1384,8 @@ fn dumb_kid_six_year_old_intuitive_navigation_and_tv_buttons_suite() {
         serde_json::from_str(&fs::read_to_string(&r_av_toggle).unwrap()).unwrap();
     assert_eq!(rep_f1.final_ui_state, "game");
 
-    // F2. Physical TV PWR on Home enters CRT Standby (dark screen + ruby-red LED at 529,824),
-    //     and pressing A wakes back to Home (green LED restored, does not accidentally launch game)
+    // F2. Physical TV PWR on Home enters CRT Standby (smoked glass + 3D upper-left softbox + ruby-red LED),
+    //     and non-Power inputs (menu:a / A) do NOT wake the TV.
     write_test_config(&cfg_path, Some(&roms_dir));
     let standby_png = root.join("tv_standby.png");
     let r_standby = root.join("tv_standby.json");
@@ -1397,9 +1397,9 @@ fn dumb_kid_six_year_old_intuitive_navigation_and_tv_buttons_suite() {
         .arg(&cfg_path)
         .args([
             "--frames",
-            "20",
+            "24",
             "--input-script",
-            "wait:2; tap:menu:pwr",
+            "wait:2; tap:menu:pwr; wait:17; tap:menu:a; tap:a",
             "--render-mode",
             "cabinet",
             "--screenshot",
@@ -1412,11 +1412,20 @@ fn dumb_kid_six_year_old_intuitive_navigation_and_tv_buttons_suite() {
     assert!(out_f2.status.success());
     let (sw, sh, spx) = decode_png_rgb(&fs::read(&standby_png).unwrap()).unwrap();
     assert_eq!((sw, sh), (1092, 880));
+    let rgb_sum = |px: u32| ((px >> 16) & 0xFF) + ((px >> 8) & 0xFF) + (px & 0xFF);
     let center_px = spx[440 * 1092 + 546];
-    let center_sum = ((center_px >> 16) & 0xFF) + ((center_px >> 8) & 0xFF) + (center_px & 0xFF);
+    let center_sum = rgb_sum(center_px);
     assert!(
-        center_sum < 40,
-        "expected dark CRT center after collapse in standby, got 0x{center_px:06X}"
+        (45..=125).contains(&center_sum),
+        "expected smoked dark-charcoal CRT center after collapse in standby, got 0x{center_px:06X} (sum={center_sum})"
+    );
+    let ul_crown_px = spx[84 * 1092 + 360];
+    let ul_crown_sum = rgb_sum(ul_crown_px);
+    let ul_mid_px = spx[175 * 1092 + 280];
+    let ul_mid_sum = rgb_sum(ul_mid_px);
+    assert!(
+        ul_crown_sum > center_sum + 75 && ul_mid_sum > center_sum + 30,
+        "expected 3D upper-left softbox reflection in standby (crown=0x{ul_crown_px:06X}/{ul_crown_sum}, mid=0x{ul_mid_px:06X}/{ul_mid_sum}, center=0x{center_px:06X}/{center_sum})"
     );
     let (led_x, led_y) =
         oxidenes::tv_cabinet::tv_cabinet_layout(oxidenes::config::TvCabinetTheme::CharcoalXbr1990)
@@ -1429,9 +1438,10 @@ fn dumb_kid_six_year_old_intuitive_navigation_and_tv_buttons_suite() {
     );
     assert!(
         lr > lg + 80 && lr > lb + 80,
-        "expected ruby-red standby LED at ({led_x},{led_y}), got 0x{red_led:06X}"
+        "expected ruby-red standby LED at ({led_x},{led_y}) even after pressing A, got 0x{red_led:06X}"
     );
 
+    // F3. Pressing TV PWR a second time wakes back to Home (green LED restored)
     write_test_config(&cfg_path, Some(&roms_dir));
     let wake_png = root.join("tv_wake.png");
     let r_wake = root.join("tv_wake.json");
@@ -1443,9 +1453,9 @@ fn dumb_kid_six_year_old_intuitive_navigation_and_tv_buttons_suite() {
         .arg(&cfg_path)
         .args([
             "--frames",
-            "26",
+            "30",
             "--input-script",
-            "wait:2; tap:menu:pwr; wait:14; tap:menu:a; wait:3",
+            "wait:2; tap:menu:pwr; wait:17; tap:menu:pwr; wait:6",
             "--render-mode",
             "cabinet",
             "--screenshot",
@@ -1460,7 +1470,7 @@ fn dumb_kid_six_year_old_intuitive_navigation_and_tv_buttons_suite() {
         serde_json::from_str(&fs::read_to_string(&r_wake).unwrap()).unwrap();
     assert_eq!(
         rep_f3.final_ui_state, "menu:home",
-        "waking from standby with A must consume wake press and keep Home open"
+        "second PWR press must wake back to Home"
     );
     let (_, _, wpx) = decode_png_rgb(&fs::read(&wake_png).unwrap()).unwrap();
     let green_led = wpx[led_y * 1092 + led_x];
@@ -1472,6 +1482,73 @@ fn dumb_kid_six_year_old_intuitive_navigation_and_tv_buttons_suite() {
     assert!(
         wg > wr + 60,
         "expected green power LED restored on wake at ({led_x},{led_y}), got 0x{green_led:06X}"
+    );
+
+    // F4. Physical TV PWR mid-game enters standby without ejecting, and second PWR resumes game
+    let game_standby_png = root.join("game_standby.png");
+    let r_game_standby = root.join("game_standby.json");
+    let out_f4a = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .env("OXIDENES_LIBRARY_DIR", &vault)
+        .env("OXIDENES_DISCOVERY_ROOTS", &empty_roots)
+        .args(["--headless", "--test-game", "--config"])
+        .arg(&cfg_path)
+        .args([
+            "--frames",
+            "26",
+            "--input-script",
+            "wait:4; tap:menu:pwr; wait:17; tap:a",
+            "--render-mode",
+            "cabinet",
+            "--screenshot",
+        ])
+        .arg(&game_standby_png)
+        .arg("--report-json")
+        .arg(&r_game_standby)
+        .output()
+        .expect("run mid-game TV PWR standby test");
+    assert!(out_f4a.status.success());
+    let rep_f4a: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&r_game_standby).unwrap()).unwrap();
+    assert_eq!(rep_f4a.final_ui_state, "game");
+    let (_, _, gspx) = decode_png_rgb(&fs::read(&game_standby_png).unwrap()).unwrap();
+    let g_red = gspx[led_y * 1092 + led_x];
+    assert!(
+        ((g_red >> 16) & 0xFF) > ((g_red >> 8) & 0xFF) + 80,
+        "expected ruby-red standby LED mid-game at ({led_x},{led_y}), got 0x{g_red:06X}"
+    );
+
+    let game_resume_png = root.join("game_resume.png");
+    let r_game_resume = root.join("game_resume.json");
+    let out_f4b = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .env("OXIDENES_LIBRARY_DIR", &vault)
+        .env("OXIDENES_DISCOVERY_ROOTS", &empty_roots)
+        .args(["--headless", "--test-game", "--config"])
+        .arg(&cfg_path)
+        .args([
+            "--frames",
+            "32",
+            "--input-script",
+            "wait:4; tap:menu:pwr; wait:17; tap:menu:pwr; wait:6",
+            "--render-mode",
+            "cabinet",
+            "--screenshot",
+        ])
+        .arg(&game_resume_png)
+        .arg("--report-json")
+        .arg(&r_game_resume)
+        .output()
+        .expect("run mid-game TV PWR resume test");
+    assert!(out_f4b.status.success());
+    let rep_f4b: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&r_game_resume).unwrap()).unwrap();
+    assert_eq!(rep_f4b.final_ui_state, "game");
+    let (_, _, grpx) = decode_png_rgb(&fs::read(&game_resume_png).unwrap()).unwrap();
+    let g_green = grpx[led_y * 1092 + led_x];
+    assert!(
+        ((g_green >> 8) & 0xFF) > ((g_green >> 16) & 0xFF) + 60,
+        "expected green power LED restored on mid-game wake at ({led_x},{led_y}), got 0x{g_green:06X}"
     );
 
     let _ = fs::remove_dir_all(root);

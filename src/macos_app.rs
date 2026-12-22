@@ -23,6 +23,7 @@ pub enum DesktopMenuAction {
     QuickSaveState = 15,
     QuickLoadLastState = 16,
     PlayOxide3d = 17,
+    ToggleTvPower = 18,
 }
 
 impl DesktopMenuAction {
@@ -45,6 +46,7 @@ impl DesktopMenuAction {
             15 => Some(Self::QuickSaveState),
             16 => Some(Self::QuickLoadLastState),
             17 => Some(Self::PlayOxide3d),
+            18 => Some(Self::ToggleTvPower),
             _ => None,
         }
     }
@@ -508,6 +510,10 @@ mod tests {
         assert_eq!(
             DesktopMenuAction::from_tag(17),
             Some(DesktopMenuAction::PlayOxide3d)
+        );
+        assert_eq!(
+            DesktopMenuAction::from_tag(18),
+            Some(DesktopMenuAction::ToggleTvPower)
         );
         assert_eq!(DesktopMenuAction::from_tag(999), None);
 
