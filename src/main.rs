@@ -11667,7 +11667,7 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
         config.apply_cli_filter_override(preset);
     }
     if opts.no_crt {
-        config.crt_enabled = false;
+        config.apply_cli_filter_override(VideoFilterPreset::RawPixels);
     }
     if let Some(theme) = opts.tv_theme {
         config.apply_cli_tv_theme_override(theme);
@@ -12576,7 +12576,7 @@ fn main() {
         config.apply_cli_filter_override(preset);
     }
     if cli_opts.no_crt {
-        config.crt_enabled = false;
+        config.apply_cli_filter_override(VideoFilterPreset::RawPixels);
     }
     if let Some(theme) = cli_opts.tv_theme {
         config.apply_cli_tv_theme_override(theme);
@@ -13001,7 +13001,11 @@ fn main() {
         if config_save_debounce > 0 {
             config_save_debounce -= 1;
             if config_save_debounce == 0 {
-                save_config(&config);
+                persist_config_target(
+                    &config,
+                    cli_opts.config_path.as_deref().map(Path::new),
+                    cli_opts.config_path.is_none(),
+                );
             }
         }
 
@@ -13044,7 +13048,8 @@ fn main() {
             push_unique_action(DesktopMenuAction::ToggleTvPower);
         }
 
-        if !mod_held
+        if !tv_standby.active
+            && !mod_held
             && !alt_held
             && shift_held
             && !in_game_text_entry
@@ -13066,11 +13071,10 @@ fn main() {
                 actual_sample_rate,
                 audio_volume as f32 / 100.0,
             );
-            if !tv_standby.active {
-                overlay_message = Some(format!("TV: {}", config.tv_cabinet_theme.full_label()));
-                overlay_timer = 90;
-            }
-        } else if !mod_held
+            overlay_message = Some(format!("TV: {}", config.tv_cabinet_theme.full_label()));
+            overlay_timer = 90;
+        } else if !tv_standby.active
+            && !mod_held
             && !alt_held
             && !shift_held
             && !in_game_text_entry
@@ -13093,13 +13097,11 @@ fn main() {
                 actual_sample_rate,
                 audio_volume as f32 / 100.0,
             );
-            if !tv_standby.active {
-                osd_type = OsdType::FilterPreset(next_preset);
-                osd_value = 0;
-                osd_timer = 120;
-                overlay_message = Some(next_preset.toast_label().to_string());
-                overlay_timer = 90;
-            }
+            osd_type = OsdType::FilterPreset(next_preset);
+            osd_value = 0;
+            osd_timer = 120;
+            overlay_message = Some(next_preset.toast_label().to_string());
+            overlay_timer = 90;
         }
 
         if mod_held && !alt_held && !in_game_text_entry {

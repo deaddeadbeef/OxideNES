@@ -2004,7 +2004,7 @@ pub fn synthesize_analog_ntsc_512x240(
                 let yn = (cm1 + c0 + cp1) / 3;
                 y_notch[hx] = yn;
 
-                let mut yd = if !is_rf {
+                let mut yd = if !is_rf && row_y > 0 && row_y < 239 {
                     let dp = (y_in_prev[hx] - y_in_row[hx]).abs();
                     let dn = (y_in_next[hx] - y_in_row[hx]).abs();
                     if dp < 22_528 && dn < 22_528 {
@@ -3307,6 +3307,34 @@ mod tests {
             ch_diff(center_comp, sky) <= 18,
             "Composite flat sky drifted too far: {center_comp:#08x} vs {sky:#08x}"
         );
+
+        // Outer rows 0 and 239 fall back to 1D notch so duplicated boundary rows never leak carrier into luma.
+        let red_frame = vec![0x00FF_0000u32; 256 * 240];
+        let mut red_p0 = Vec::new();
+        let mut red_p1 = Vec::new();
+        synthesize_analog_ntsc_512x240(
+            &red_frame,
+            &mut red_p0,
+            CrtSignalMode::NtscComposite,
+            0,
+            false,
+        );
+        synthesize_analog_ntsc_512x240(
+            &red_frame,
+            &mut red_p1,
+            CrtSignalMode::NtscComposite,
+            1,
+            false,
+        );
+        for row in [0usize, 239usize] {
+            let p0 = red_p0[row * ANALOG_W + 256];
+            let p1 = red_p1[row * ANALOG_W + 256];
+            let mid = red_p0[120 * ANALOG_W + 256];
+            assert!(
+                ch_diff(p0, mid) <= 2 && ch_diff(p1, mid) <= 2,
+                "boundary row {row} leaked carrier: p0={p0:#08x}, p1={p1:#08x}, mid={mid:#08x}"
+            );
+        }
 
         // Checkerboard / high-contrast vertical stripes produce distinct cross-color in Composite/RF.
         let mut stripes = vec![0u32; 256 * 240];
