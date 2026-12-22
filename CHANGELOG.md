@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.3.66] - 2026-12-21
+
+### Added
+- **Six Procedural 80s/90s TV Cabinets**: Added six live-switchable photorealistic TV cabinets (`1a` 1990 Charcoal XBR default, `1b` 1991 Titanium Hi-Fi, `2a` 1987 Walnut Silver, `2b` 1988 Rosewood Brass, `3a` 1991 Stereo91 Wings, and `3b` 1992 Anthracite Visor) in [src/tv_cabinet.rs](src/tv_cabinet.rs) with sculpted interactive front-panel controls, themed standby LED restore, and live switching via MetaOS Settings, Pause menu, `Shift+F1`, and `--tv-theme <THEME>`.
+
+### Changed
+- **Fresnel CRT Bezel Reflections & Unified Retro Fonts**: Boosted 32-zone Fresnel CRT-to-bezel inner-funnel reflections with universal phosphor aura across bright and dark scenes, unified front-panel labels to `12px` supersampled Eurostile silkscreen/etching, and upgraded all in-game HUD/OSD overlays to a `16px` (`2x`) phosphor-outlined retro CRT font clipped cleanly inside the curved glass tube.
+
+### Fixed
+- **Config Target & CLI Override Isolation**: Kept `--tv-theme` overrides in memory so unrelated config saves preserve the user's saved theme, routed all Pause menu config writes through `persist_config_target` to honor `--config <FILE>`, and eliminated 2x HUD overlap when rewind, performance overlay, and achievement toasts appear together.
+
 ## [0.3.65] - 2026-12-21
 
 ### Added
