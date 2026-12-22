@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.3.68] - 2026-12-22
+
+### Added
+- **Photorealistic 3D CRT Glass Reflection & Smoked Standby Tube**: Replaced 1D glare bands with a precomputed 3D convex CRT reflection LUT (`build_glare_table`) modeling an overhead-left curved studio softbox, subtle diffuser crossbars, ~12mm thick-glass inner parallax reflection, grazing Schlick Fresnel meniscus rim sheen, gasket contact occlusion, and smoked aluminized phosphor faceplate (`standby_phosphor_bed`) with 3-stage analog electron-beam collapse and warm-up ramp.
+- **Dedicated TV Power Controls & Tactile Switch Audio**: Unified TV Power across MetaOS, Gameplay, Pause, Quick Overlay, and Standby so power is toggled exclusively via mouse click on the front-panel `POWER` button, `Ctrl+Alt+P` (`Cmd+Option+P` and **Emulation > TV Power (Standby)** on macOS), or headless `tap:menu:pwr`, paired with immediate game-audio flush and synthesized push-switch / flyback / degauss audio.
+
+### Changed
+- **Quadratic Phosphor Glare Masking & Global Cabinet Cycling**: Updated `composite_screen_with_glass` and `glass_inner_loop` with bit-identical quadratic phosphor masking (`MENU_GLASS_INTENSITY_CAP = 52`, unthrottled standby glass) so bright sprites and 16px retro fonts stay crisp while dark scenes show curved glass depth, and hoisted `Shift+F1` cabinet cycling to work across MetaOS, Gameplay, and Standby.
+
 ## [0.3.67] - 2026-12-21
 
 ### Added
