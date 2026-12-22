@@ -1,4 +1,4 @@
-use crate::rendering::CrtConfig;
+use crate::rendering::{CrtConfig, CrtSignalMode};
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
@@ -127,6 +127,92 @@ pub struct InputBindings {
     pub controller_p2: ControllerBindings,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoFilterPreset {
+    NtscComposite,
+    RfChannel3,
+    SVideo,
+    RgbPvm,
+    RawPixels,
+}
+
+impl VideoFilterPreset {
+    pub const ALL: [VideoFilterPreset; 5] = [
+        Self::NtscComposite,
+        Self::RfChannel3,
+        Self::SVideo,
+        Self::RgbPvm,
+        Self::RawPixels,
+    ];
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&p| p == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let idx = Self::ALL.iter().position(|&p| p == self).unwrap_or(0);
+        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+
+    pub fn parse_cli(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "composite" | "ntsc" | "ntsc-composite" | "ntsc_composite" | "av" => {
+                Some(Self::NtscComposite)
+            }
+            "rf" | "ch3" | "ch03" | "rf-ch3" | "rf_ch3" | "rf-channel-3" | "rf_channel_3" => {
+                Some(Self::RfChannel3)
+            }
+            "svideo" | "s-video" | "s_video" | "yc" => Some(Self::SVideo),
+            "rgb" | "pvm" | "rgb-pvm" | "rgb_pvm" | "studio" => Some(Self::RgbPvm),
+            "off" | "raw" | "none" | "pixels" | "raw-pixels" | "raw_pixels" => {
+                Some(Self::RawPixels)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn settings_menu_label(self) -> &'static str {
+        match self {
+            Self::NtscComposite => "FILTER: <AV COMPOSITE>",
+            Self::RfChannel3 => "FILTER: <RF CH.03 87>",
+            Self::SVideo => "FILTER: <S-VIDEO Y/C>",
+            Self::RgbPvm => "FILTER: <RGB STUDIO>",
+            Self::RawPixels => "FILTER: <RAW PIXELS>",
+        }
+    }
+
+    pub fn pause_label(self) -> &'static str {
+        match self {
+            Self::NtscComposite => "CRT: <AV COMP>",
+            Self::RfChannel3 => "CRT: <RF CH03>",
+            Self::SVideo => "CRT: <S-VIDEO>",
+            Self::RgbPvm => "CRT: <RGB PVM>",
+            Self::RawPixels => "CRT: <  OFF  >",
+        }
+    }
+
+    pub fn toast_label(self) -> &'static str {
+        match self {
+            Self::NtscComposite => "FILTER: NTSC COMPOSITE",
+            Self::RfChannel3 => "FILTER: RF CH.03 (87 TV)",
+            Self::SVideo => "FILTER: S-VIDEO CRT",
+            Self::RgbPvm => "FILTER: RGB STUDIO PVM",
+            Self::RawPixels => "FILTER: RAW PIXELS (OFF)",
+        }
+    }
+
+    pub fn osd_lines(self) -> (&'static str, &'static str) {
+        match self {
+            Self::NtscComposite => ("VIDEO 1", "AV COMP"),
+            Self::RfChannel3 => ("CH 03", "RF ANT"),
+            Self::SVideo => ("VIDEO 2", "S-VIDEO"),
+            Self::RgbPvm => ("RGB IN", "PVM 240P"),
+            Self::RawPixels => ("DIRECT", "CRT OFF"),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TvCabinetTheme {
@@ -252,12 +338,19 @@ pub struct EmulatorConfig {
     #[serde(default)]
     pub controller_ab_default_applied: bool,
     #[serde(default)]
+    pub analog_crt_default_applied: bool,
+    #[serde(default)]
     pub tv_cabinet_theme: TvCabinetTheme,
     /// When `--tv-theme` overrides the cabinet in memory, stores the persisted
     /// theme so unrelated saves never overwrite disk until the user explicitly
     /// changes the theme in UI.
     #[serde(skip)]
     pub unsaved_tv_theme_persisted: Option<TvCabinetTheme>,
+    /// When `--filter` overrides the video filter in memory, stores the persisted
+    /// `(crt_enabled, signal_mode)` so unrelated saves never overwrite disk until
+    /// the user explicitly changes the filter or signal mode in UI.
+    #[serde(skip)]
+    pub unsaved_filter_persisted: Option<(bool, CrtSignalMode)>,
 }
 
 impl EmulatorConfig {
@@ -271,6 +364,61 @@ impl EmulatorConfig {
     pub fn set_tv_cabinet_theme_persisted(&mut self, theme: TvCabinetTheme) {
         self.tv_cabinet_theme = theme;
         self.unsaved_tv_theme_persisted = None;
+    }
+
+    pub fn video_filter_preset(&self) -> VideoFilterPreset {
+        if !self.crt_enabled {
+            VideoFilterPreset::RawPixels
+        } else {
+            match self.crt_config.signal_mode {
+                CrtSignalMode::NtscComposite => VideoFilterPreset::NtscComposite,
+                CrtSignalMode::RfChannel3 => VideoFilterPreset::RfChannel3,
+                CrtSignalMode::SVideo => VideoFilterPreset::SVideo,
+                CrtSignalMode::RgbPvm => VideoFilterPreset::RgbPvm,
+            }
+        }
+    }
+
+    fn apply_video_filter_fields(&mut self, preset: VideoFilterPreset) {
+        match preset {
+            VideoFilterPreset::NtscComposite => {
+                self.crt_enabled = true;
+                self.crt_config.signal_mode = CrtSignalMode::NtscComposite;
+            }
+            VideoFilterPreset::RfChannel3 => {
+                self.crt_enabled = true;
+                self.crt_config.signal_mode = CrtSignalMode::RfChannel3;
+            }
+            VideoFilterPreset::SVideo => {
+                self.crt_enabled = true;
+                self.crt_config.signal_mode = CrtSignalMode::SVideo;
+            }
+            VideoFilterPreset::RgbPvm => {
+                self.crt_enabled = true;
+                self.crt_config.signal_mode = CrtSignalMode::RgbPvm;
+            }
+            VideoFilterPreset::RawPixels => {
+                self.crt_enabled = false;
+            }
+        }
+    }
+
+    pub fn apply_cli_filter_override(&mut self, preset: VideoFilterPreset) {
+        if self.unsaved_filter_persisted.is_none() {
+            self.unsaved_filter_persisted = Some((self.crt_enabled, self.crt_config.signal_mode));
+        }
+        self.apply_video_filter_fields(preset);
+    }
+
+    pub fn set_video_filter_preset_persisted(&mut self, preset: VideoFilterPreset) {
+        self.apply_video_filter_fields(preset);
+        self.unsaved_filter_persisted = None;
+    }
+
+    pub fn set_signal_mode_persisted(&mut self, mode: CrtSignalMode) {
+        self.crt_enabled = true;
+        self.crt_config.signal_mode = mode;
+        self.unsaved_filter_persisted = None;
     }
 }
 
@@ -357,8 +505,10 @@ impl Default for EmulatorConfig {
             watch_directories: Vec::new(),
             tv_curved_default_applied: true,
             controller_ab_default_applied: true,
+            analog_crt_default_applied: true,
             tv_cabinet_theme: TvCabinetTheme::default(),
             unsaved_tv_theme_persisted: None,
+            unsaved_filter_persisted: None,
         }
     }
 }
@@ -466,6 +616,18 @@ fn migrate_config(mut cfg: EmulatorConfig) -> (EmulatorConfig, bool) {
         migrated = true;
     }
 
+    if !cfg.analog_crt_default_applied {
+        cfg.crt_config.signal_mode = CrtSignalMode::NtscComposite;
+        if cfg.crt_config.scanline_intensity == 40 {
+            cfg.crt_config.scanline_intensity = 55;
+        }
+        if cfg.crt_config.mask_intensity == 50 {
+            cfg.crt_config.mask_intensity = 65;
+        }
+        cfg.analog_crt_default_applied = true;
+        migrated = true;
+    }
+
     (cfg, migrated)
 }
 
@@ -478,16 +640,23 @@ pub fn save_config_to_path(cfg: &EmulatorConfig, path: &Path) {
         let _ = fs::create_dir_all(dir);
     }
     let persisted_copy;
-    let to_write = if let Some(persisted) = cfg.unsaved_tv_theme_persisted {
-        persisted_copy = EmulatorConfig {
-            tv_cabinet_theme: persisted,
-            unsaved_tv_theme_persisted: None,
-            ..cfg.clone()
+    let to_write =
+        if cfg.unsaved_tv_theme_persisted.is_some() || cfg.unsaved_filter_persisted.is_some() {
+            let mut copy = cfg.clone();
+            if let Some(persisted) = cfg.unsaved_tv_theme_persisted {
+                copy.tv_cabinet_theme = persisted;
+                copy.unsaved_tv_theme_persisted = None;
+            }
+            if let Some((crt_enabled, signal_mode)) = cfg.unsaved_filter_persisted {
+                copy.crt_enabled = crt_enabled;
+                copy.crt_config.signal_mode = signal_mode;
+                copy.unsaved_filter_persisted = None;
+            }
+            persisted_copy = copy;
+            &persisted_copy
+        } else {
+            cfg
         };
-        &persisted_copy
-    } else {
-        cfg
-    };
     if let Ok(data) = serde_json::to_string_pretty(to_write) {
         let _ = fs::write(path, data);
     }
@@ -992,6 +1161,128 @@ mod tests {
         assert_eq!(
             after_explicit.tv_cabinet_theme,
             TvCabinetTheme::RosewoodBrass1988
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn video_filter_preset_cycles_parses_and_migrates_once() {
+        let mut p = VideoFilterPreset::NtscComposite;
+        for expected in VideoFilterPreset::ALL {
+            assert_eq!(p, expected);
+            assert_eq!(expected.pause_label().len(), 14);
+            assert_eq!(expected.pause_label().as_bytes()[5], b'<');
+            assert_eq!(expected.pause_label().as_bytes()[13], b'>');
+            assert!(expected.settings_menu_label().len() <= 22);
+            p = p.next();
+        }
+        assert_eq!(p, VideoFilterPreset::NtscComposite);
+        for expected in VideoFilterPreset::ALL.into_iter().rev() {
+            p = p.prev();
+            assert_eq!(p, expected);
+        }
+
+        for (raw, expected) in [
+            ("composite", VideoFilterPreset::NtscComposite),
+            ("ntsc", VideoFilterPreset::NtscComposite),
+            ("av", VideoFilterPreset::NtscComposite),
+            ("rf", VideoFilterPreset::RfChannel3),
+            ("ch03", VideoFilterPreset::RfChannel3),
+            ("rf-channel-3", VideoFilterPreset::RfChannel3),
+            ("svideo", VideoFilterPreset::SVideo),
+            ("s-video", VideoFilterPreset::SVideo),
+            ("rgb", VideoFilterPreset::RgbPvm),
+            ("pvm", VideoFilterPreset::RgbPvm),
+            ("off", VideoFilterPreset::RawPixels),
+            ("raw", VideoFilterPreset::RawPixels),
+        ] {
+            assert_eq!(
+                VideoFilterPreset::parse_cli(raw),
+                Some(expected),
+                "raw={raw}"
+            );
+        }
+        assert_eq!(VideoFilterPreset::parse_cli("unknown"), None);
+
+        let path = temp_config_path("analog_crt_migration");
+        let dir = path.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&dir).unwrap();
+        let legacy_json = r#"{
+            "recent_games": [],
+            "crt_enabled": true,
+            "barrel_distortion": true,
+            "audio_volume": 100,
+            "config_version": 3,
+            "tv_curved_default_applied": true,
+            "auto_discover_default_applied": true,
+            "controller_ab_default_applied": true,
+            "crt_config": {
+                "scanline_intensity": 40,
+                "phosphor_warmth": 30,
+                "vignette_strength": 20,
+                "blur_amount": 0,
+                "curvature_strength": 28,
+                "mask_mode": "SlotMask",
+                "mask_intensity": 50,
+                "brightness": 0,
+                "contrast": 0,
+                "glow_intensity": 45
+            }
+        }"#;
+        fs::write(&path, legacy_json).unwrap();
+
+        let mut migrated = load_config_from_path(&path);
+        assert!(migrated.analog_crt_default_applied);
+        assert_eq!(
+            migrated.crt_config.signal_mode,
+            CrtSignalMode::NtscComposite
+        );
+        assert_eq!(migrated.crt_config.scanline_intensity, 55);
+        assert_eq!(migrated.crt_config.mask_intensity, 65);
+
+        // User switching manually to RgbPvm stays persisted across reloads.
+        migrated.set_video_filter_preset_persisted(VideoFilterPreset::RgbPvm);
+        migrated.crt_config.scanline_intensity = 40;
+        save_config_to_path(&migrated, &path);
+
+        let reloaded = load_config_from_path(&path);
+        assert_eq!(reloaded.video_filter_preset(), VideoFilterPreset::RgbPvm);
+        assert_eq!(reloaded.crt_config.scanline_intensity, 40);
+        assert!(reloaded.analog_crt_default_applied);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cli_filter_override_preserves_persisted_filter_until_changed() {
+        let path = temp_config_path("cli_filter_override");
+        let dir = path.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = EmulatorConfig::default();
+        cfg.set_video_filter_preset_persisted(VideoFilterPreset::SVideo);
+        save_config_to_path(&cfg, &path);
+
+        cfg.apply_cli_filter_override(VideoFilterPreset::RfChannel3);
+        assert_eq!(cfg.video_filter_preset(), VideoFilterPreset::RfChannel3);
+        cfg.audio_volume = 55;
+        save_config_to_path(&cfg, &path);
+
+        let after_unrelated = load_config_from_path(&path);
+        assert_eq!(after_unrelated.audio_volume, 55);
+        assert_eq!(
+            after_unrelated.video_filter_preset(),
+            VideoFilterPreset::SVideo,
+            "unrelated save must preserve persisted video filter"
+        );
+
+        cfg.set_signal_mode_persisted(CrtSignalMode::RgbPvm);
+        save_config_to_path(&cfg, &path);
+        let after_explicit = load_config_from_path(&path);
+        assert_eq!(
+            after_explicit.video_filter_preset(),
+            VideoFilterPreset::RgbPvm
         );
 
         let _ = fs::remove_dir_all(dir);
