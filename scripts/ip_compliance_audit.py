@@ -93,6 +93,15 @@ ALLOWED_TRACKED_SCREENSHOTS = {
     "docs/screenshots/04_90s_tv_osd.png",
 }
 
+ALLOWED_TRACKED_CABINET_ASSETS = {
+    "assets/tv_cabinets/1a_charcoal_xbr.png",
+    "assets/tv_cabinets/1b_titanium_hifi.png",
+    "assets/tv_cabinets/2a_walnut_silver.png",
+    "assets/tv_cabinets/2b_rosewood_brass.png",
+    "assets/tv_cabinets/3a_stereo91_wings.png",
+    "assets/tv_cabinets/3b_anthracite_visor.png",
+}
+
 
 class AuditFailure(Exception):
     pass
@@ -124,6 +133,24 @@ def check_suffixes(paths: list[Path]) -> None:
                 fail(f"unable to inspect allowlisted screenshot {rel}: {exc}")
             if header != b"\x89PNG\r\n\x1a\n":
                 fail(f"allowlisted screenshot is not a valid PNG: {rel}")
+            continue
+        if rel in ALLOWED_TRACKED_CABINET_ASSETS:
+            full = REPO_ROOT / path
+            try:
+                data = full.read_bytes()[:29]
+            except OSError as exc:
+                fail(f"unable to inspect allowlisted cabinet asset {rel}: {exc}")
+            if len(data) < 29 or data[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR":
+                fail(f"allowlisted cabinet asset is not a valid PNG with IHDR: {rel}")
+            width = int.from_bytes(data[16:20], "big")
+            height = int.from_bytes(data[20:24], "big")
+            bit_depth = data[24]
+            color_type = data[25]
+            if (width, height, bit_depth, color_type) != (1092, 880, 8, 2) or data[26:29] != b"\x00\x00\x00":
+                fail(
+                    f"allowlisted cabinet asset {rel} must be non-interlaced 1092x880 8-bit RGB PNG, "
+                    f"got {width}x{height} bit_depth={bit_depth} color_type={color_type} cfi={data[26:29]!r}"
+                )
             continue
         if path.suffix.lower() in FORBIDDEN_TRACKED_SUFFIXES:
             offenders.append(rel)
