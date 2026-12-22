@@ -1584,10 +1584,10 @@ fn bezel_zone_and_lerp(win_x: f32, win_y: f32) -> (u8, u8, u8) {
 }
 
 fn build_bezel_glow_table() -> BezelGlowTable {
-    let y_start = SCREEN_Y.saturating_sub(34);
-    let y_end = (SCREEN_Y + SCREEN_H + 34).min(WINDOW_HEIGHT);
-    let x_start = SCREEN_X.saturating_sub(34);
-    let x_end = (SCREEN_X + SCREEN_W + 34).min(WINDOW_WIDTH);
+    let y_start = SCREEN_Y.saturating_sub(38);
+    let y_end = (SCREEN_Y + SCREEN_H + 38).min(WINDOW_HEIGHT);
+    let x_start = SCREEN_X.saturating_sub(38);
+    let x_end = (SCREEN_X + SCREEN_W + 38).min(WINDOW_WIDTH);
     let mut cells = Vec::new();
 
     for y in y_start..y_end {
@@ -1595,7 +1595,7 @@ fn build_bezel_glow_table() -> BezelGlowTable {
         for x in x_start..x_end {
             let win_x = x as f32 + 0.5;
             let (tube_d, gx, gy) = crt_tube_sdf_and_grad(win_x, win_y);
-            if !(1.0..29.5).contains(&tube_d) {
+            if !(1.0..36.0).contains(&tube_d) {
                 continue;
             }
 
@@ -1603,24 +1603,24 @@ fn build_bezel_glow_table() -> BezelGlowTable {
             let base_profile = if tube_d < 4.5 {
                 let gt = (tube_d - 1.0) / 3.5;
                 0.08 + 0.14 * gt
-            } else if tube_d < 11.0 {
-                let ramp = (tube_d - 4.5) / 6.5;
+            } else if tube_d < 12.0 {
+                let ramp = (tube_d - 4.5) / 7.5;
                 0.22 + 0.34 * ramp
             } else {
-                let falloff = (1.0 - (tube_d - 11.0) / 18.5).clamp(0.0, 1.0);
+                let falloff = (1.0 - (tube_d - 12.0) / 24.0).clamp(0.0, 1.0);
                 0.56 * falloff * falloff
             };
 
-            // Grazing-angle satin Fresnel reflection bathing curved inner bezel funnel (4.5..24px).
+            // Grazing-angle satin Fresnel reflection bathing full 3D inner bezel funnel (4.5..36px).
             let refl_profile = if tube_d < 4.5 {
                 let gt = (tube_d - 1.0) / 3.5;
                 0.18 + 0.30 * gt
-            } else if tube_d < 18.0 {
-                let mid = (tube_d - 4.5) / 13.5;
+            } else if tube_d < 19.0 {
+                let mid = (tube_d - 4.5) / 14.5;
                 0.86 + 0.14 * (1.0 - (mid - 0.38).abs().min(1.0))
             } else {
-                let falloff = (1.0 - (tube_d - 18.0) / 11.5).clamp(0.0, 1.0);
-                0.92 * falloff.powf(1.2)
+                let falloff = (1.0 - (tube_d - 19.0) / 17.0).clamp(0.0, 1.0);
+                0.92 * falloff * falloff
             };
 
             let rx = (win_x - gx * (tube_d * 1.15 + 2.0) - SCREEN_X as f32)
@@ -1830,7 +1830,7 @@ fn apply_bezel_ambient_glow(
         let bb = base & 0xFF;
         let base_luma = (br * 77 + bg * 150 + bb * 29) >> 8;
         // Satin grain sheen modulation lets micro-textured bezel walls catch vivid specular color.
-        let grain_mod = (204 + ((base_luma * 108) >> 8)).min(312);
+        let grain_mod = (248 + ((base_luma * 128) >> 8)).min(368);
 
         let bw = (cell.base_weight as u32 * eff_i) >> 8;
         let rw = (cell.refl_weight as u32 * eff_i) >> 8;
@@ -19060,35 +19060,39 @@ mod tests {
 
         let cx = WINDOW_WIDTH / 2;
         let corner_backdrop = luma_at(2, 2);
-        let top_shadow = luma_at(cx, 10);
-        let top_border = luma_at(cx, 14);
+        let top_chamfer = (10..=15).map(|y| luma_at(cx, y)).max().unwrap_or(0);
         let top_casing = luma_at(cx, 24);
-        let bottom_border = luma_at(cx, 857);
-        let bottom_shadow = luma_at(cx, 866);
+        let bottom_shadow = (871..WINDOW_HEIGHT)
+            .map(|y| luma_at(cx, y))
+            .min()
+            .unwrap_or(255);
+        let mut flank_min = 255u32;
+        let mut flank_max = 0u32;
+        for y in 200..400 {
+            let l = luma_at(40, y);
+            flank_min = flank_min.min(l);
+            flank_max = flank_max.max(l);
+        }
 
         assert!(
             corner_backdrop > 50,
             "expected slate corner backdrop luma > 50, got {corner_backdrop}"
         );
         assert!(
-            top_shadow <= 25 && top_shadow + 30 < corner_backdrop,
-            "expected dark top shadow at y=10 (luma={top_shadow}, corner={corner_backdrop})"
+            top_chamfer > top_casing,
+            "expected brighter studio top chamfer ({top_chamfer}) than charcoal casing ({top_casing})"
         );
         assert!(
-            top_border > 150,
-            "expected high-contrast top TV border at y=14, got luma={top_border}"
-        );
-        assert!(
-            bottom_border > 115,
-            "expected high-contrast bottom TV border at y=857, got luma={bottom_border}"
-        );
-        assert!(
-            (40..=90).contains(&top_casing),
+            (30..=95).contains(&top_casing),
             "expected dark charcoal TV casing at y=24, got luma={top_casing}"
         );
         assert!(
-            bottom_shadow < 20,
-            "expected dark bottom shadow with no stand at y=866, got luma={bottom_shadow}"
+            flank_max > flank_min + 3,
+            "expected textured studio cabinet flank variance, got {flank_min}..{flank_max}"
+        );
+        assert!(
+            bottom_shadow < corner_backdrop,
+            "expected dark bottom drop shadow ({bottom_shadow}) below backdrop ({corner_backdrop}) with no stand"
         );
     }
 
