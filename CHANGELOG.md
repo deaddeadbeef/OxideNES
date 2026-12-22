@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.3.67] - 2026-12-21
+
+### Added
+- **Embedded Photorealistic 3D Studio TV Cabinets**: Replaced ~2,200 lines of procedural 2D cabinet drawing in [src/tv_cabinet.rs](src/tv_cabinet.rs) with six direct photorealistic 3D studio renders (`1a` Charcoal XBR, `1b` Titanium Hi-Fi, `2a` Walnut Silver, `2b` Rosewood Brass, `3a` Stereo91 Wings, and `3b` Anthracite Visor) stored as lossless `1092x880` 8-bit RGB PNGs under `assets/tv_cabinets/` (`2.59 MB` total), baked deterministically via [scripts/bake_tv_cabinets.py](scripts/bake_tv_cabinets.py) and allowlisted with strict 29-byte `IHDR` validation in [scripts/ip_compliance_audit.py](scripts/ip_compliance_audit.py).
+
+### Changed
+- **Safe Pure-Rust PNG Decoder, 3D Control Overlays & Deeper Funnel Reflections**: Added zero-`unsafe` PNG decoding (`crc32fast` plus bounded `flate2::read::ZlibDecoder::take`) with `OnceLock` caching, rounded-corner 3D button hover/press shading, green-neutralized ruby standby LED dome, and expanded `36px` 32-zone Fresnel CRT reflections bathing the full depth of the 3D inner funnel walls.
+
 ## [0.3.66] - 2026-12-21
 
 ### Added
