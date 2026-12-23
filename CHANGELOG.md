@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.3.71] - 2026-12-23
+
+### Added
+- **Nostalgic CRT Signal Filters, Low-Pitch Masks, Tube Sliders & Ten Screen Presets**: Added five video signal and phosphor modes (`VHS VCR Deck`, `Arcade RGB`, `70s B&W TV`, `Green P1 CRT`, `Amber P3 CRT` with automatic monochrome mask and chromatic aberration suppression), two low-pitch phosphor masks (`Coarse 13" Slot`, `Arcade Delta-Dot`), three tube sliders (`Afterglow`, `RGB Fringe`, `Color`), and ten curated `CrtScreenPreset` recipes (`LivingRoom89` through `AmberMonitor85`, including `Trinitron90`) with `<CUSTOM>` detection, `Alt+F1` cycling, `--crt-preset` / `--screen-preset` CLI overrides, and headless `menu:preset`.
+
+### Changed
+- **512x240 Analog Shader Hoists & Afterglow / CLI Override Hardening**: Hoisted Q8 color saturation (`apply_saturation_in_place`) and horizontal 3-tap blur (`apply_blur_3tap_512_in_place`) onto the `512x240` analog buffer to keep all ten presets under the `16.67 ms` CRT stage budget, rendered dual headless screenshot targets once per frame so phosphor afterglow ticks once, reset afterglow on rewind, and preserved original on-disk filters under combined CLI preset and filter overrides.
+
 ## [0.3.70] - 2026-12-22
 
 ### Added
