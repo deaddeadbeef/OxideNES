@@ -1580,6 +1580,7 @@ struct GameUiState {
     current_save_slot: u8,
     last_saved_slot: Option<u8>,
     thumbnail_cache: [Option<Vec<u8>>; 5],
+    p2_keyboard_active: bool,
 }
 
 impl GameUiState {
@@ -1602,6 +1603,7 @@ impl GameUiState {
             current_save_slot: 1,
             last_saved_slot: None,
             thumbnail_cache: [None, None, None, None, None],
+            p2_keyboard_active: false,
         }
     }
 
@@ -1622,6 +1624,7 @@ impl GameUiState {
         self.game_left_column_blanked = false;
         self.last_saved_slot = None;
         self.thumbnail_cache = [None, None, None, None, None];
+        self.p2_keyboard_active = false;
     }
 
     fn sync_slots_for_loaded_rom(
@@ -1675,6 +1678,13 @@ impl GameUiState {
         } else {
             self.current_save_slot + 1
         };
+    }
+
+    fn is_rebinding_input(&self) -> bool {
+        matches!(
+            &self.submenu,
+            PauseSubMenu::Settings(PauseSettingsScreen::Input(s)) if s.waiting_for_input
+        )
     }
 
     fn input_context(&self) -> MenuInputContext {
@@ -9067,7 +9077,7 @@ fn slider_pct_from_nes_x(nx: usize) -> Option<u8> {
     if !(118..=182).contains(&nx) {
         return None;
     }
-    let raw = (((nx.saturating_sub(120)) * 100 + 30) / 60).min(100);
+    let raw = (((nx.saturating_sub(120)) * 100 + 27) / 54).min(100);
     Some(((raw + 2) / 5 * 5).min(100) as u8)
 }
 
@@ -9178,7 +9188,7 @@ fn apply_input_settings_mouse_interaction(
 ) {
     if state.waiting_for_input {
         if right_click || (left_click && (row != 7 + state.selected || !(3..29).contains(&col))) {
-            state.waiting_for_input = false;
+            mi.back = true;
         }
         return;
     }
@@ -12116,7 +12126,7 @@ fn render_pause_ui_to_fb(
             draw_text_8x8(fb, "BRT", 3, 23, MENU_GRAY);
             draw_text_8x8(fb, "SH+-/=", 10, 23, MENU_LIGHT_BLUE);
             draw_text_8x8(fb, "RESET", 17, 23, MENU_GRAY);
-            draw_text_8x8(fb, "F7/12", 24, 23, MENU_LIGHT_BLUE);
+            draw_text_8x8(fb, "F7x2", 24, 23, MENU_LIGHT_BLUE);
             draw_text_centered_8x8(fb, "2-BTN: TAP START+SEL=MENU", 24, MENU_GOLD);
             draw_text_centered_8x8(fb, "R-CLICK / ESC / OK: BACK", 26, MENU_DARK_GRAY);
         }
@@ -14139,7 +14149,6 @@ fn main() {
     } else {
         InputPromptMode::Keyboard
     };
-    let mut p2_keyboard_active = false;
     let mut mouse_scroll_accum: f32 = 0.0;
     let mut mouse_hud_wake_timer: u32 = 0;
     let mut last_mouse_frame_pos: Option<(usize, usize)> = None;
@@ -14431,10 +14440,12 @@ fn main() {
         let in_game_text_entry = matches!(emulator_state, EmulatorState::Game)
             && game_ui.paused
             && (game_ui.pause_vkb.open
+                || game_ui.is_rebinding_input()
                 || matches!(game_ui.input_context(), MenuInputContext::TextEntry));
         let in_menu_text_entry = match &emulator_state {
             EmulatorState::Menu(menu) => {
                 matches!(&menu.submenu, Some(SubMenu::RomShelf(s)) if s.vkb.open)
+                    || matches!(&menu.submenu, Some(SubMenu::InputSettings(s)) if s.waiting_for_input)
                     || matches!(menu.input_context(), MenuInputContext::TextEntry)
             }
             EmulatorState::Game => false,
@@ -14495,7 +14506,7 @@ fn main() {
             osd_timer = 120;
         }
 
-        if mod_held && !alt_held && !in_game_text_entry {
+        if mod_held && !alt_held && !in_game_text_entry && !in_menu_text_entry {
             if window.is_key_pressed(Key::O, KeyRepeat::No) {
                 if shift_held {
                     push_unique_action(DesktopMenuAction::OpenRomFolder);
@@ -14989,8 +15000,8 @@ fn main() {
                         match resolve_picked_or_dropped_path(
                             queued_path,
                             &mut config,
-                            None,
-                            true,
+                            explicit_config_path_buf.as_deref(),
+                            save_default_config,
                             &romdb,
                             &saves_dir,
                             Some(&mut discovery_worker),
@@ -15039,8 +15050,8 @@ fn main() {
                             if action.is_none() {
                                 match open_rom_dialog_or_browser(
                                     &mut config,
-                                    None,
-                                    true,
+                                    explicit_config_path_buf.as_deref(),
+                                    save_default_config,
                                     true,
                                     &romdb,
                                     &saves_dir,
@@ -15095,8 +15106,8 @@ fn main() {
                                     add_watch_directory_and_persist(
                                         &mut config,
                                         &folder,
-                                        None,
-                                        true,
+                                        explicit_config_path_buf.as_deref(),
+                                        save_default_config,
                                     );
                                     discovery_worker.trigger_scan(&config);
                                     menu.is_scanning = discovery_worker.is_scanning();
@@ -15315,15 +15326,19 @@ fn main() {
                 }
 
                 let vkb_open = matches!(&menu.submenu, Some(SubMenu::RomShelf(s)) if s.vkb.open);
+                let menu_input_capturing = matches!(
+                    &menu.submenu,
+                    Some(SubMenu::InputSettings(s)) if s.waiting_for_input
+                );
                 if !tv_standby.active
                     && !mod_held
                     && !alt_held
                     && !vkb_open
+                    && !menu_input_capturing
                     && matches!(menu.input_context(), MenuInputContext::Standard)
                 {
                     if window.is_key_pressed(Key::Minus, KeyRepeat::Yes)
-                        && (shift_held
-                            || !is_key_bound_to_any_joypad(&config.input_bindings, Key::Minus))
+                        && !is_key_bound_to_any_joypad(&config.input_bindings, Key::Minus)
                     {
                         if shift_held {
                             config.crt_config.brightness =
@@ -15345,8 +15360,7 @@ fn main() {
                         osd_timer = 120;
                     }
                     if window.is_key_pressed(Key::Equal, KeyRepeat::Yes)
-                        && (shift_held
-                            || !is_key_bound_to_any_joypad(&config.input_bindings, Key::Equal))
+                        && !is_key_bound_to_any_joypad(&config.input_bindings, Key::Equal)
                     {
                         if shift_held {
                             config.crt_config.brightness =
@@ -15367,6 +15381,8 @@ fn main() {
                 let mut input = if tv_standby.active {
                     // Drain any queued key presses while powered off without waking the TV.
                     let _ = window.get_keys_pressed(KeyRepeat::No);
+                    MenuInput::default()
+                } else if menu_input_capturing {
                     MenuInput::default()
                 } else {
                     poll_menu_input(
@@ -15468,8 +15484,8 @@ fn main() {
                 {
                     match open_rom_dialog_or_browser(
                         &mut config,
-                        None,
-                        true,
+                        explicit_config_path_buf.as_deref(),
+                        save_default_config,
                         true,
                         &romdb,
                         &saves_dir,
@@ -15519,8 +15535,8 @@ fn main() {
                             menu,
                             &input,
                             &mut config,
-                            None,
-                            true,
+                            explicit_config_path_buf.as_deref(),
+                            save_default_config,
                             &mut favorites_valid,
                             &mut recents_valid,
                             &romdb,
@@ -15597,8 +15613,8 @@ fn main() {
                             shelf,
                             &input,
                             &mut config,
-                            None,
-                            true,
+                            explicit_config_path_buf.as_deref(),
+                            save_default_config,
                             &mut favorites_valid,
                             &mut recents_valid,
                             &romdb,
@@ -15645,8 +15661,8 @@ fn main() {
                             state,
                             &input,
                             &mut config,
-                            None,
-                            true,
+                            explicit_config_path_buf.as_deref(),
+                            save_default_config,
                             &mut favorites_valid,
                             &mut recents_valid,
                             &romdb,
@@ -15976,8 +15992,8 @@ fn main() {
                                         browser,
                                         entry_path,
                                         &mut config,
-                                        None,
-                                        true,
+                                        explicit_config_path_buf.as_deref(),
+                                        save_default_config,
                                         &mut favorites_valid,
                                         &mut recents_valid,
                                         &romdb,
@@ -16051,8 +16067,8 @@ fn main() {
                                 let linked_ok = link_selected_file_browser_entry(
                                     browser,
                                     &mut config,
-                                    None,
-                                    true,
+                                    explicit_config_path_buf.as_deref(),
+                                    save_default_config,
                                     &mut favorites_valid,
                                     &mut recents_valid,
                                     &romdb,
@@ -16450,8 +16466,8 @@ fn main() {
                             return_to,
                             &input,
                             &mut config,
-                            None,
-                            true,
+                            explicit_config_path_buf.as_deref(),
+                            save_default_config,
                             &romdb,
                             Some(&mut discovery_worker),
                         );
@@ -17036,8 +17052,8 @@ fn main() {
                         match resolve_picked_or_dropped_path(
                             queued_path,
                             &mut config,
-                            None,
-                            true,
+                            explicit_config_path_buf.as_deref(),
+                            save_default_config,
                             &romdb,
                             &saves_dir,
                             Some(&mut discovery_worker),
@@ -17064,8 +17080,8 @@ fn main() {
                                         match resolve_picked_or_dropped_path(
                                             picked,
                                             &mut config,
-                                            None,
-                                            true,
+                                            explicit_config_path_buf.as_deref(),
+                                            save_default_config,
                                             &romdb,
                                             &saves_dir,
                                             Some(&mut discovery_worker),
@@ -17101,8 +17117,8 @@ fn main() {
                                             add_watch_directory_and_persist(
                                                 &mut config,
                                                 &folder,
-                                                None,
-                                                true,
+                                                explicit_config_path_buf.as_deref(),
+                                                save_default_config,
                                             );
                                             discovery_worker.trigger_scan(&config);
                                         }
@@ -17388,22 +17404,28 @@ fn main() {
                         // Handle pause menu input
                         if game_ui.paused {
                             let input_ctx = game_ui.input_context();
+                            let pause_input_capturing = game_ui.is_rebinding_input();
                             let text_entry_active = game_ui.pause_vkb.open
+                                || pause_input_capturing
                                 || matches!(input_ctx, MenuInputContext::TextEntry);
                             let text_keys = if matches!(input_ctx, MenuInputContext::TextEntry) {
                                 window.get_keys_pressed(KeyRepeat::Yes)
                             } else {
                                 Vec::new()
                             };
-                            let mut input = poll_menu_input(
-                                &window,
-                                &mut gilrs,
-                                &mut repeat_tracker,
-                                &config.input_bindings,
-                                input_ctx,
-                                &mut stick_state_menu,
-                                game_ui.pause_vkb.open,
-                            );
+                            let mut input = if pause_input_capturing {
+                                MenuInput::default()
+                            } else {
+                                poll_menu_input(
+                                    &window,
+                                    &mut gilrs,
+                                    &mut repeat_tracker,
+                                    &config.input_bindings,
+                                    input_ctx,
+                                    &mut stick_state_menu,
+                                    game_ui.pause_vkb.open,
+                                )
+                            };
                             let (pad_l_held, pad_r_held) = poll_connected_gamepad_lr(
                                 &mut gilrs,
                                 &config.input_bindings.controller_p1,
@@ -17504,22 +17526,12 @@ fn main() {
                                     input.page_up = false;
                                     input.page_down = false;
                                 }
-                                let is_input_capturing = matches!(
-                                    &game_ui.submenu,
-                                    PauseSubMenu::Settings(PauseSettingsScreen::Input(s))
-                                        if s.waiting_for_input
-                                );
-                                if !mod_held
-                                    && !alt_held
-                                    && !text_entry_active
-                                    && !is_input_capturing
-                                {
+                                if !mod_held && !alt_held && !text_entry_active {
                                     if window.is_key_pressed(Key::Minus, KeyRepeat::Yes)
-                                        && (shift_held
-                                            || !is_key_bound_to_any_joypad(
-                                                &config.input_bindings,
-                                                Key::Minus,
-                                            ))
+                                        && !is_key_bound_to_any_joypad(
+                                            &config.input_bindings,
+                                            Key::Minus,
+                                        )
                                     {
                                         if shift_held {
                                             config.crt_config.brightness =
@@ -17543,11 +17555,10 @@ fn main() {
                                         osd_timer = 120;
                                     }
                                     if window.is_key_pressed(Key::Equal, KeyRepeat::Yes)
-                                        && (shift_held
-                                            || !is_key_bound_to_any_joypad(
-                                                &config.input_bindings,
-                                                Key::Equal,
-                                            ))
+                                        && !is_key_bound_to_any_joypad(
+                                            &config.input_bindings,
+                                            Key::Equal,
+                                        )
                                     {
                                         if shift_held {
                                             config.crt_config.brightness =
@@ -17983,7 +17994,7 @@ fn main() {
                                 &config.input_bindings,
                                 &mut stick_state_p1,
                                 &mut stick_state_p2,
-                                &mut p2_keyboard_active,
+                                &mut game_ui.p2_keyboard_active,
                                 netplay.is_connected(),
                             );
 
@@ -18302,11 +18313,10 @@ fn main() {
                             // Volume (-/= by +/-5) & Brightness (Shift + -/= by +/-5) / Contrast ([/]) OSD hotkeys
                             if !mod_held && !alt_held {
                                 if window.is_key_pressed(Key::Minus, KeyRepeat::Yes)
-                                    && (shift_held
-                                        || !is_key_bound_to_any_joypad(
-                                            &config.input_bindings,
-                                            Key::Minus,
-                                        ))
+                                    && !is_key_bound_to_any_joypad(
+                                        &config.input_bindings,
+                                        Key::Minus,
+                                    )
                                 {
                                     if shift_held {
                                         config.crt_config.brightness = (config.crt_config.brightness
@@ -18331,11 +18341,10 @@ fn main() {
                                     osd_timer = 120;
                                 }
                                 if window.is_key_pressed(Key::Equal, KeyRepeat::Yes)
-                                    && (shift_held
-                                        || !is_key_bound_to_any_joypad(
-                                            &config.input_bindings,
-                                            Key::Equal,
-                                        ))
+                                    && !is_key_bound_to_any_joypad(
+                                        &config.input_bindings,
+                                        Key::Equal,
+                                    )
                                 {
                                     if shift_held {
                                         config.crt_config.brightness = (config.crt_config.brightness
@@ -19420,6 +19429,15 @@ fn handle_input(
 
     let mut input_pair =
         keyboard_pair_from_minifb_keys(input_bindings, |key| window.is_key_down(key), turbo_active);
+    let p2_turbo_down = [
+        input_bindings.keyboard_p2.turbo_a.as_str(),
+        input_bindings.keyboard_p2.turbo_b.as_str(),
+    ]
+    .iter()
+    .any(|name| minifb_key_from_binding_name(name).is_some_and(|k| window.is_key_down(k)));
+    if p2_turbo_down {
+        *p2_keyboard_active = true;
+    }
     let raw_arrows = DirectionalInput {
         up: window.is_key_down(Key::Up),
         down: window.is_key_down(Key::Down),
@@ -24281,7 +24299,9 @@ mod tests {
         #[test]
         fn mouse_sliders_and_header_hit_targets_work_across_menus() {
             assert_eq!(slider_pct_from_nes_x(120), Some(0));
-            assert_eq!(slider_pct_from_nes_x(150), Some(50));
+            assert_eq!(slider_pct_from_nes_x(147), Some(50));
+            assert_eq!(slider_pct_from_nes_x(174), Some(100));
+            assert_eq!(slider_pct_from_nes_x(177), Some(100));
             assert_eq!(slider_pct_from_nes_x(180), Some(100));
             assert_eq!(slider_pct_from_nes_x(100), None);
 
@@ -24298,13 +24318,44 @@ mod tests {
                 &mut menu,
                 &cfg,
                 &fav_v,
-                Some((150, SETTING_ROWS[3] * 8 + 4)),
+                Some((147, SETTING_ROWS[3] * 8 + 4)),
                 false,
                 false,
                 true,
                 false,
             );
             assert_eq!(vol_mi.slider_set_pct, Some(50));
+
+            // Right-clicking or clicking outside during InputSettings rebinding emits mi.back
+            // without silently clearing waiting_for_input (lets step_input_rebind_capture own cancel).
+            let mut rebind_state = InputSettingsState {
+                tab: 0,
+                selected: 0,
+                waiting_for_input: true,
+                bindings: cfg.input_bindings.clone(),
+                conflict_message: None,
+                conflict_timer: 0,
+            };
+            let mut rebind_mi = MenuInput::default();
+            apply_input_settings_mouse_interaction(
+                &mut rebind_state,
+                10,
+                10,
+                false,
+                false,
+                true,
+                &mut rebind_mi,
+            );
+            assert!(rebind_mi.back);
+            assert!(rebind_state.waiting_for_input);
+
+            let mut ui = GameUiState::new();
+            assert!(!ui.is_rebinding_input());
+            ui.submenu = PauseSubMenu::Settings(PauseSettingsScreen::Input(rebind_state));
+            assert!(ui.is_rebinding_input());
+            ui.p2_keyboard_active = true;
+            ui.reset_for_eject();
+            assert!(!ui.p2_keyboard_active);
 
             // Clicking < BACK header on Settings emits back.
             let back_mi = apply_menu_mouse_interaction(

@@ -635,8 +635,12 @@ pub fn host_input_pair_from_os_snapshot(
     pair
 }
 
-pub fn is_non_dpad_p1_key(kb_p1: &KeyboardBindings, target: MinifbKey) -> bool {
+pub fn is_p1_bound_key(kb_p1: &KeyboardBindings, target: MinifbKey) -> bool {
     [
+        kb_p1.up.as_str(),
+        kb_p1.down.as_str(),
+        kb_p1.left.as_str(),
+        kb_p1.right.as_str(),
         kb_p1.a.as_str(),
         kb_p1.b.as_str(),
         kb_p1.start.as_str(),
@@ -698,7 +702,7 @@ pub fn apply_single_player_arrow_fallback(
     ];
 
     for (pressed, key, p1_field, p2_field, p2_bind) in dirs {
-        if pressed && !is_non_dpad_p1_key(&bindings.keyboard_p1, key) {
+        if pressed && !is_p1_bound_key(&bindings.keyboard_p1, key) {
             *p1_field = true;
             if minifb_key_from_binding_name(p2_bind) == Some(key) {
                 *p2_field = false;
@@ -770,6 +774,22 @@ mod tests {
         apply_single_player_arrow_fallback(&mut pair, &bindings, arrows, &mut p2_active, false);
         assert!(!pair.p1.up);
         assert!(pair.p1.down);
+
+        // Remapping a P1 d-pad binding (down = Up) also prevents Arrow Up from setting p1.up.
+        let mut remap_dpad = InputBindings::default();
+        remap_dpad.keyboard_p1.down = "Up".to_string();
+        let mut pair_dpad = JoypadInputPair::default();
+        apply_single_player_arrow_fallback(
+            &mut pair_dpad,
+            &remap_dpad,
+            DirectionalInput {
+                up: true,
+                ..Default::default()
+            },
+            &mut p2_active,
+            false,
+        );
+        assert!(!pair_dpad.p1.up);
     }
 
     #[test]
