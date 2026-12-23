@@ -242,3 +242,45 @@ fn headless_rejects_invalid_cli_flags_with_exit_code_2() {
         .expect("run with --frames 0");
     assert_eq!(zero_frames.status.code(), Some(2));
 }
+
+#[test]
+fn headless_double_capture_ticks_afterglow_once() {
+    let root = temp_dir("double-capture-afterglow");
+    let dir_target = root.join("shots");
+    let final_png = root.join("final.png");
+
+    let output = Command::new(oxidenes_binary())
+        .args([
+            "--headless",
+            "--test-game",
+            "--crt-preset",
+            "green-p1",
+            "--frames",
+            "10",
+            "--render-mode",
+            "crt",
+            "--screenshot-frames",
+            "10",
+            "--screenshot-dir",
+        ])
+        .arg(&dir_target)
+        .arg("--screenshot")
+        .arg(&final_png)
+        .output()
+        .expect("run oxidenes headless double capture");
+    assert!(
+        output.status.success(),
+        "double capture failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let frame_png = dir_target.join("frame_00010.png");
+    let frame_bytes = fs::read(&frame_png).expect("read frame_00010.png");
+    let final_bytes = fs::read(&final_png).expect("read final.png");
+    assert_eq!(
+        frame_bytes, final_bytes,
+        "dir and final PNG on the same frame must be byte-identical"
+    );
+
+    let _ = fs::remove_dir_all(root);
+}

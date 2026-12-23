@@ -12,13 +12,47 @@ pub const SCREEN_Y: usize = 64;
 const PAR_ROWS: usize = 16;
 
 // ── CRT mask mode ────────────────────────────────────────────────────────────
-#[derive(Serialize, Deserialize, Clone, PartialEq, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
 pub enum CrtMaskMode {
     Off,
     ShadowMask,
     ApertureGrille,
     #[default]
     SlotMask,
+    CoarseSlot,
+    ArcadeDot,
+}
+
+impl CrtMaskMode {
+    pub const ALL: [CrtMaskMode; 6] = [
+        Self::Off,
+        Self::ShadowMask,
+        Self::ApertureGrille,
+        Self::SlotMask,
+        Self::CoarseSlot,
+        Self::ArcadeDot,
+    ];
+
+    pub fn next(&self) -> Self {
+        let idx = Self::ALL.iter().position(|m| m == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()].clone()
+    }
+
+    pub fn prev(&self) -> Self {
+        let idx = Self::ALL.iter().position(|m| m == self).unwrap_or(0);
+        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()].clone()
+    }
+
+    pub fn crt_settings_label(&self) -> &'static str {
+        match self {
+            Self::Off => "OFF",
+            Self::ShadowMask => "SHADOW MASK",
+            Self::ApertureGrille => "APERTURE GRILLE",
+            Self::SlotMask => "SLOT MASK",
+            Self::CoarseSlot => "COARSE 13IN",
+            Self::ArcadeDot => "ARCADE DOT",
+        }
+    }
 }
 
 fn default_glow_intensity() -> u8 {
@@ -34,14 +68,24 @@ pub enum CrtSignalMode {
     NtscComposite,
     SVideo,
     RgbPvm,
+    VhsTape,
+    ArcadeRgb,
+    Bw1970sTv,
+    GreenPhosphor,
+    AmberPhosphor,
 }
 
 impl CrtSignalMode {
-    pub const ALL: [CrtSignalMode; 4] = [
+    pub const ALL: [CrtSignalMode; 9] = [
         Self::NtscComposite,
         Self::RfChannel3,
         Self::SVideo,
         Self::RgbPvm,
+        Self::VhsTape,
+        Self::ArcadeRgb,
+        Self::Bw1970sTv,
+        Self::GreenPhosphor,
+        Self::AmberPhosphor,
     ];
 
     pub fn next(self) -> Self {
@@ -54,18 +98,37 @@ impl CrtSignalMode {
         Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
     }
 
+    pub fn is_monochrome(self) -> bool {
+        matches!(
+            self,
+            Self::Bw1970sTv | Self::GreenPhosphor | Self::AmberPhosphor
+        )
+    }
+
+    pub fn has_intrinsic_ca(self) -> bool {
+        matches!(
+            self,
+            Self::NtscComposite | Self::RfChannel3 | Self::VhsTape | Self::ArcadeRgb
+        )
+    }
+
     pub fn crt_settings_label(self) -> &'static str {
         match self {
             Self::NtscComposite => "<AV COMPOSITE>",
             Self::RfChannel3 => "<RF CH.03 87>",
             Self::SVideo => "<S-VIDEO Y/C>",
             Self::RgbPvm => "<RGB STUDIO>",
+            Self::VhsTape => "<VHS VCR DECK>",
+            Self::ArcadeRgb => "<ARCADE RGB>",
+            Self::Bw1970sTv => "<70S B&W TV>",
+            Self::GreenPhosphor => "<GREEN P1 CRT>",
+            Self::AmberPhosphor => "<AMBER P3 CRT>",
         }
     }
 }
 
 // ── CRT configuration ────────────────────────────────────────────────────────
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(default)]
 pub struct CrtConfig {
     pub scanline_intensity: u8,
@@ -81,6 +144,12 @@ pub struct CrtConfig {
     pub glow_intensity: u8,
     #[serde(default)]
     pub signal_mode: CrtSignalMode,
+    #[serde(default)]
+    pub afterglow: u8,
+    #[serde(default)]
+    pub rgb_fringe: u8,
+    #[serde(default)]
+    pub color_saturation: i8,
 }
 
 impl Default for CrtConfig {
@@ -97,6 +166,9 @@ impl Default for CrtConfig {
             contrast: 0,
             glow_intensity: default_glow_intensity(),
             signal_mode: CrtSignalMode::NtscComposite,
+            afterglow: 0,
+            rgb_fringe: 0,
+            color_saturation: 0,
         }
     }
 }
@@ -1807,22 +1879,22 @@ fn rgb_to_yiq(pixel: u32) -> (i32, i32, i32) {
     (y, i, q)
 }
 
-/// Fast O(1)-per-sample 2-pass running-sum triangle low-pass filter (radius <= 4).
+/// Fast O(1)-per-sample 2-pass running-sum triangle low-pass filter (radius <= 8).
 #[inline(always)]
 fn box_filter_2pass_512<const RADIUS: usize, const GAIN_Q8: i32>(
     src: &[i32; ANALOG_W],
     out: &mut [i32; ANALOG_W],
 ) {
-    debug_assert!(RADIUS <= 4);
-    let mut pad = [0i32; ANALOG_W + 16];
-    pad[..8].fill(src[0]);
-    pad[8..8 + ANALOG_W].copy_from_slice(src);
-    pad[8 + ANALOG_W..].fill(src[ANALOG_W - 1]);
+    debug_assert!(RADIUS <= 8);
+    let mut pad = [0i32; ANALOG_W + 32];
+    pad[..16].fill(src[0]);
+    pad[16..16 + ANALOG_W].copy_from_slice(src);
+    pad[16 + ANALOG_W..].fill(src[ANALOG_W - 1]);
 
     let w = 2 * RADIUS + 1;
-    let lo = 8 - RADIUS;
-    let hi = 8 + ANALOG_W + RADIUS;
-    let mut tmp = [0i32; ANALOG_W + 16];
+    let lo = 16 - RADIUS;
+    let hi = 16 + ANALOG_W + RADIUS;
+    let mut tmp = [0i32; ANALOG_W + 32];
 
     let mut sum: i32 = 0;
     for &v in &pad[lo - RADIUS..=lo + RADIUS] {
@@ -1837,12 +1909,12 @@ fn box_filter_2pass_512<const RADIUS: usize, const GAIN_Q8: i32>(
     let w2 = (w * w) as i64;
     let mul_shift_q20 = (GAIN_Q8 as i64 * ((1i64 << 20) / w2) + 128) >> 8;
     let mut sum2: i32 = 0;
-    for &v in &tmp[8 - RADIUS..=8 + RADIUS] {
+    for &v in &tmp[16 - RADIUS..=16 + RADIUS] {
         sum2 += v;
     }
     out[0] = ((sum2 as i64 * mul_shift_q20) >> 20) as i32;
     for hx in 1..ANALOG_W {
-        sum2 += tmp[8 + hx + RADIUS] - tmp[8 + hx - RADIUS - 1];
+        sum2 += tmp[16 + hx + RADIUS] - tmp[16 + hx - RADIUS - 1];
         out[hx] = ((sum2 as i64 * mul_shift_q20) >> 20) as i32;
     }
 }
@@ -1888,9 +1960,45 @@ fn modulate_ntsc_row(
     }
 }
 
+const P1_GREEN_PHOSPHOR_LUT: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut y = 1usize;
+    while y < 256 {
+        let yu = y as u32;
+        let hi = yu.saturating_sub(176);
+        let r = ((yu * 18) >> 8) + ((hi * hi * 115) >> 13);
+        let g = ((yu * 248) >> 8) + ((yu * yu * 14) >> 16);
+        let b = ((yu * 24) >> 8) + ((hi * hi * 135) >> 13);
+        let rc = if r > 255 { 255 } else { r };
+        let gc = if g > 255 { 255 } else { g };
+        let bc = if b > 255 { 255 } else { b };
+        table[y] = (rc << 16) | (gc << 8) | bc;
+        y += 1;
+    }
+    table
+};
+
+const P3_AMBER_PHOSPHOR_LUT: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut y = 1usize;
+    while y < 256 {
+        let yu = y as u32;
+        let hi = yu.saturating_sub(180);
+        let r = (yu * 255) >> 8;
+        let g = ((yu * 158) >> 8) + ((yu * yu * 58) >> 16);
+        let b = ((yu * 10) >> 8) + ((hi * hi * 130) >> 13);
+        let rc = if r > 255 { 255 } else { r };
+        let gc = if g > 255 { 255 } else { g };
+        let bc = if b > 255 { 255 } else { b };
+        table[y] = (rc << 16) | (gc << 8) | bc;
+        y += 1;
+    }
+    table
+};
+
 /// Synthesizes a 512x240 (+1 padding row and corner pixel) analog signal buffer
-/// modeling S-Video Y/C separation, NES NTSC Composite subcarrier crosstalk, or
-/// RF Channel 3 demodulation with antenna ghosting, carrier snow, and warm tint.
+/// modeling S-Video, NTSC Composite, RF Ch.03, VHS tape, Arcade RGB, 1970s B&W,
+/// and monochrome P1 green / P3 amber CRT monitors.
 pub fn synthesize_analog_ntsc_512x240(
     input: &[u32],
     padded_512: &mut Vec<u32>,
@@ -1939,6 +2047,200 @@ pub fn synthesize_analog_ntsc_512x240(
                 unsafe {
                     *padded_512.get_unchecked_mut(out_base + hx) =
                         yiq_to_packed_rgb(y_f, i_lp[hx], q_lp[hx]);
+                }
+            }
+        }
+    } else if mode == CrtSignalMode::ArcadeRgb {
+        let mut r_buf = [0i32; ANALOG_W];
+        let mut g_buf = [0i32; ANALOG_W];
+        let mut b_buf = [0i32; ANALOG_W];
+        for row_y in 0..240usize {
+            let row_base = row_y * 256;
+            for x in 0..256usize {
+                let px = unsafe { *input.get_unchecked(row_base + x) };
+                let r = ((px >> 16) & 0xFF) as i32;
+                let g = ((px >> 8) & 0xFF) as i32;
+                let b = (px & 0xFF) as i32;
+                let hx = x << 1;
+                r_buf[hx] = r;
+                r_buf[hx + 1] = r;
+                g_buf[hx] = g;
+                g_buf[hx + 1] = g;
+                b_buf[hx] = b;
+                b_buf[hx + 1] = b;
+            }
+            let out_base = row_y * ANALOG_W;
+            for hx in 0..ANALOG_W {
+                let hm1 = hx.saturating_sub(1);
+                let hp1 = (hx + 1).min(ANALOG_W - 1);
+                let (rf, gf, bf) = if is_menu {
+                    (
+                        (r_buf[hm1] + 14 * r_buf[hx] + r_buf[hp1]) >> 4,
+                        (g_buf[hm1] + 14 * g_buf[hx] + g_buf[hp1]) >> 4,
+                        (b_buf[hm1] + 14 * b_buf[hx] + b_buf[hp1]) >> 4,
+                    )
+                } else {
+                    (
+                        (r_buf[hm1] + 6 * r_buf[hx] + r_buf[hp1]) >> 3,
+                        (g_buf[hm1] + 6 * g_buf[hx] + g_buf[hp1]) >> 3,
+                        (b_buf[hm1] + 6 * b_buf[hx] + b_buf[hp1]) >> 3,
+                    )
+                };
+                // Coin-op high-voltage RGB drive: vivid primary punch (+14%) and subtle warm red highlight lift.
+                let luma = (rf * 77 + gf * 150 + bf * 29) >> 8;
+                let sat_q8 = 292i32;
+                let mut r_out = luma + (((rf - luma) * sat_q8) >> 8);
+                let g_out = luma + (((gf - luma) * sat_q8) >> 8);
+                let b_out = luma + (((bf - luma) * sat_q8) >> 8);
+                r_out += (r_out * 8) >> 8;
+                unsafe {
+                    *padded_512.get_unchecked_mut(out_base + hx) = pack_rgb_unchecked(
+                        r_out.clamp(0, 255) as u32,
+                        g_out.clamp(0, 255) as u32,
+                        b_out.clamp(0, 255) as u32,
+                    );
+                }
+            }
+        }
+    } else if mode == CrtSignalMode::VhsTape {
+        let mut y_buf = [0i32; ANALOG_W];
+        let mut i_buf = [0i32; ANALOG_W];
+        let mut q_buf = [0i32; ANALOG_W];
+        let mut y_shifted = [0i32; ANALOG_W];
+        let mut i_shifted = [0i32; ANALOG_W];
+        let mut q_shifted = [0i32; ANALOG_W];
+        let mut y_lp = [0i32; ANALOG_W];
+        let mut i_lp = [0i32; ANALOG_W];
+        let mut q_lp = [0i32; ANALOG_W];
+        let grain_amp = if is_menu { 350 } else { 1_300 };
+        let ring_mul = if is_menu { 44 } else { 124 };
+        let chroma_delay = if is_menu { 1usize } else { 3usize };
+        for row_y in 0..240usize {
+            let row_base = row_y * 256;
+            for x in 0..256usize {
+                let px = unsafe { *input.get_unchecked(row_base + x) };
+                let (y, i, q) = rgb_to_yiq(px);
+                let grain = rf_snow_sample(x as u32, row_y as u32, frame_phase, grain_amp);
+                let hx = x << 1;
+                y_buf[hx] = y + grain;
+                y_buf[hx + 1] = y + (grain >> 1);
+                i_buf[hx] = i;
+                i_buf[hx + 1] = i;
+                q_buf[hx] = q;
+                q_buf[hx + 1] = q;
+            }
+            let (y_src, i_src, q_src) = if !is_menu && row_y >= 235 {
+                let skew = ((row_y - 234) + ((frame_phase as usize) & 1)).min(5);
+                for hx in 0..ANALOG_W {
+                    let src_x = hx.saturating_sub(skew);
+                    y_shifted[hx] = y_buf[src_x];
+                    i_shifted[hx] = i_buf[src_x];
+                    q_shifted[hx] = q_buf[src_x];
+                }
+                (&y_shifted, &i_shifted, &q_shifted)
+            } else {
+                (&y_buf, &i_buf, &q_buf)
+            };
+            for hx in 0..ANALOG_W {
+                y_lp[hx] = (y_src[hx.saturating_sub(2)]
+                    + 2 * y_src[hx.saturating_sub(1)]
+                    + 2 * y_src[hx]
+                    + 2 * y_src[(hx + 1).min(ANALOG_W - 1)]
+                    + y_src[(hx + 2).min(ANALOG_W - 1)])
+                    >> 3;
+            }
+            box_filter_2pass_512::<5, 272>(i_src, &mut i_lp);
+            box_filter_2pass_512::<6, 272>(q_src, &mut q_lp);
+            let out_base = row_y * ANALOG_W;
+            for hx in 0..ANALOG_W {
+                let ring = ((2 * y_lp[hx]
+                    - y_lp[hx.saturating_sub(3)]
+                    - y_lp[(hx + 3).min(ANALOG_W - 1)])
+                    * ring_mul)
+                    >> 10;
+                let y_out = (y_lp[hx] + ring).clamp(0, 276_480);
+                let chx = hx.saturating_sub(chroma_delay);
+                unsafe {
+                    *padded_512.get_unchecked_mut(out_base + hx) =
+                        yiq_to_packed_rgb(y_out, i_lp[chx], q_lp[chx]);
+                }
+            }
+        }
+    } else if matches!(
+        mode,
+        CrtSignalMode::GreenPhosphor | CrtSignalMode::AmberPhosphor
+    ) {
+        let lut = if mode == CrtSignalMode::GreenPhosphor {
+            &P1_GREEN_PHOSPHOR_LUT
+        } else {
+            &P3_AMBER_PHOSPHOR_LUT
+        };
+        let mut y_buf = [0i32; ANALOG_W];
+        for row_y in 0..240usize {
+            let row_base = row_y * 256;
+            for x in 0..256usize {
+                let px = unsafe { *input.get_unchecked(row_base + x) };
+                let (y, _, _) = rgb_to_yiq(px);
+                let hx = x << 1;
+                y_buf[hx] = y;
+                y_buf[hx + 1] = y;
+            }
+            let out_base = row_y * ANALOG_W;
+            for hx in 0..ANALOG_W {
+                let ym1 = y_buf[hx.saturating_sub(1)];
+                let y0 = y_buf[hx];
+                let yp1 = y_buf[(hx + 1).min(ANALOG_W - 1)];
+                let y_f = if is_menu {
+                    (ym1 + 14 * y0 + yp1) >> 4
+                } else {
+                    (ym1 + 6 * y0 + yp1) >> 3
+                };
+                let y8 = (y_f >> 10).clamp(0, 255) as usize;
+                unsafe {
+                    *padded_512.get_unchecked_mut(out_base + hx) = lut[y8];
+                }
+            }
+        }
+    } else if mode == CrtSignalMode::Bw1970sTv {
+        let mut y_in_row = [0i32; ANALOG_W];
+        let mut comp_row = [0i32; ANALOG_W];
+        let mut y_det = [0i32; ANALOG_W];
+        let peak_mul: i32 = if is_menu { 36 } else { 76 };
+        for row_y in 0..240usize {
+            modulate_ntsc_row(
+                input,
+                row_y,
+                CrtSignalMode::RfChannel3,
+                frame_phase,
+                is_menu,
+                &mut y_in_row,
+                &mut comp_row,
+            );
+            for hx in 0..ANALOG_W {
+                let cm1 = comp_row[hx.saturating_sub(1)];
+                let c0 = comp_row[hx];
+                let cp1 = comp_row[(hx + 1).min(ANALOG_W - 1)];
+                let yn = (cm1 + c0 + cp1) / 3;
+                let yd = if is_menu {
+                    (yn * 230 + c0 * 26) >> 8
+                } else {
+                    (yn * 204 + c0 * 52) >> 8
+                };
+                y_det[hx] = (yd - 2_400).clamp(0, 261_120);
+            }
+            let out_base = row_y * ANALOG_W;
+            for hx in 0..ANALOG_W {
+                let yl2 = y_det[hx.saturating_sub(2)];
+                let yr2 = y_det[(hx + 2).min(ANALOG_W - 1)];
+                let peaking = ((2 * y_det[hx] - yl2 - yr2) * peak_mul) >> 10;
+                let y_p = (y_det[hx] + peaking).clamp(0, 261_120);
+                let y8 = (y_p >> 10).clamp(0, 255) as u32;
+                // P4 cool-silver monochrome CRT phosphor.
+                let r = (y8 * 244) >> 8;
+                let g = (y8 * 251) >> 8;
+                let b = ((y8 * 266) >> 8).min(255);
+                unsafe {
+                    *padded_512.get_unchecked_mut(out_base + hx) = pack_rgb_unchecked(r, g, b);
                 }
             }
         }
@@ -2116,6 +2418,57 @@ pub fn synthesize_analog_ntsc_512x240(
 }
 
 #[inline]
+fn apply_saturation_in_place(buf: &mut [u32], sat_q8: i32) {
+    if sat_q8 == 256 {
+        return;
+    }
+    for px in buf.iter_mut() {
+        let p = *px;
+        let r = ((p >> 16) & 0xFF) as i32;
+        let g = ((p >> 8) & 0xFF) as i32;
+        let b = (p & 0xFF) as i32;
+        let li = (r * 77 + g * 150 + b * 29) >> 8;
+        let nr = (li + (((r - li) * sat_q8) >> 8)).clamp(0, 255) as u32;
+        let ng = (li + (((g - li) * sat_q8) >> 8)).clamp(0, 255) as u32;
+        let nb = (li + (((b - li) * sat_q8) >> 8)).clamp(0, 255) as u32;
+        *px = (nr << 16) | (ng << 8) | nb;
+    }
+}
+
+#[inline]
+fn apply_blur_3tap_512_in_place(buf: &mut [u32], blur_center: u32, blur_side: u32) {
+    if blur_side == 0 || buf.len() < ANALOG_W * 241 {
+        return;
+    }
+    let mut row_src = [0u32; ANALOG_W];
+    for row_y in 0..240usize {
+        let base = row_y * ANALOG_W;
+        row_src.copy_from_slice(&buf[base..base + ANALOG_W]);
+        for hx in 2..(ANALOG_W - 2) {
+            let c = row_src[hx];
+            let (rr, gg, bb) = apply_blur_3tap(
+                (c >> 16) & 0xFF,
+                (c >> 8) & 0xFF,
+                c & 0xFF,
+                row_src[hx - 2],
+                row_src[hx + 2],
+                blur_center,
+                blur_side,
+            );
+            buf[base + hx] = pack_rgb_unchecked(rr, gg, bb);
+        }
+    }
+    let base_len = ANALOG_W * 240;
+    let last_start = ANALOG_W * 239;
+    let (src_part, dst_part) = buf.split_at_mut(base_len);
+    let last_row = &src_part[last_start..base_len];
+    dst_part[..ANALOG_W].copy_from_slice(last_row);
+    if dst_part.len() > ANALOG_W {
+        dst_part[ANALOG_W] = last_row[ANALOG_W - 1];
+    }
+}
+
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn crt_filter_signal_inner<
     const USE_ANALOG_512: bool,
@@ -2271,8 +2624,8 @@ fn crt_filter_signal_inner<
         });
 }
 
-/// Signal-aware CRT filter with hardware-ratio 512x240 analog NTSC/RF/S-Video
-/// synthesis, curved 240p beam-blooming scanlines, and highlight mask bloom.
+/// Signal-aware CRT filter with hardware-ratio 512x240 analog NTSC/RF/S-Video/VHS/
+/// Arcade RGB/monochrome synthesis, curved 240p beam-blooming scanlines, and highlight mask bloom.
 #[allow(clippy::too_many_arguments)]
 pub fn crt_filter_signal_packed(
     input: &[u32],
@@ -2298,23 +2651,40 @@ pub fn crt_filter_signal_packed(
     let blur_side = (25u32 * crt_cfg.blur_amount as u32) / 40;
     let blur_center = 256 - blur_side * 2;
     let use_blur = blur_side > 0;
-    let use_mask =
-        crt_cfg.mask_mode != CrtMaskMode::Off && mask_tile.len() >= SCREEN_W * MASK_TILE_ROWS;
+    let is_mono = crt_cfg.signal_mode.is_monochrome();
+    let use_mask = !is_mono
+        && crt_cfg.mask_mode != CrtMaskMode::Off
+        && mask_tile.len() >= SCREEN_W * MASK_TILE_ROWS;
 
     let gamma_lut = build_analog_gamma_lut(crt_cfg.brightness as i32, crt_cfg.contrast as i32);
-    let warmth_bonus = match crt_cfg.signal_mode {
-        CrtSignalMode::RfChannel3 => 10,
-        CrtSignalMode::NtscComposite => 4,
-        CrtSignalMode::SVideo | CrtSignalMode::RgbPvm => 0,
+    let packed_phosphor = if is_mono {
+        build_analog_phosphor_lut_packed(0)
+    } else {
+        let warmth_bonus = match crt_cfg.signal_mode {
+            CrtSignalMode::RfChannel3 => 10,
+            CrtSignalMode::VhsTape => 8,
+            CrtSignalMode::NtscComposite => 4,
+            CrtSignalMode::ArcadeRgb => 3,
+            CrtSignalMode::SVideo
+            | CrtSignalMode::RgbPvm
+            | CrtSignalMode::Bw1970sTv
+            | CrtSignalMode::GreenPhosphor
+            | CrtSignalMode::AmberPhosphor => 0,
+        };
+        build_analog_phosphor_lut_packed((crt_cfg.phosphor_warmth as u32 + warmth_bonus).min(100))
     };
-    let packed_phosphor =
-        build_analog_phosphor_lut_packed((crt_cfg.phosphor_warmth as u32 + warmth_bonus).min(100));
+    let sat_q8: i32 = if is_mono || crt_cfg.color_saturation == 0 {
+        256
+    } else {
+        (256 + (crt_cfg.color_saturation.clamp(-50, 50) as i32 * 256) / 50).max(0)
+    };
     let si = (crt_cfg.scanline_intensity as u32).min(100);
     let effective_si = if is_menu { (si * 68) / 100 } else { si };
     let scan_lut = build_scanline_bloom_lut(effective_si);
 
     if crt_cfg.signal_mode == CrtSignalMode::RgbPvm {
         fill_padded_crt_input(input, padded_input_256);
+        apply_saturation_in_place(padded_input_256, sat_q8);
         match (use_mask, use_blur) {
             (true, true) => crt_filter_signal_inner::<false, true, true>(
                 padded_input_256,
@@ -2373,8 +2743,12 @@ pub fn crt_filter_signal_packed(
             frame_phase,
             is_menu,
         );
-        match (use_mask, use_blur) {
-            (true, true) => crt_filter_signal_inner::<true, true, true>(
+        apply_saturation_in_place(analog_padded_512, sat_q8);
+        if use_blur {
+            apply_blur_3tap_512_in_place(analog_padded_512, blur_center, blur_side);
+        }
+        if use_mask {
+            crt_filter_signal_inner::<true, true, false>(
                 analog_padded_512,
                 output,
                 vignette_table,
@@ -2385,8 +2759,9 @@ pub fn crt_filter_signal_packed(
                 blur_side,
                 mask_tile,
                 &gamma_lut,
-            ),
-            (true, false) => crt_filter_signal_inner::<true, true, false>(
+            );
+        } else {
+            crt_filter_signal_inner::<true, false, false>(
                 analog_padded_512,
                 output,
                 vignette_table,
@@ -2397,31 +2772,7 @@ pub fn crt_filter_signal_packed(
                 blur_side,
                 mask_tile,
                 &gamma_lut,
-            ),
-            (false, true) => crt_filter_signal_inner::<true, false, true>(
-                analog_padded_512,
-                output,
-                vignette_table,
-                packed_dt,
-                &packed_phosphor,
-                &scan_lut,
-                blur_center,
-                blur_side,
-                mask_tile,
-                &gamma_lut,
-            ),
-            (false, false) => crt_filter_signal_inner::<true, false, false>(
-                analog_padded_512,
-                output,
-                vignette_table,
-                packed_dt,
-                &packed_phosphor,
-                &scan_lut,
-                blur_center,
-                blur_side,
-                mask_tile,
-                &gamma_lut,
-            ),
+            );
         }
     }
 }
@@ -2494,6 +2845,8 @@ pub struct CrtGlowScratch {
     tmp_r: Vec<u16>,
     tmp_g: Vec<u16>,
     tmp_b: Vec<u16>,
+    afterglow_256: Vec<u32>,
+    afterglow_primed: bool,
 }
 
 impl Default for CrtGlowScratch {
@@ -2511,8 +2864,57 @@ impl CrtGlowScratch {
             tmp_r: vec![0u16; GLOW_LEN],
             tmp_g: vec![0u16; GLOW_LEN],
             tmp_b: vec![0u16; GLOW_LEN],
+            afterglow_256: vec![0u32; 256 * 240],
+            afterglow_primed: false,
         }
     }
+
+    pub fn reset_afterglow(&mut self) {
+        self.afterglow_primed = false;
+    }
+}
+
+/// Applies per-pixel exponential phosphor persistence decay on the 256x240 source
+/// frame before CRT signal synthesis so moving bright vectors and sprites leave smooth trails.
+pub fn apply_phosphor_afterglow_256x240<'a>(
+    source: &'a [u32],
+    scratch: &'a mut CrtGlowScratch,
+    afterglow: u8,
+    is_menu: bool,
+) -> &'a [u32] {
+    const FRAME_LEN: usize = 256 * 240;
+    if is_menu || afterglow == 0 || source.len() < FRAME_LEN {
+        scratch.afterglow_primed = false;
+        return source;
+    }
+    if scratch.afterglow_256.len() != FRAME_LEN {
+        scratch.afterglow_256.resize(FRAME_LEN, 0);
+        scratch.afterglow_primed = false;
+    }
+    if !scratch.afterglow_primed {
+        for (dst, &src) in scratch.afterglow_256.iter_mut().zip(&source[..FRAME_LEN]) {
+            *dst = src & 0x00FF_FFFF;
+        }
+        scratch.afterglow_primed = true;
+        return &scratch.afterglow_256;
+    }
+    let decay_q8 = (96 + (afterglow.min(100) as u32 * 144) / 100).min(240);
+    for (dst, &src) in scratch.afterglow_256.iter_mut().zip(&source[..FRAME_LEN]) {
+        let curr = src & 0x00FF_FFFF;
+        let prev = *dst;
+        if prev == 0 || prev == curr {
+            *dst = curr;
+            continue;
+        }
+        let dr = (((prev >> 16) & 0xFF) * decay_q8) >> 8;
+        let dg = (((prev >> 8) & 0xFF) * decay_q8) >> 8;
+        let db = ((prev & 0xFF) * decay_q8) >> 8;
+        let nr = ((curr >> 16) & 0xFF).max(dr);
+        let ng = ((curr >> 8) & 0xFF).max(dg);
+        let nb = (curr & 0xFF).max(db);
+        *dst = (nr << 16) | (ng << 8) | nb;
+    }
+    &scratch.afterglow_256
 }
 
 #[inline(always)]
@@ -3014,6 +3416,26 @@ mod tests {
                         },
                         _ => (160, 160, 160),
                     },
+                    CrtMaskMode::CoarseSlot => {
+                        let base = match (x / 2) % 3 {
+                            0 => (255, 180, 180),
+                            1 => (180, 255, 180),
+                            _ => (180, 180, 255),
+                        };
+                        if (y + ((x / 6) & 1) * 3).is_multiple_of(6) {
+                            (180, 180, 180)
+                        } else {
+                            base
+                        }
+                    }
+                    CrtMaskMode::ArcadeDot => {
+                        let col_shift = ((y / 2) & 1) * 3;
+                        match ((x + col_shift) / 2) % 3 {
+                            0 => (255, 180, 180),
+                            1 => (180, 255, 180),
+                            _ => (180, 180, 255),
+                        }
+                    }
                 };
                 let entry = (bake(rgb.0), bake(rgb.1), bake(rgb.2));
                 full[y * SCREEN_W + x] = entry;
@@ -3041,12 +3463,7 @@ mod tests {
             let packed_dt = PackedDistortionTable::from_distortion_table(&dt);
             assert_eq!(packed_dt.is_flat, !curved);
 
-            for mode in [
-                CrtMaskMode::Off,
-                CrtMaskMode::ShadowMask,
-                CrtMaskMode::ApertureGrille,
-                CrtMaskMode::SlotMask,
-            ] {
+            for mode in CrtMaskMode::ALL {
                 let (mask_full, mask_tile) = build_test_mask_and_tile(&mode, 50);
                 for blur_amount in [0u8, 25u8] {
                     let cfg = CrtConfig {
@@ -3061,6 +3478,7 @@ mod tests {
                         contrast: -5,
                         glow_intensity: 45,
                         signal_mode: CrtSignalMode::RgbPvm,
+                        ..CrtConfig::default()
                     };
                     crt_filter(
                         &input,
@@ -3092,6 +3510,8 @@ mod tests {
                             CrtMaskMode::ShadowMask => "shadow",
                             CrtMaskMode::ApertureGrille => "aperture",
                             CrtMaskMode::SlotMask => "slot",
+                            CrtMaskMode::CoarseSlot => "coarse_slot",
+                            CrtMaskMode::ArcadeDot => "arcade_dot",
                         }
                     );
                 }
@@ -3392,6 +3812,204 @@ mod tests {
             &out_rf[120 * ANALOG_W + 100..120 * ANALOG_W + 180],
             "RfChannel3 and NtscComposite must differ visibly"
         );
+
+        // VhsTape: bottom head-switch skew during gameplay vs steady in menu.
+        let mut edge = vec![0u32; 256 * 240];
+        for y in 0..240 {
+            for x in 128..256 {
+                edge[y * 256 + x] = 0x00F0_8020;
+            }
+        }
+        let mut out_vhs_game = Vec::new();
+        let mut out_vhs_menu = Vec::new();
+        synthesize_analog_ntsc_512x240(&edge, &mut out_vhs_game, CrtSignalMode::VhsTape, 0, false);
+        synthesize_analog_ntsc_512x240(&edge, &mut out_vhs_menu, CrtSignalMode::VhsTape, 0, true);
+        assert_ne!(
+            &out_vhs_game[238 * ANALOG_W + 250..238 * ANALOG_W + 266],
+            &out_vhs_menu[238 * ANALOG_W + 250..238 * ANALOG_W + 266],
+            "VhsTape gameplay must apply bottom head-switching skew"
+        );
+
+        // ArcadeRgb: boosts vivid saturation relative to S-Video on colored regions.
+        let mut out_arc = Vec::new();
+        synthesize_analog_ntsc_512x240(&flat, &mut out_arc, CrtSignalMode::ArcadeRgb, 0, false);
+        let arc_spread = chroma_spread(out_arc[120 * ANALOG_W + 256]);
+        let sv_spread = chroma_spread(out_sv[120 * ANALOG_W + 256]);
+        assert!(
+            arc_spread > sv_spread,
+            "ArcadeRgb should punch chroma above S-Video ({arc_spread} vs {sv_spread})"
+        );
+
+        // Monochrome modes: pure black stays zero; B&W is P4 cool-silver; P1 green is G-dominant; P3 amber is R>G>B.
+        let mut black_and_mid = vec![0u32; 256 * 240];
+        for y in 100..140 {
+            for x in 100..160 {
+                black_and_mid[y * 256 + x] = 0x00B0_B0B0;
+            }
+        }
+        let mut out_bw = Vec::new();
+        let mut out_g = Vec::new();
+        let mut out_a = Vec::new();
+        synthesize_analog_ntsc_512x240(
+            &black_and_mid,
+            &mut out_bw,
+            CrtSignalMode::Bw1970sTv,
+            0,
+            false,
+        );
+        synthesize_analog_ntsc_512x240(
+            &black_and_mid,
+            &mut out_g,
+            CrtSignalMode::GreenPhosphor,
+            0,
+            false,
+        );
+        synthesize_analog_ntsc_512x240(
+            &black_and_mid,
+            &mut out_a,
+            CrtSignalMode::AmberPhosphor,
+            0,
+            false,
+        );
+        assert_eq!(out_g[10 * ANALOG_W + 10], 0);
+        assert_eq!(out_a[10 * ANALOG_W + 10], 0);
+        let rgb = |px: u32| ((px >> 16) & 0xFF, (px >> 8) & 0xFF, px & 0xFF);
+        let (br, bg, bb) = rgb(out_bw[120 * ANALOG_W + 260]);
+        assert!(
+            bb >= bg && bg >= br && br > 100,
+            "expected P4 cool-silver ({br},{bg},{bb})"
+        );
+        let (gr, gg, gb) = rgb(out_g[120 * ANALOG_W + 260]);
+        assert!(
+            gg > gr * 4 && gg > gb * 4,
+            "expected P1 green dominance ({gr},{gg},{gb})"
+        );
+        let (ar, ag, ab) = rgb(out_a[120 * ANALOG_W + 260]);
+        assert!(
+            ar > ag && ag > ab * 4,
+            "expected P3 amber dominance ({ar},{ag},{ab})"
+        );
+    }
+
+    #[test]
+    fn phosphor_afterglow_persists_trails_in_gameplay_and_resets_in_menu() {
+        let mut scratch = CrtGlowScratch::new();
+        let mut frame_a = vec![0u32; 256 * 240];
+        let frame_b = vec![0u32; 256 * 240];
+        frame_a[120 * 256 + 128] = 0x00FF_8040;
+
+        let p1 = apply_phosphor_afterglow_256x240(&frame_a, &mut scratch, 60, false);
+        assert_eq!(p1[120 * 256 + 128], 0x00FF_8040);
+        assert_eq!(p1[10 * 256 + 10], 0);
+
+        let p2 = apply_phosphor_afterglow_256x240(&frame_b, &mut scratch, 60, false);
+        let trail = p2[120 * 256 + 128];
+        let tr = (trail >> 16) & 0xFF;
+        assert!(
+            tr > 100 && tr < 255,
+            "expected decaying phosphor trail after moving to black, got {trail:#08x}"
+        );
+        assert_eq!(p2[10 * 256 + 10], 0);
+
+        // Menu mode and afterglow=0 bypass persistence and reset priming cleanly.
+        let pm = apply_phosphor_afterglow_256x240(&frame_b, &mut scratch, 60, true);
+        assert_eq!(pm[120 * 256 + 128], 0);
+        assert!(!scratch.afterglow_primed);
+        let p0 = apply_phosphor_afterglow_256x240(&frame_a, &mut scratch, 0, false);
+        assert_eq!(p0[120 * 256 + 128], 0x00FF_8040);
+        assert!(!scratch.afterglow_primed);
+    }
+
+    #[test]
+    fn color_saturation_and_monochrome_mask_suppression_work() {
+        let input = vec![0x0030_90F0u32; 256 * 240];
+        let mut padded_256 = Vec::new();
+        let mut padded_512 = Vec::new();
+        let vignette = vec![256u16; SCREEN_W * SCREEN_H];
+        let dt = build_test_distortion_table(false);
+        let packed_dt = PackedDistortionTable::from_distortion_table(&dt);
+        let (_full_mask, mask_tile) = build_test_mask_and_tile(&CrtMaskMode::ApertureGrille, 90);
+
+        let mut out_gray = Vec::new();
+        let mut out_vivid = Vec::new();
+        let mut out_mono = Vec::new();
+        let base_cfg = CrtConfig {
+            scanline_intensity: 0,
+            phosphor_warmth: 0,
+            vignette_strength: 0,
+            blur_amount: 0,
+            curvature_strength: 0,
+            mask_mode: CrtMaskMode::Off,
+            mask_intensity: 0,
+            brightness: 0,
+            contrast: 0,
+            glow_intensity: 0,
+            signal_mode: CrtSignalMode::RgbPvm,
+            afterglow: 0,
+            rgb_fringe: 0,
+            color_saturation: -50,
+        };
+        crt_filter_signal_packed(
+            &input,
+            &mut padded_256,
+            &mut padded_512,
+            &mut out_gray,
+            &vignette,
+            &packed_dt,
+            &base_cfg,
+            &mask_tile,
+            0,
+            false,
+        );
+        let mut vivid_cfg = base_cfg.clone();
+        vivid_cfg.color_saturation = 40;
+        crt_filter_signal_packed(
+            &input,
+            &mut padded_256,
+            &mut padded_512,
+            &mut out_vivid,
+            &vignette,
+            &packed_dt,
+            &vivid_cfg,
+            &mask_tile,
+            0,
+            false,
+        );
+        let spread = |px: u32| -> i32 {
+            let r = ((px >> 16) & 0xFF) as i32;
+            let g = ((px >> 8) & 0xFF) as i32;
+            let b = (px & 0xFF) as i32;
+            r.max(g).max(b) - r.min(g).min(b)
+        };
+        assert_eq!(spread(out_gray[300 * SCREEN_W + 450]), 0);
+        assert!(spread(out_vivid[300 * SCREEN_W + 450]) > 140);
+
+        // Monochrome modes must suppress RGB aperture-grille mask striping across adjacent columns.
+        let mono_cfg = CrtConfig {
+            mask_mode: CrtMaskMode::ApertureGrille,
+            mask_intensity: 90,
+            signal_mode: CrtSignalMode::GreenPhosphor,
+            color_saturation: -50,
+            ..base_cfg
+        };
+        crt_filter_signal_packed(
+            &input,
+            &mut padded_256,
+            &mut padded_512,
+            &mut out_mono,
+            &vignette,
+            &packed_dt,
+            &mono_cfg,
+            &mask_tile,
+            0,
+            false,
+        );
+        let c0 = out_mono[300 * SCREEN_W + 450];
+        let c1 = out_mono[300 * SCREEN_W + 451];
+        let c2 = out_mono[300 * SCREEN_W + 452];
+        assert_eq!(c0, c1);
+        assert_eq!(c1, c2);
+        assert!(((c0 >> 8) & 0xFF) > ((c0 >> 16) & 0xFF) * 3);
     }
 
     #[test]
@@ -3420,6 +4038,9 @@ mod tests {
             contrast: 0,
             glow_intensity: 0,
             signal_mode: CrtSignalMode::RgbPvm,
+            afterglow: 0,
+            rgb_fringe: 0,
+            color_saturation: 0,
         };
         crt_filter_signal_packed(
             &mid,

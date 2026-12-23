@@ -1413,6 +1413,66 @@ fn dumb_kid_six_year_old_intuitive_navigation_and_tv_buttons_suite() {
         serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
     assert_eq!(cfg_after_menu["crt_config"]["signal_mode"], "s_video");
 
+    // F1b. --crt-preset CLI override preserves disk config on unrelated save,
+    //      and tap:menu:preset cycles LivingRoom89 -> Trinitron90 and persists.
+    write_test_config(&cfg_path, Some(&roms_dir));
+    let r_preset_cli = root.join("preset_cli.json");
+    let out_f1b_cli = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .env("OXIDENES_LIBRARY_DIR", &vault)
+        .env("OXIDENES_DISCOVERY_ROOTS", &empty_roots)
+        .args([
+            "--headless",
+            "--headless-menu",
+            "--crt-preset",
+            "trinitron-90",
+            "--config",
+        ])
+        .arg(&cfg_path)
+        .args([
+            "--frames",
+            "8",
+            "--input-script",
+            "wait:2; tap:menu:vol-; wait:2",
+            "--report-json",
+        ])
+        .arg(&r_preset_cli)
+        .output()
+        .expect("run --crt-preset CLI override isolation test");
+    assert!(out_f1b_cli.status.success());
+    let cfg_after_cli: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(cfg_after_cli["audio_volume"], 95);
+    assert_eq!(cfg_after_cli["last_crt_screen_preset"], "living_room89");
+    assert_eq!(cfg_after_cli["crt_config"]["signal_mode"], "ntsc_composite");
+
+    let r_preset_tap = root.join("preset_tap.json");
+    let out_f1b_tap = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .env("OXIDENES_LIBRARY_DIR", &vault)
+        .env("OXIDENES_DISCOVERY_ROOTS", &empty_roots)
+        .args(["--headless", "--headless-menu", "--config"])
+        .arg(&cfg_path)
+        .args([
+            "--frames",
+            "8",
+            "--input-script",
+            "wait:2; tap:menu:preset; wait:2",
+            "--report-json",
+        ])
+        .arg(&r_preset_tap)
+        .output()
+        .expect("run tap:menu:preset cycle test");
+    assert!(out_f1b_tap.status.success());
+    let cfg_after_preset: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(cfg_after_preset["last_crt_screen_preset"], "trinitron90");
+    assert_eq!(cfg_after_preset["crt_config"]["signal_mode"], "s_video");
+    assert_eq!(
+        cfg_after_preset["crt_config"]["mask_mode"],
+        "ApertureGrille"
+    );
+
     // F2. Physical TV PWR on Home enters CRT Standby (smoked glass + 3D upper-left softbox + ruby-red LED),
     //     and non-Power inputs (menu:a / A) do NOT wake the TV.
     write_test_config(&cfg_path, Some(&roms_dir));

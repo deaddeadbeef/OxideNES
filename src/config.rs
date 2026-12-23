@@ -163,15 +163,25 @@ pub enum VideoFilterPreset {
     RfChannel3,
     SVideo,
     RgbPvm,
+    VhsTape,
+    ArcadeRgb,
+    Bw1970sTv,
+    GreenPhosphor,
+    AmberPhosphor,
     RawPixels,
 }
 
 impl VideoFilterPreset {
-    pub const ALL: [VideoFilterPreset; 5] = [
+    pub const ALL: [VideoFilterPreset; 10] = [
         Self::NtscComposite,
         Self::RfChannel3,
         Self::SVideo,
         Self::RgbPvm,
+        Self::VhsTape,
+        Self::ArcadeRgb,
+        Self::Bw1970sTv,
+        Self::GreenPhosphor,
+        Self::AmberPhosphor,
         Self::RawPixels,
     ];
 
@@ -195,6 +205,15 @@ impl VideoFilterPreset {
             }
             "svideo" | "s-video" | "s_video" | "yc" => Some(Self::SVideo),
             "rgb" | "pvm" | "rgb-pvm" | "rgb_pvm" | "studio" => Some(Self::RgbPvm),
+            "vhs" | "vhs-tape" | "vhs_tape" | "vcr" => Some(Self::VhsTape),
+            "arcade" | "arcade-rgb" | "arcade_rgb" | "jamma" => Some(Self::ArcadeRgb),
+            "bw" | "b&w" | "bw-70s" | "bw_70s" | "bw1970s" | "bw-1970s" | "bw_1970s" | "70s-bw"
+            | "mono" | "monochrome" => Some(Self::Bw1970sTv),
+            "green" | "p1" | "green-p1" | "green_p1" | "green-phosphor" | "green_phosphor"
+            | "terminal" => Some(Self::GreenPhosphor),
+            "amber" | "p3" | "amber-p3" | "amber_p3" | "amber-phosphor" | "amber_phosphor" => {
+                Some(Self::AmberPhosphor)
+            }
             "off" | "raw" | "none" | "pixels" | "raw-pixels" | "raw_pixels" => {
                 Some(Self::RawPixels)
             }
@@ -208,6 +227,11 @@ impl VideoFilterPreset {
             Self::RfChannel3 => "FILTER: <RF CH.03 87>",
             Self::SVideo => "FILTER: <S-VIDEO Y/C>",
             Self::RgbPvm => "FILTER: <RGB STUDIO>",
+            Self::VhsTape => "FILTER: <VHS VCR DECK>",
+            Self::ArcadeRgb => "FILTER: <ARCADE RGB>",
+            Self::Bw1970sTv => "FILTER: <70S B&W TV>",
+            Self::GreenPhosphor => "FILTER: <GREEN P1 CRT>",
+            Self::AmberPhosphor => "FILTER: <AMBER P3 CRT>",
             Self::RawPixels => "FILTER: <RAW PIXELS>",
         }
     }
@@ -218,6 +242,11 @@ impl VideoFilterPreset {
             Self::RfChannel3 => "CRT: <RF CH03>",
             Self::SVideo => "CRT: <S-VIDEO>",
             Self::RgbPvm => "CRT: <RGB PVM>",
+            Self::VhsTape => "CRT: <VHS VCR>",
+            Self::ArcadeRgb => "CRT: <ARC RGB>",
+            Self::Bw1970sTv => "CRT: <70S B&W>",
+            Self::GreenPhosphor => "CRT: <GRN  P1>",
+            Self::AmberPhosphor => "CRT: <AMB  P3>",
             Self::RawPixels => "CRT: <  OFF  >",
         }
     }
@@ -228,6 +257,11 @@ impl VideoFilterPreset {
             Self::RfChannel3 => "FILTER: RF CH.03 (87 TV)",
             Self::SVideo => "FILTER: S-VIDEO CRT",
             Self::RgbPvm => "FILTER: RGB STUDIO PVM",
+            Self::VhsTape => "FILTER: VHS VCR DECK",
+            Self::ArcadeRgb => "FILTER: ARCADE RGB CAB",
+            Self::Bw1970sTv => "FILTER: 70S B&W TV",
+            Self::GreenPhosphor => "FILTER: GREEN P1 PHOSPHOR",
+            Self::AmberPhosphor => "FILTER: AMBER P3 PHOSPHOR",
             Self::RawPixels => "FILTER: RAW PIXELS (OFF)",
         }
     }
@@ -238,7 +272,316 @@ impl VideoFilterPreset {
             Self::RfChannel3 => ("CH 03", "RF ANT"),
             Self::SVideo => ("VIDEO 2", "S-VIDEO"),
             Self::RgbPvm => ("RGB IN", "PVM 240P"),
+            Self::VhsTape => ("VCR SP", "VHS TAPE"),
+            Self::ArcadeRgb => ("JAMMA", "ARC RGB"),
+            Self::Bw1970sTv => ("CH 04", "B&W 1977"),
+            Self::GreenPhosphor => ("MON P1", "GRN CRT"),
+            Self::AmberPhosphor => ("MON P3", "AMB CRT"),
             Self::RawPixels => ("DIRECT", "CRT OFF"),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CrtScreenPreset {
+    #[default]
+    LivingRoom89,
+    Trinitron90,
+    Bedroom13Rf86,
+    BasementWood82,
+    VhsVcrDeck91,
+    ArcadeCab83,
+    SonyPvm20M2,
+    BwPortable77,
+    GreenTerminal84,
+    AmberMonitor85,
+}
+
+impl CrtScreenPreset {
+    pub const ALL: [CrtScreenPreset; 10] = [
+        Self::LivingRoom89,
+        Self::Trinitron90,
+        Self::Bedroom13Rf86,
+        Self::BasementWood82,
+        Self::VhsVcrDeck91,
+        Self::ArcadeCab83,
+        Self::SonyPvm20M2,
+        Self::BwPortable77,
+        Self::GreenTerminal84,
+        Self::AmberMonitor85,
+    ];
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&p| p == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let idx = Self::ALL.iter().position(|&p| p == self).unwrap_or(0);
+        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+
+    pub fn parse_cli(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "living-room-89" | "living_room_89" | "living-room" | "living_room" | "living89"
+            | "default" => Some(Self::LivingRoom89),
+            "trinitron-90" | "trinitron_90" | "trinitron" | "xbr90" => Some(Self::Trinitron90),
+            "bedroom-13-rf-86" | "bedroom_13_rf_86" | "bedroom-rf" | "bedroom_rf" | "bedroom13"
+            | "bedroom" | "13in" => Some(Self::Bedroom13Rf86),
+            "basement-wood-82" | "basement_wood_82" | "basement" | "woodgrain" | "wood82" => {
+                Some(Self::BasementWood82)
+            }
+            "vhs-vcr-deck-91" | "vhs_vcr_deck_91" | "vhs-deck" | "vhs_deck" | "vhs" | "vcr" => {
+                Some(Self::VhsVcrDeck91)
+            }
+            "arcade-cab-83" | "arcade_cab_83" | "arcade-cab" | "arcade_cab" | "arcade"
+            | "cab83" => Some(Self::ArcadeCab83),
+            "sony-pvm-20m2" | "sony_pvm_20m2" | "pvm-20m2" | "pvm_20m2" | "pvm" | "studio" => {
+                Some(Self::SonyPvm20M2)
+            }
+            "bw-portable-77" | "bw_portable_77" | "bw-77" | "bw_77" | "bw77" | "bw" | "b&w" => {
+                Some(Self::BwPortable77)
+            }
+            "green-terminal-84" | "green_terminal_84" | "green-p1" | "green_p1" | "green"
+            | "p1" | "terminal" => Some(Self::GreenTerminal84),
+            "amber-monitor-85" | "amber_monitor_85" | "amber-p3" | "amber_p3" | "amber" | "p3" => {
+                Some(Self::AmberMonitor85)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn crt_settings_label(self) -> &'static str {
+        match self {
+            Self::LivingRoom89 => "<LIVING RM 89>",
+            Self::Trinitron90 => "<TRINITRON 90>",
+            Self::Bedroom13Rf86 => "<BEDROOM 13IN>",
+            Self::BasementWood82 => "<BASEMENT  82>",
+            Self::VhsVcrDeck91 => "<VHS VCR DECK>",
+            Self::ArcadeCab83 => "<ARCADE CAB83>",
+            Self::SonyPvm20M2 => "<SONY PVM 20M>",
+            Self::BwPortable77 => "<70S B&W PORT>",
+            Self::GreenTerminal84 => "<GREEN P1 MON>",
+            Self::AmberMonitor85 => "<AMBER P3 MON>",
+        }
+    }
+
+    pub fn settings_row_label(self) -> &'static str {
+        match self {
+            Self::LivingRoom89 => "PRESET: <LIVING RM 89>",
+            Self::Trinitron90 => "PRESET: <TRINITRON 90>",
+            Self::Bedroom13Rf86 => "PRESET: <BEDROOM 13IN>",
+            Self::BasementWood82 => "PRESET: <BASEMENT  82>",
+            Self::VhsVcrDeck91 => "PRESET: <VHS VCR DECK>",
+            Self::ArcadeCab83 => "PRESET: <ARCADE CAB83>",
+            Self::SonyPvm20M2 => "PRESET: <SONY PVM 20M>",
+            Self::BwPortable77 => "PRESET: <70S B&W PORT>",
+            Self::GreenTerminal84 => "PRESET: <GREEN P1 MON>",
+            Self::AmberMonitor85 => "PRESET: <AMBER P3 MON>",
+        }
+    }
+
+    pub fn osd_lines(self) -> (&'static str, &'static str) {
+        match self {
+            Self::LivingRoom89 => ("PRESET 1", "LIV RM89"),
+            Self::Trinitron90 => ("PRESET 2", "TRINIT90"),
+            Self::Bedroom13Rf86 => ("PRESET 3", "BED 13IN"),
+            Self::BasementWood82 => ("PRESET 4", "BSMNT 82"),
+            Self::VhsVcrDeck91 => ("PRESET 5", "VHS DECK"),
+            Self::ArcadeCab83 => ("PRESET 6", "ARCD CAB"),
+            Self::SonyPvm20M2 => ("PRESET 7", "PVM 20M2"),
+            Self::BwPortable77 => ("PRESET 8", "B&W 1977"),
+            Self::GreenTerminal84 => ("PRESET 9", "GREEN P1"),
+            Self::AmberMonitor85 => ("PRESET 0", "AMBER P3"),
+        }
+    }
+
+    /// Returns `(barrel_distortion, glass_intensity, crt_config)` for this preset.
+    pub fn recipe(self) -> (bool, u8, CrtConfig) {
+        use crate::rendering::{CrtMaskMode, CrtSignalMode};
+        match self {
+            Self::LivingRoom89 => (true, 60, CrtConfig::default()),
+            Self::Trinitron90 => (
+                true,
+                70,
+                CrtConfig {
+                    signal_mode: CrtSignalMode::SVideo,
+                    mask_mode: CrtMaskMode::ApertureGrille,
+                    mask_intensity: 50,
+                    scanline_intensity: 50,
+                    phosphor_warmth: 40,
+                    glow_intensity: 45,
+                    afterglow: 10,
+                    blur_amount: 30,
+                    rgb_fringe: 10,
+                    curvature_strength: 45,
+                    vignette_strength: 10,
+                    color_saturation: 10,
+                    brightness: -5,
+                    contrast: 10,
+                },
+            ),
+            Self::Bedroom13Rf86 => (
+                true,
+                70,
+                CrtConfig {
+                    signal_mode: CrtSignalMode::RfChannel3,
+                    mask_mode: CrtMaskMode::CoarseSlot,
+                    mask_intensity: 75,
+                    scanline_intensity: 45,
+                    phosphor_warmth: 45,
+                    glow_intensity: 55,
+                    afterglow: 5,
+                    blur_amount: 20,
+                    rgb_fringe: 35,
+                    curvature_strength: 48,
+                    vignette_strength: 30,
+                    color_saturation: 5,
+                    brightness: 0,
+                    contrast: 5,
+                },
+            ),
+            Self::BasementWood82 => (
+                true,
+                65,
+                CrtConfig {
+                    signal_mode: CrtSignalMode::NtscComposite,
+                    mask_mode: CrtMaskMode::CoarseSlot,
+                    mask_intensity: 70,
+                    scanline_intensity: 50,
+                    phosphor_warmth: 70,
+                    glow_intensity: 60,
+                    afterglow: 15,
+                    blur_amount: 25,
+                    rgb_fringe: 25,
+                    curvature_strength: 42,
+                    vignette_strength: 35,
+                    color_saturation: -10,
+                    brightness: -5,
+                    contrast: 8,
+                },
+            ),
+            Self::VhsVcrDeck91 => (
+                true,
+                65,
+                CrtConfig {
+                    signal_mode: CrtSignalMode::VhsTape,
+                    mask_mode: CrtMaskMode::SlotMask,
+                    mask_intensity: 55,
+                    scanline_intensity: 40,
+                    phosphor_warmth: 45,
+                    glow_intensity: 50,
+                    afterglow: 20,
+                    blur_amount: 35,
+                    rgb_fringe: 20,
+                    curvature_strength: 36,
+                    vignette_strength: 26,
+                    color_saturation: 15,
+                    brightness: -2,
+                    contrast: 6,
+                },
+            ),
+            Self::ArcadeCab83 => (
+                true,
+                75,
+                CrtConfig {
+                    signal_mode: CrtSignalMode::ArcadeRgb,
+                    mask_mode: CrtMaskMode::ArcadeDot,
+                    mask_intensity: 80,
+                    scanline_intensity: 65,
+                    phosphor_warmth: 30,
+                    glow_intensity: 70,
+                    afterglow: 10,
+                    blur_amount: 10,
+                    rgb_fringe: 25,
+                    curvature_strength: 46,
+                    vignette_strength: 32,
+                    color_saturation: 20,
+                    brightness: -4,
+                    contrast: 18,
+                },
+            ),
+            Self::SonyPvm20M2 => (
+                true,
+                40,
+                CrtConfig {
+                    signal_mode: CrtSignalMode::RgbPvm,
+                    mask_mode: CrtMaskMode::ApertureGrille,
+                    mask_intensity: 70,
+                    scanline_intensity: 70,
+                    phosphor_warmth: 15,
+                    glow_intensity: 35,
+                    afterglow: 0,
+                    blur_amount: 0,
+                    rgb_fringe: 0,
+                    curvature_strength: 16,
+                    vignette_strength: 12,
+                    color_saturation: 5,
+                    brightness: 0,
+                    contrast: 12,
+                },
+            ),
+            Self::BwPortable77 => (
+                true,
+                75,
+                CrtConfig {
+                    signal_mode: CrtSignalMode::Bw1970sTv,
+                    mask_mode: CrtMaskMode::Off,
+                    mask_intensity: 0,
+                    scanline_intensity: 55,
+                    phosphor_warmth: 15,
+                    glow_intensity: 55,
+                    afterglow: 20,
+                    blur_amount: 25,
+                    rgb_fringe: 0,
+                    curvature_strength: 50,
+                    vignette_strength: 38,
+                    color_saturation: 0,
+                    brightness: -3,
+                    contrast: 22,
+                },
+            ),
+            Self::GreenTerminal84 => (
+                true,
+                65,
+                CrtConfig {
+                    signal_mode: CrtSignalMode::GreenPhosphor,
+                    mask_mode: CrtMaskMode::Off,
+                    mask_intensity: 0,
+                    scanline_intensity: 65,
+                    phosphor_warmth: 0,
+                    glow_intensity: 75,
+                    afterglow: 75,
+                    blur_amount: 15,
+                    rgb_fringe: 0,
+                    curvature_strength: 40,
+                    vignette_strength: 32,
+                    color_saturation: 0,
+                    brightness: -4,
+                    contrast: 20,
+                },
+            ),
+            Self::AmberMonitor85 => (
+                true,
+                65,
+                CrtConfig {
+                    signal_mode: CrtSignalMode::AmberPhosphor,
+                    mask_mode: CrtMaskMode::Off,
+                    mask_intensity: 0,
+                    scanline_intensity: 60,
+                    phosphor_warmth: 0,
+                    glow_intensity: 70,
+                    afterglow: 60,
+                    blur_amount: 10,
+                    rgb_fringe: 0,
+                    curvature_strength: 38,
+                    vignette_strength: 30,
+                    color_saturation: 0,
+                    brightness: -2,
+                    contrast: 18,
+                },
+            ),
         }
     }
 }
@@ -370,6 +713,8 @@ pub struct EmulatorConfig {
     #[serde(default)]
     pub analog_crt_default_applied: bool,
     #[serde(default)]
+    pub last_crt_screen_preset: CrtScreenPreset,
+    #[serde(default)]
     pub tv_cabinet_theme: TvCabinetTheme,
     /// When `--tv-theme` overrides the cabinet in memory, stores the persisted
     /// theme so unrelated saves never overwrite disk until the user explicitly
@@ -381,6 +726,12 @@ pub struct EmulatorConfig {
     /// the user explicitly changes the filter or signal mode in UI.
     #[serde(skip)]
     pub unsaved_filter_persisted: Option<(bool, CrtSignalMode)>,
+    /// When `--crt-preset` overrides the full CRT screen state in memory, stores
+    /// the persisted `(crt_enabled, barrel_distortion, glass_intensity, crt_config,
+    /// last_crt_screen_preset)` so unrelated saves never overwrite disk until the
+    /// user explicitly edits CRT settings in UI.
+    #[serde(skip)]
+    pub unsaved_crt_preset_persisted: Option<(bool, bool, u8, CrtConfig, CrtScreenPreset)>,
 }
 
 impl EmulatorConfig {
@@ -405,6 +756,11 @@ impl EmulatorConfig {
                 CrtSignalMode::RfChannel3 => VideoFilterPreset::RfChannel3,
                 CrtSignalMode::SVideo => VideoFilterPreset::SVideo,
                 CrtSignalMode::RgbPvm => VideoFilterPreset::RgbPvm,
+                CrtSignalMode::VhsTape => VideoFilterPreset::VhsTape,
+                CrtSignalMode::ArcadeRgb => VideoFilterPreset::ArcadeRgb,
+                CrtSignalMode::Bw1970sTv => VideoFilterPreset::Bw1970sTv,
+                CrtSignalMode::GreenPhosphor => VideoFilterPreset::GreenPhosphor,
+                CrtSignalMode::AmberPhosphor => VideoFilterPreset::AmberPhosphor,
             }
         }
     }
@@ -427,6 +783,26 @@ impl EmulatorConfig {
                 self.crt_enabled = true;
                 self.crt_config.signal_mode = CrtSignalMode::RgbPvm;
             }
+            VideoFilterPreset::VhsTape => {
+                self.crt_enabled = true;
+                self.crt_config.signal_mode = CrtSignalMode::VhsTape;
+            }
+            VideoFilterPreset::ArcadeRgb => {
+                self.crt_enabled = true;
+                self.crt_config.signal_mode = CrtSignalMode::ArcadeRgb;
+            }
+            VideoFilterPreset::Bw1970sTv => {
+                self.crt_enabled = true;
+                self.crt_config.signal_mode = CrtSignalMode::Bw1970sTv;
+            }
+            VideoFilterPreset::GreenPhosphor => {
+                self.crt_enabled = true;
+                self.crt_config.signal_mode = CrtSignalMode::GreenPhosphor;
+            }
+            VideoFilterPreset::AmberPhosphor => {
+                self.crt_enabled = true;
+                self.crt_config.signal_mode = CrtSignalMode::AmberPhosphor;
+            }
             VideoFilterPreset::RawPixels => {
                 self.crt_enabled = false;
             }
@@ -435,7 +811,11 @@ impl EmulatorConfig {
 
     pub fn apply_cli_filter_override(&mut self, preset: VideoFilterPreset) {
         if self.unsaved_filter_persisted.is_none() {
-            self.unsaved_filter_persisted = Some((self.crt_enabled, self.crt_config.signal_mode));
+            let persisted = match self.unsaved_crt_preset_persisted {
+                Some((crt_enabled, _, _, ref crt_cfg, _)) => (crt_enabled, crt_cfg.signal_mode),
+                None => (self.crt_enabled, self.crt_config.signal_mode),
+            };
+            self.unsaved_filter_persisted = Some(persisted);
         }
         self.apply_video_filter_fields(preset);
     }
@@ -443,20 +823,81 @@ impl EmulatorConfig {
     pub fn set_video_filter_preset_persisted(&mut self, preset: VideoFilterPreset) {
         self.apply_video_filter_fields(preset);
         self.unsaved_filter_persisted = None;
+        self.unsaved_crt_preset_persisted = None;
     }
 
     pub fn set_signal_mode_persisted(&mut self, mode: CrtSignalMode) {
         self.crt_enabled = true;
         self.crt_config.signal_mode = mode;
         self.unsaved_filter_persisted = None;
+        self.unsaved_crt_preset_persisted = None;
+    }
+
+    pub fn active_crt_screen_preset(&self) -> Option<CrtScreenPreset> {
+        if !self.crt_enabled {
+            return None;
+        }
+        CrtScreenPreset::ALL.into_iter().find(|&preset| {
+            let (barrel, glass, cfg) = preset.recipe();
+            self.barrel_distortion == barrel
+                && self.glass_intensity == glass
+                && self.crt_config == cfg
+        })
+    }
+
+    pub fn crt_screen_preset_settings_label(&self) -> &'static str {
+        match self.active_crt_screen_preset() {
+            Some(preset) => preset.settings_row_label(),
+            None => "PRESET: <CUSTOM>",
+        }
+    }
+
+    pub fn crt_screen_preset_value_label(&self) -> &'static str {
+        match self.active_crt_screen_preset() {
+            Some(preset) => preset.crt_settings_label(),
+            None => "<CUSTOM>",
+        }
+    }
+
+    pub fn apply_crt_screen_preset(&mut self, preset: CrtScreenPreset) {
+        let (barrel, glass, cfg) = preset.recipe();
+        self.crt_enabled = true;
+        self.barrel_distortion = barrel;
+        self.glass_intensity = glass;
+        self.crt_config = cfg;
+        self.last_crt_screen_preset = preset;
+    }
+
+    pub fn apply_cli_crt_preset_override(&mut self, preset: CrtScreenPreset) {
+        if self.unsaved_crt_preset_persisted.is_none() {
+            self.unsaved_crt_preset_persisted = Some((
+                self.crt_enabled,
+                self.barrel_distortion,
+                self.glass_intensity,
+                self.crt_config.clone(),
+                self.last_crt_screen_preset,
+            ));
+        }
+        self.apply_crt_screen_preset(preset);
+    }
+
+    pub fn set_crt_screen_preset_persisted(&mut self, preset: CrtScreenPreset) {
+        self.apply_crt_screen_preset(preset);
+        self.unsaved_filter_persisted = None;
+        self.unsaved_crt_preset_persisted = None;
+    }
+
+    pub fn step_crt_screen_preset(&mut self, forward: bool) -> CrtScreenPreset {
+        let base = self
+            .active_crt_screen_preset()
+            .unwrap_or(self.last_crt_screen_preset);
+        let next = if forward { base.next() } else { base.prev() };
+        self.set_crt_screen_preset_persisted(next);
+        next
     }
 
     pub fn reset_crt_defaults(&mut self) {
-        self.crt_enabled = true;
-        self.barrel_distortion = true;
-        self.glass_intensity = 60;
-        self.crt_config = CrtConfig::default();
-        self.unsaved_filter_persisted = None;
+        self.set_crt_screen_preset_persisted(CrtScreenPreset::LivingRoom89);
     }
 }
 
@@ -544,9 +985,11 @@ impl Default for EmulatorConfig {
             tv_curved_default_applied: true,
             controller_ab_default_applied: true,
             analog_crt_default_applied: true,
+            last_crt_screen_preset: CrtScreenPreset::default(),
             tv_cabinet_theme: TvCabinetTheme::default(),
             unsaved_tv_theme_persisted: None,
             unsaved_filter_persisted: None,
+            unsaved_crt_preset_persisted: None,
         }
     }
 }
@@ -678,23 +1121,35 @@ pub fn save_config_to_path(cfg: &EmulatorConfig, path: &Path) {
         let _ = fs::create_dir_all(dir);
     }
     let persisted_copy;
-    let to_write =
-        if cfg.unsaved_tv_theme_persisted.is_some() || cfg.unsaved_filter_persisted.is_some() {
-            let mut copy = cfg.clone();
-            if let Some(persisted) = cfg.unsaved_tv_theme_persisted {
-                copy.tv_cabinet_theme = persisted;
-                copy.unsaved_tv_theme_persisted = None;
-            }
-            if let Some((crt_enabled, signal_mode)) = cfg.unsaved_filter_persisted {
-                copy.crt_enabled = crt_enabled;
-                copy.crt_config.signal_mode = signal_mode;
-                copy.unsaved_filter_persisted = None;
-            }
-            persisted_copy = copy;
-            &persisted_copy
-        } else {
-            cfg
-        };
+    let to_write = if cfg.unsaved_tv_theme_persisted.is_some()
+        || cfg.unsaved_filter_persisted.is_some()
+        || cfg.unsaved_crt_preset_persisted.is_some()
+    {
+        let mut copy = cfg.clone();
+        if let Some(persisted) = cfg.unsaved_tv_theme_persisted {
+            copy.tv_cabinet_theme = persisted;
+            copy.unsaved_tv_theme_persisted = None;
+        }
+        if let Some((crt_enabled, signal_mode)) = cfg.unsaved_filter_persisted {
+            copy.crt_enabled = crt_enabled;
+            copy.crt_config.signal_mode = signal_mode;
+            copy.unsaved_filter_persisted = None;
+        }
+        if let Some((crt_enabled, barrel, glass, ref crt_cfg, last_preset)) =
+            cfg.unsaved_crt_preset_persisted
+        {
+            copy.crt_enabled = crt_enabled;
+            copy.barrel_distortion = barrel;
+            copy.glass_intensity = glass;
+            copy.crt_config = crt_cfg.clone();
+            copy.last_crt_screen_preset = last_preset;
+            copy.unsaved_crt_preset_persisted = None;
+        }
+        persisted_copy = copy;
+        &persisted_copy
+    } else {
+        cfg
+    };
     if let Ok(data) = serde_json::to_string_pretty(to_write) {
         let _ = fs::write(path, data);
     }
@@ -1232,6 +1687,16 @@ mod tests {
             ("s-video", VideoFilterPreset::SVideo),
             ("rgb", VideoFilterPreset::RgbPvm),
             ("pvm", VideoFilterPreset::RgbPvm),
+            ("vhs", VideoFilterPreset::VhsTape),
+            ("vcr", VideoFilterPreset::VhsTape),
+            ("arcade", VideoFilterPreset::ArcadeRgb),
+            ("jamma", VideoFilterPreset::ArcadeRgb),
+            ("bw", VideoFilterPreset::Bw1970sTv),
+            ("70s-bw", VideoFilterPreset::Bw1970sTv),
+            ("green", VideoFilterPreset::GreenPhosphor),
+            ("p1", VideoFilterPreset::GreenPhosphor),
+            ("amber", VideoFilterPreset::AmberPhosphor),
+            ("p3", VideoFilterPreset::AmberPhosphor),
             ("off", VideoFilterPreset::RawPixels),
             ("raw", VideoFilterPreset::RawPixels),
         ] {
@@ -1288,6 +1753,141 @@ mod tests {
         assert_eq!(reloaded.video_filter_preset(), VideoFilterPreset::RgbPvm);
         assert_eq!(reloaded.crt_config.scanline_intensity, 40);
         assert!(reloaded.analog_crt_default_applied);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn crt_screen_preset_applies_all_ten_recipes_and_detects_custom() {
+        let mut p = CrtScreenPreset::default();
+        assert_eq!(p, CrtScreenPreset::LivingRoom89);
+        for expected in CrtScreenPreset::ALL {
+            assert_eq!(p, expected);
+            assert!(expected.crt_settings_label().len() <= 14);
+            assert!(expected.settings_row_label().len() <= 24);
+            p = p.next();
+        }
+        assert_eq!(p, CrtScreenPreset::LivingRoom89);
+        for expected in CrtScreenPreset::ALL.into_iter().rev() {
+            p = p.prev();
+            assert_eq!(p, expected);
+        }
+
+        // Default EmulatorConfig matches LivingRoom89 exactly.
+        let mut cfg = EmulatorConfig::default();
+        assert_eq!(
+            cfg.active_crt_screen_preset(),
+            Some(CrtScreenPreset::LivingRoom89)
+        );
+
+        // Verify all 10 recipes apply and round-trip active detection uniquely.
+        for preset in CrtScreenPreset::ALL {
+            cfg.set_crt_screen_preset_persisted(preset);
+            assert_eq!(cfg.active_crt_screen_preset(), Some(preset));
+            assert_eq!(cfg.last_crt_screen_preset, preset);
+            assert_eq!(
+                cfg.crt_screen_preset_value_label(),
+                preset.crt_settings_label()
+            );
+            assert_eq!(
+                cfg.crt_screen_preset_settings_label(),
+                preset.settings_row_label()
+            );
+        }
+
+        // Verify Trinitron90 matches the exact screenshot sliders.
+        cfg.set_crt_screen_preset_persisted(CrtScreenPreset::Trinitron90);
+        assert_eq!(cfg.crt_config.signal_mode, CrtSignalMode::SVideo);
+        assert_eq!(
+            cfg.crt_config.mask_mode,
+            crate::rendering::CrtMaskMode::ApertureGrille
+        );
+        assert_eq!(cfg.crt_config.mask_intensity, 50);
+        assert_eq!(cfg.crt_config.scanline_intensity, 50);
+        assert_eq!(cfg.crt_config.phosphor_warmth, 40);
+        assert_eq!(cfg.crt_config.glow_intensity, 45);
+        assert_eq!(cfg.crt_config.afterglow, 10);
+        assert_eq!(cfg.crt_config.blur_amount, 30);
+        assert_eq!(cfg.crt_config.rgb_fringe, 10);
+        assert_eq!(cfg.crt_config.curvature_strength, 45);
+        assert_eq!(cfg.crt_config.vignette_strength, 10);
+        assert_eq!(cfg.glass_intensity, 70);
+        assert_eq!(cfg.crt_config.color_saturation, 10);
+        assert_eq!(cfg.crt_config.brightness, -5);
+        assert_eq!(cfg.crt_config.contrast, 10);
+
+        // Tweaking a single slider triggers <CUSTOM> and stepping resumes from last preset.
+        cfg.crt_config.afterglow = 25;
+        assert_eq!(cfg.active_crt_screen_preset(), None);
+        assert_eq!(cfg.crt_screen_preset_value_label(), "<CUSTOM>");
+        assert_eq!(cfg.crt_screen_preset_settings_label(), "PRESET: <CUSTOM>");
+        let stepped = cfg.step_crt_screen_preset(true);
+        assert_eq!(stepped, CrtScreenPreset::Bedroom13Rf86);
+
+        // CLI preset override + optional CLI filter override preserves true on-disk state.
+        let path = temp_config_path("cli_crt_preset_override");
+        let dir = path.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&dir).unwrap();
+        let mut disk = EmulatorConfig::default();
+        disk.set_crt_screen_preset_persisted(CrtScreenPreset::BasementWood82);
+        disk.audio_volume = 70;
+        save_config_to_path(&disk, &path);
+
+        disk.apply_cli_crt_preset_override(CrtScreenPreset::GreenTerminal84);
+        disk.apply_cli_filter_override(VideoFilterPreset::RawPixels);
+        disk.audio_volume = 35;
+        save_config_to_path(&disk, &path);
+
+        let after_unrelated = load_config_from_path(&path);
+        assert_eq!(after_unrelated.audio_volume, 35);
+        assert!(after_unrelated.crt_enabled);
+        assert_eq!(
+            after_unrelated.active_crt_screen_preset(),
+            Some(CrtScreenPreset::BasementWood82)
+        );
+        assert_eq!(
+            after_unrelated.last_crt_screen_preset,
+            CrtScreenPreset::BasementWood82
+        );
+
+        // Editing a non-filter CRT control under dual overrides clears only the preset snapshot
+        // and must preserve the original on-disk filter (not the transient preset or --no-crt).
+        disk.glass_intensity = 80;
+        disk.unsaved_crt_preset_persisted = None;
+        save_config_to_path(&disk, &path);
+        let after_glass_edit = load_config_from_path(&path);
+        assert_eq!(after_glass_edit.glass_intensity, 80);
+        assert!(after_glass_edit.crt_enabled);
+        assert_eq!(
+            after_glass_edit.crt_config.signal_mode,
+            CrtSignalMode::NtscComposite
+        );
+
+        // Explicit UI reset clears overrides and persists LivingRoom89.
+        disk.reset_crt_defaults();
+        save_config_to_path(&disk, &path);
+        let after_reset = load_config_from_path(&path);
+        assert_eq!(
+            after_reset.active_crt_screen_preset(),
+            Some(CrtScreenPreset::LivingRoom89)
+        );
+
+        // CLI aliases parse cleanly.
+        for (raw, expected) in [
+            ("living-room-89", CrtScreenPreset::LivingRoom89),
+            ("trinitron-90", CrtScreenPreset::Trinitron90),
+            ("bedroom-rf", CrtScreenPreset::Bedroom13Rf86),
+            ("basement", CrtScreenPreset::BasementWood82),
+            ("vhs", CrtScreenPreset::VhsVcrDeck91),
+            ("arcade-cab", CrtScreenPreset::ArcadeCab83),
+            ("pvm-20m2", CrtScreenPreset::SonyPvm20M2),
+            ("bw-77", CrtScreenPreset::BwPortable77),
+            ("green-p1", CrtScreenPreset::GreenTerminal84),
+            ("amber-p3", CrtScreenPreset::AmberMonitor85),
+        ] {
+            assert_eq!(CrtScreenPreset::parse_cli(raw), Some(expected), "raw={raw}");
+        }
+        assert_eq!(CrtScreenPreset::parse_cli("nope"), None);
 
         let _ = fs::remove_dir_all(dir);
     }
