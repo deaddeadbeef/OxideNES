@@ -128,7 +128,7 @@ On first launch with zero external cartridges, **MetaOS** boots inside the CRT t
 | **Load Last Saved State** | `L`, `F9`, or `Ctrl/Cmd+Shift+S` | Tap `L` (`L1` / `LB` / `ZL`) |
 | **Multi-Speed VCR Rewind (hold)** | `Backspace` | **Hold `L + R`** (`L1+R1` / `LB+RB` / `ZL+ZR`) |
 | **Fast Forward (hold)** | `Tab` | - |
-| **Select Save Slot (`1..5`)** | `1..5`, `Ctrl/Cmd+1..5`, `F2-F4, F6` | Pause `LF/RT` or TV `CH - / +` |
+| **Select Save Slot (`1..5`)** | `1..5`, `Ctrl/Cmd+1..5`, `F2-F4, F6` | Pause Save/Load `LF/RT` or TV `CH - / +` |
 | **Pause & Quick Actions** | `Esc`, `Ctrl/Cmd+P`, Right-Click, `[MENU]` | `Home/Guide` or Tap `Start+Select` |
 | **Eject Cartridge -> MetaOS** | `Ctrl/Cmd+E` or Pause > Eject | Hold `Start+Select` (~1s) |
 | **Reset Game (with Rewind Undo)** | `F7 (x2)` or `Ctrl/Cmd+R` | Pause > `RESET GAME` (x2) |
@@ -138,7 +138,7 @@ On first launch with zero external cartridges, **MetaOS** boots inside the CRT t
 | **Cycle CRT Screen Preset (10)** | `Alt + F1` | `CRT SETTINGS > PRESET` |
 | **Cycle TV Cabinet Theme (6)** | `Shift + F1` | Pause `TV < >` or `SETTINGS` |
 | **Volume Down / Up (`±5%`)** | `-` / `=` | Click/Hold TV `VOL - / +` or Pause |
-| **Mute / Restore Audio** | `M` | Pause > `VOL` (Confirm) |
+| **Mute / Restore Audio** | `M` | Pause > `VOL` (Mute / 75%) |
 | **Brightness / Contrast** | `Shift + - / =` · `[` / `]` | `CRT SETTINGS` Sliders |
 | **Toggle TV Power (Standby)** | `Ctrl+Alt+P` / `Cmd+Opt+P` | Click TV `POWER` Button |
 | **Fullscreen / Perf / Help** | `F11` (`Alt+Enter`) / `F10` / `F12` | - |
@@ -162,7 +162,7 @@ Every physical control along the bottom television grille is live and clickable:
 
 | Function | Nintendo (`[NINTENDO B/A]`, Default) | Modern (`[MODERN A/X]`) | Keyboard Player 1 | Keyboard Player 2 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Confirm / Cancel (Menus)** | `A` / `B` (Switch convention) | `A` / `B` | `K` / `J` | `Period` / `Comma` |
+| **Confirm / Cancel (Menus)** | `A` / `B` (Switch convention) | `A` / `B` | `K` / `J` | - |
 | **NES A / NES B** | `East` / `South` face buttons | `South` / `West` face buttons | `K` / `J` | `Period` / `Comma` |
 | **Turbo A / Turbo B (~15 Hz)** | `North` / `West` | `East` / `North` | `Z` / `X` | `;` / `'` |
 | **Start / Select** | `Start` / `Select` | `Start` / `Select` | `Enter` / `Right Shift` | `/` / `Right Ctrl` |
@@ -211,15 +211,15 @@ Cycle live with **`Alt + F1`**, **CRT Settings > PRESET**, headless `menu:preset
 
 - **Video Signal & Phosphor Filters** (`F1`, TV `AV`, `--filter <MODE>`): `composite`, `rf`, `svideo`, `rgb`, `vhs`, `arcade`, `bw`, `green`, `amber`, `off` (monochrome modes automatically suppress color masks and chromatic aberration).
 - **Phosphor Masks**: `Shadow Mask`, `Aperture Grille`, `Slot Mask`, `Coarse 13" Slot`, `Arcade Delta-Dot` (plus `Off`).
-- **Tube Sliders** (`CRT SETTINGS`): `Glow`, `Scanlines`, `Mask`, `Afterglow`, `RGB Fringe`, `Color`, `Curvature`, `Glass`, `Brightness`, and `Contrast`, with automatic `<CUSTOM>` preset detection and one-click `RESET CRT DEFAULTS`.
+- **Tube Sliders** (`CRT SETTINGS`): `Scanlines`, `Phosphor`, `CRT Glow`, `Afterglow`, `Blur`, `RGB Fringe`, `Curvature`, `Vignette`, `Glass`, `Mask Int`, `Color`, `Brightness`, and `Contrast`, with automatic `<CUSTOM>` preset detection and one-click `RESET CRT DEFAULTS`.
 
 ---
 
 ## :: 05 // METAOS & IN-GAME PAUSE MENU
 
-1. **Play-First Console Navigation**: Point at **OXIDE RUNNER**, **OXIDE 3D**, or any game in **All Games** and press **`A` / `Start`** to launch right away (or pick **Continue Save** / **Start Over** when saves exist). Press **`D-Pad Right`** for **Game Info** with live `64x60` save-slot thumbnails across all 5 slots.
+1. **Play-First Console Navigation**: Point at **OXIDE RUNNER**, **OXIDE 3D**, or any game in **All Games** and press **`A` / `Start`** to launch right away (or pick **`Continue [Save N]`** / **`Start New Game`** when saves exist). Press **`D-Pad Right`** for **Game Info** with live `64x60` save-slot thumbnails across all 5 slots.
 2. **Centralized Symlink Vault (`~/.nes-emulator/roms/`)**: Pick **Find My Games** once or drag-and-drop `.nes` / `.zip` files onto the TV. A non-blocking background scan indexes cartridges via symlinks and `.nes.link` pointers with CRC32 deduplication and automatic broken-link self-healing.
-3. **1980s Full-Screen CRT Virtual Keyboard**: Push **`Up`** onto **`SEARCH:`** and press **`A`** (or press **`X`/`North`**, or click **`SEARCH:`**) in **All Games** or Game Genie entry for full D-pad character entry (`A-Z`, `0-9`, `SPC`, `RUB`, `CLR`, `QWE`/`ABC`, `END`).
+3. **1980s Full-Screen CRT Virtual Keyboard**: Push **`Up`** onto **`SEARCH:`** and press **`A`** (or press **`X`/`North`**, or click **`SEARCH:`**) in **All Games** for D-pad search entry (`A-Z`, `0-9`, `SPC`, `RUB`, `CLR`, `QWE`/`ABC`, `END`); Game Genie entry uses its 16-letter deck (`A,E,G,I,K,L,N,O,P,S,T,U,V,X,Y,Z`, plus `RUB`, `CLR`, `END`).
 4. **Full Mouse UX Support**: Right-click the CRT (or click the wake-on-move **`[MENU]`** pill) to pause, click or drag 10-tick OSD sliders, click **`[X]`** to clear search, click **`[UP ..]`** to navigate folders, and click every live front-panel TV button.
 5. **Unified 13-Item Pause & Quick Actions Modal**: Includes `Resume Game`, `Save State <N>`, `Load State <N>` (stays paused on empty slots), `Screenshot`, `VOL < ###% >`, `CRT: <FILTER>`, `TV: <THEME>`, two-step `Reset Game` (with automatic rewind undo snapshot), `Favorite`, inline **`Settings & Controls >`**, **`Tools & Extras >`** (Game Genie Cheats, LAN Netplay, Achievements, Lua 5.4 Scripts, `.nrec`/FM2 Recording), **`Shortcuts & Help >`**, and gold **`Eject Cartridge`** back to MetaOS.
 
@@ -233,7 +233,7 @@ Cycle live with **`Alt + F1`**, **CRT Settings > PRESET**, headless `menu:preset
 | **PPU** | Cycle-accurate 2C02 renderer, NTSC & PAL timing, automatic left-8-pixel overscan blanking detection (`PPUMASK` clip framing) |
 | **Audio (APU)** | 5 hardware channels (`Pulse 1`, `Pulse 2`, `Triangle`, `Noise`, `DMC`), high-precision resampling, mute restore, `±5%` step hotkeys |
 | **CRT Pipeline** | 6 photorealistic `1092x880` 3D TV cabinets, Q10 `512x240` analog YIQ/comb/RF/VHS shader, 10 presets, 5 masks, universal halation, 3D convex glass LUT, 32-zone Fresnel bezel reflections |
-| **Mapper Support** | iNES 1.0 / NES 2.0: `NROM (0)`, `MMC1 (1)`, `UxROM (2)`, `CNROM (3)`, `MMC3 (4)` with scanline IRQ, `AxROM (7)`, `MMC2 (9)`, `Color Dreams (11)`, `GxROM (66)`, `Camerica (71)` (banked 8 KB CHR-RAM on mappers `0`, `1`, `2`, `4`) |
+| **Mapper Support** | iNES 1.0 / NES 2.0 (20 mappers): `0` (NROM), `1` (MMC1), `2` (UxROM), `3` (CNROM), `4` (MMC3 IRQ), `5` (MMC5), `7` (AxROM), `9` (MMC2), `10` (MMC4), `11` (Color Dreams), `19` (Namco 163), `24`/`26` (VRC6), `34` (BNROM/NINA), `66` (GxROM), `69` (FME-7), `71` (Camerica), `79` (NINA-03/06), `85` (VRC7), `206` (Namco 108/DxROM); banked 8 KB CHR-RAM on mappers `1` and `4` (unbanked on `0` and `2`) |
 | **Extras & Tooling** | 30 fps (`~16s`, 480 snapshots) VCR Rewind with reversed audio, TCP Peer-to-Peer Netplay, Embedded Lua 5.4 (`mlua`), Hardware Diagnostic ROM, Headless CI Runner (`--headless`) |
 
 ### Headless & Scripting CLI
