@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.3.72] - 2026-12-23
+
+### Added
+- **Multi-Speed VCR Rewind & `Hold L + R` Controller Chord**: Upgraded `RewindBuffer` to 30 fps (`~16s`, 480 snapshots, 136 MB cap) with 1-to-1 reversed NES audio chunks, added `GamepadShoulderState` with a 5-frame (`~83 ms`) chord window so holding `L + R` (`L1+R1`, `LB+RB`, or `ZL+ZR`) engages `1x -> 2x -> 4x` VCR Rewind while quick single `L`/`R` taps keep Load/Save State, rendered helical-scan VHS tracking snow bars, AFC scanline pull, head-switch skew, 3px chroma lag, oxide dropouts, NEC-style OSD (`<< REW`, `<< REW 2X`, `[] STOP`, `> PLAY`), `MM:SS:FF` counter, and tape capacity gauge inside `crt_buffer` before curved glass compositing, and added solenoid clicks plus continuous reversed low-pass audio with motor hum and drum swish.
+
+### Changed
+- **Headless Rewind DSL, Paused Chord Guards & Eject Hygiene**: Added headless `rewind` / `rew` / `pad_lr` / `vcr_rewind` tokens and `menu:pad_l+menu:pad_r` chord support, blocked simultaneous `QuickLoad` and `QuickSave` while paused, cleared `RewindBuffer` and canceled active VCR state across all GUI and headless eject, load, reset, pause, and standby transitions, and documented `Hold L + R` across in-game menus, help overlays, CLI `--help`, `README.md`, and `docs/USER_GUIDE.md`.
+
 ## [0.3.71] - 2026-12-23
 
 ### Added
