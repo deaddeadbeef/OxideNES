@@ -1669,7 +1669,7 @@ struct GamepadShoulderState {
 impl GamepadShoulderState {
     fn suppress_until_release(&mut self, pad_l_held: bool, pad_r_held: bool) {
         self.phase = if pad_l_held || pad_r_held {
-            GamepadShoulderPhase::ReleasingRewind
+            GamepadShoulderPhase::SingleLatched
         } else {
             GamepadShoulderPhase::Idle
         };
@@ -2659,9 +2659,10 @@ impl VcrRewindRuntime {
         self.is_rewinding = true;
         self.hold_frames = self.hold_frames.saturating_add(1);
         self.visual_tick = self.visual_tick.wrapping_add(1);
-        self.rev_audio_scratch.clear();
-
         let target_pops = snapshots_to_pop_for_hold_frame(self.hold_frames);
+        if target_pops > 0 {
+            self.rev_audio_scratch.clear();
+        }
         let mut popped = 0usize;
         for _ in 0..target_pops {
             let out_audio = if collect_audio {
@@ -7327,14 +7328,14 @@ fn push_vcr_rewind_frame_audio<P: ringbuf::traits::Producer<Item = f32>>(
     sample_rate: u32,
     volume: f32,
     target_fill: usize,
-    popped_snapshots: usize,
+    tape_active: bool,
 ) {
     if target_fill > 0 && producer.occupied_len() >= target_fill * 2 {
         return;
     }
     let sr = sample_rate.max(8_000) as f32;
     let n = (sample_rate.max(8_000) / 60) as usize;
-    if volume <= 0.0001 || popped_snapshots == 0 {
+    if volume <= 0.0001 || !tape_active {
         for _ in 0..n {
             let _ = producer.try_push(0.0);
         }
@@ -7344,6 +7345,16 @@ fn push_vcr_rewind_frame_audio<P: ringbuf::traits::Producer<Item = f32>>(
     let fast_shuttle = runtime.hold_frames > 120;
     let motor_hz = if fast_shuttle { 168.0 } else { 118.0 };
     let rev_len = runtime.rev_audio_scratch.len();
+    let (slice_start, slice_len) = if rev_len >= 2 && (1..=18).contains(&runtime.hold_frames) {
+        let half = rev_len / 2;
+        if runtime.hold_frames % 2 == 1 {
+            (0, half)
+        } else {
+            (half, rev_len - half)
+        }
+    } else {
+        (0, rev_len)
+    };
     const LP_ALPHA: f32 = 0.42;
 
     for i in 0..n {
@@ -7351,15 +7362,15 @@ fn push_vcr_rewind_frame_audio<P: ringbuf::traits::Producer<Item = f32>>(
         runtime.motor_phase = (runtime.motor_phase + motor_hz / sr).fract();
         runtime.drum_phase = (runtime.drum_phase + 18.0 / sr).fract();
 
-        let reversed = if rev_len > 0 {
+        let reversed = if slice_len > 0 {
             let flutter = 1.0 + (runtime.wow_phase * std::f32::consts::TAU).sin() * 0.008;
-            let pos = ((i as f32 / n.max(1) as f32) * rev_len as f32 * flutter)
-                .clamp(0.0, (rev_len - 1) as f32);
+            let pos = ((i as f32 / n.max(1) as f32) * slice_len as f32 * flutter)
+                .clamp(0.0, (slice_len - 1) as f32);
             let idx0 = pos as usize;
-            let idx1 = (idx0 + 1).min(rev_len - 1);
+            let idx1 = (idx0 + 1).min(slice_len - 1);
             let frac = pos - idx0 as f32;
-            let raw = runtime.rev_audio_scratch[idx0] * (1.0 - frac)
-                + runtime.rev_audio_scratch[idx1] * frac;
+            let raw = runtime.rev_audio_scratch[slice_start + idx0] * (1.0 - frac)
+                + runtime.rev_audio_scratch[slice_start + idx1] * frac;
             runtime.tape_lp += LP_ALPHA * (raw - runtime.tape_lp);
             runtime.tape_lp * 0.52 * vol
         } else {
@@ -14409,13 +14420,13 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                                 compositor.osd_timer = 105;
                             }
                         }
-                        let pad_lr_chord = !game_ui.paused
-                            && frame_input
-                                .menu_events
-                                .contains(&HeadlessMenuEvent::QuickSave)
+                        let both_lr = frame_input
+                            .menu_events
+                            .contains(&HeadlessMenuEvent::QuickSave)
                             && frame_input
                                 .menu_events
                                 .contains(&HeadlessMenuEvent::QuickLoad);
+                        let pad_lr_chord = !game_ui.paused && both_lr;
                         let headless_rewinding = !game_ui.paused
                             && !tv_standby.active
                             && (frame_input.rewind
@@ -14424,7 +14435,7 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                                 || frame_input
                                     .menu_events
                                     .contains(&HeadlessMenuEvent::Backspace));
-                        let allow_headless_lr = !pad_lr_chord
+                        let allow_headless_lr = !both_lr
                             && !headless_rewinding
                             && (!game_ui.paused
                                 || (!game_ui.pause_vkb.open
@@ -18556,6 +18567,8 @@ fn main() {
                             );
                             config_save_debounce = 0;
                         }
+                        rewind_buffer.clear();
+                        vcr_rewind.cancel();
                         let _ = eject_game_to_metaos(
                             &mut game_bus,
                             &mut game_cpu,
@@ -19144,6 +19157,8 @@ fn main() {
                                             );
                                             config_save_debounce = 0;
                                         }
+                                        rewind_buffer.clear();
+                                        vcr_rewind.cancel();
                                         let menu = eject_game_to_metaos(
                                             &mut game_bus,
                                             &mut game_cpu,
@@ -19352,13 +19367,14 @@ fn main() {
                                         vol,
                                     );
                                 }
+                                let tape_active = !rewind_buffer.snapshots.is_empty() || popped > 0;
                                 push_vcr_rewind_frame_audio(
                                     &mut producer,
                                     &mut vcr_rewind,
                                     actual_sample_rate,
                                     vol,
                                     target_audio_fill,
-                                    popped,
+                                    tape_active,
                                 );
                             } else {
                                 if vcr_rewind.finish_burst_if_active() {
@@ -19486,6 +19502,7 @@ fn main() {
                                         );
                                         config_save_debounce = 0;
                                     }
+                                    rewind_buffer.clear();
                                     vcr_rewind.cancel();
                                     let menu = eject_game_to_metaos(
                                         &mut game_bus,
@@ -26019,9 +26036,10 @@ mod tests {
             assert_eq!(s.step(true, true), (false, None));
             assert_eq!(s.step(false, false), (false, None));
 
-            // suppress_until_release blocks immediate re-trigger while held.
+            // suppress_until_release blocks immediate re-trigger while either or both triggers stay held.
             let mut s = GamepadShoulderState::default();
             s.suppress_until_release(true, true);
+            assert_eq!(s.step(true, true), (false, None));
             assert_eq!(s.step(true, false), (false, None));
             assert_eq!(s.step(false, false), (false, None));
             assert_eq!(s.step(true, true), (true, None));
@@ -26074,11 +26092,19 @@ mod tests {
             );
             assert!(!runtime.rev_audio_scratch.is_empty());
 
+            let tape_active = !rewind.snapshots.is_empty() || popped > 0;
             // Audio helpers emit silence when muted and non-zero samples when unmuted.
             let (mut prod_muted, mut cons_muted) = HeapRb::<f32>::new(4096).split();
             play_vcr_solenoid_sound(&mut prod_muted, true, 44_100, 0.0);
             assert_eq!(cons_muted.occupied_len(), 0);
-            push_vcr_rewind_frame_audio(&mut prod_muted, &mut runtime, 44_100, 0.0, 2048, popped);
+            push_vcr_rewind_frame_audio(
+                &mut prod_muted,
+                &mut runtime,
+                44_100,
+                0.0,
+                2048,
+                tape_active,
+            );
             assert!(cons_muted.occupied_len() > 0);
             while let Some(s) = cons_muted.try_pop() {
                 assert_eq!(s, 0.0);
@@ -26093,7 +26119,14 @@ mod tests {
                 }
             }
             assert!(any_solenoid);
-            push_vcr_rewind_frame_audio(&mut prod_live, &mut runtime, 44_100, 0.8, 2048, popped);
+            push_vcr_rewind_frame_audio(
+                &mut prod_live,
+                &mut runtime,
+                44_100,
+                0.8,
+                2048,
+                tape_active,
+            );
             let mut any_frame_audio = false;
             while let Some(s) = cons_live.try_pop() {
                 if s.abs() > 1e-4 {
@@ -26102,7 +26135,24 @@ mod tests {
             }
             assert!(any_frame_audio);
 
-            // Drain remaining snapshots until TapeStart fires once.
+            // Even frame 2 of 1x ramp pops 0 snapshots but keeps reversed audio and motor continuous.
+            let (started2, hit_start2, popped2) =
+                runtime.step_rewind_frame(&mut rewind, &mut bus, &mut cpu, true);
+            assert!(!started2);
+            assert!(!hit_start2);
+            assert_eq!(popped2, 0);
+            assert!(!rewind.snapshots.is_empty());
+            assert!(!runtime.rev_audio_scratch.is_empty());
+            push_vcr_rewind_frame_audio(&mut prod_live, &mut runtime, 44_100, 0.8, 2048, true);
+            let mut any_even_frame_audio = false;
+            while let Some(s) = cons_live.try_pop() {
+                if s.abs() > 1e-4 {
+                    any_even_frame_audio = true;
+                }
+            }
+            assert!(any_even_frame_audio);
+
+            // Drain remaining snapshots until TapeStart fires once and emits silence thereafter.
             let mut tape_start_hits = 0;
             for _ in 0..10 {
                 let (_, hit, _) = runtime.step_rewind_frame(&mut rewind, &mut bus, &mut cpu, false);
@@ -26111,6 +26161,11 @@ mod tests {
                 }
             }
             assert_eq!(tape_start_hits, 1);
+            push_vcr_rewind_frame_audio(&mut prod_live, &mut runtime, 44_100, 0.8, 2048, false);
+            assert!(cons_live.occupied_len() > 0);
+            while let Some(s) = cons_live.try_pop() {
+                assert_eq!(s, 0.0);
+            }
             assert_eq!(
                 runtime.overlay_status(&rewind).mode,
                 VcrTransportMode::TapeStart
