@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.3.69] - 2026-12-22
+
+### Added
+- **Five Switchable Analog NES & Consumer CRT Filter Presets**: Added `NTSC Composite` (default), `RF Channel 3 ('87 TV)`, `S-Video Y/C`, `RGB Studio PVM`, and `Raw Pixels (Off)` presets backed by a single-threaded Q10 `512x240` (`2x` NES dot clock, `3x` NTSC colorburst) YIQ modulator/demodulator with 120-degree 3-line phase-aligned comb separation, asymmetric I/Q chroma low-pass bleed, RF ghosting and carrier snow, curved `240p` beam-blooming scanlines, and corner RGB convergence.
+- **Live Filter Controls, Retro Green TV OSD & CLI Overrides**: Added live filter switching via `F1` across MetaOS and gameplay (guarded during TV standby), **Settings > FILTER**, **CRT Settings > SIGNAL**, in-game **Pause > CRT** (keyboard and mouse `<` / `>` steppers), 2-line retro green input OSD badges (`VIDEO 1 / AV COMP`, `CH 03 / RF ANT`, `VIDEO 2 / S-VIDEO`, `RGB IN / PVM 240P`, `DIRECT / CRT OFF`), headless `tap:menu:filter` / `tap:menu:f1`, and `--filter` / `--crt-filter` / `--no-crt` session overrides preserving persisted user config.
+
+### Changed
+- **Real-CRT Tone Curve, Luminance Scanlines & Moire-Free Staggered Slot Mask**: Added `ANALOG_GAMMA_TABLE` preserving deep shadow toe and saturated cobalt sky blue, Rec.601 luminance-driven scanline and highlight mask-bloom LUTs, quadratic highlight phosphor warmth, and brick-staggered `SlotMask` tie-bars eliminating horizontal beat moire against curved `240p` scanlines.
+
 ## [0.3.68] - 2026-12-22
 
 ### Added
