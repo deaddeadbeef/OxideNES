@@ -65,6 +65,7 @@ pub enum HeadlessMenuEvent {
     PanelChDown,
     SelectSlot(u8),
     CycleFilter,
+    CycleCrtPreset,
     TypeText(String),
 }
 
@@ -309,6 +310,7 @@ fn parse_actions(actions_raw: &str) -> Result<HeadlessFrameInput, String> {
                 "slot4" => HeadlessMenuEvent::SelectSlot(4),
                 "slot5" => HeadlessMenuEvent::SelectSlot(5),
                 "filter" | "f1" => HeadlessMenuEvent::CycleFilter,
+                "preset" | "crt_preset" | "alt_f1" => HeadlessMenuEvent::CycleCrtPreset,
                 other => return Err(format!("unknown menu action 'menu:{other}'")),
             };
             input.menu_events.push(ev);
@@ -685,8 +687,10 @@ mod tests {
 
     #[test]
     fn parses_filter_cycle_aliases() {
-        let script = HeadlessInputScript::parse("tap:menu:filter; tap:menu:f1")
-            .expect("parse filter aliases");
+        let script = HeadlessInputScript::parse(
+            "tap:menu:filter; tap:menu:f1; tap:menu:preset; tap:menu:crt_preset; tap:menu:alt_f1",
+        )
+        .expect("parse filter aliases");
         assert_eq!(
             script.frame_input(0).menu_events,
             vec![HeadlessMenuEvent::CycleFilter]
@@ -694,6 +698,18 @@ mod tests {
         assert_eq!(
             script.frame_input(2).menu_events,
             vec![HeadlessMenuEvent::CycleFilter]
+        );
+        assert_eq!(
+            script.frame_input(4).menu_events,
+            vec![HeadlessMenuEvent::CycleCrtPreset]
+        );
+        assert_eq!(
+            script.frame_input(6).menu_events,
+            vec![HeadlessMenuEvent::CycleCrtPreset]
+        );
+        assert_eq!(
+            script.frame_input(8).menu_events,
+            vec![HeadlessMenuEvent::CycleCrtPreset]
         );
     }
 
