@@ -535,12 +535,15 @@ fn load_state_from_bytes(bus: &mut Bus, cpu: &mut Cpu, data: &[u8]) -> bool {
 }
 
 // =====================================================================
-// Rewind support (hold Backspace to rewind)
+// Rewind support (hold L+R on controller or Backspace on keyboard)
 // =====================================================================
 
 struct RewindBuffer {
     snapshots: VecDeque<Vec<u8>>,
     recycle_pool: Vec<Vec<u8>>,
+    audio_chunks: VecDeque<Vec<f32>>,
+    audio_recycle: Vec<Vec<f32>>,
+    pending_audio: Vec<f32>,
     max_snapshots: usize,
     max_bytes: usize,
     total_bytes: usize,
@@ -553,10 +556,13 @@ impl RewindBuffer {
         RewindBuffer {
             snapshots: VecDeque::new(),
             recycle_pool: Vec::with_capacity(8),
-            max_snapshots: 300,
-            max_bytes: 64 * 1024 * 1024, // 64MB cap (includes PPU frame data for smooth rewind)
+            audio_chunks: VecDeque::new(),
+            audio_recycle: Vec::with_capacity(16),
+            pending_audio: Vec::with_capacity(2048),
+            max_snapshots: 480,
+            max_bytes: 136 * 1024 * 1024, // 136MB cap (~16s at 30fps including PPU frames)
             total_bytes: 0,
-            frame_skip: 4, // save every 4th frame (~15 snapshots/sec)
+            frame_skip: 2, // save every 2nd frame (~30 snapshots/sec for smooth reverse motion)
             frame_counter: 0,
         }
     }
@@ -576,6 +582,29 @@ impl RewindBuffer {
         if self.recycle_pool.len() < 8 {
             self.recycle_pool.push(buf);
         }
+    }
+
+    #[inline]
+    fn recycle_audio_buf(&mut self, mut buf: Vec<f32>) {
+        if self.audio_recycle.len() < 16 {
+            buf.clear();
+            self.audio_recycle.push(buf);
+        }
+    }
+
+    fn record_frame_audio(&mut self, samples: &[f32]) {
+        const MAX_PENDING_AUDIO: usize = 4096;
+        if samples.len() >= MAX_PENDING_AUDIO {
+            self.pending_audio.clear();
+            self.pending_audio
+                .extend_from_slice(&samples[samples.len() - MAX_PENDING_AUDIO..]);
+            return;
+        }
+        let overflow = (self.pending_audio.len() + samples.len()).saturating_sub(MAX_PENDING_AUDIO);
+        if overflow > 0 {
+            self.pending_audio.drain(0..overflow);
+        }
+        self.pending_audio.extend_from_slice(samples);
     }
 
     fn push_snapshot(&mut self, bus: &Bus, cpu: &Cpu) {
@@ -599,12 +628,24 @@ impl RewindBuffer {
 
         self.total_bytes += snapshot.len();
         self.snapshots.push_back(snapshot);
+        let next_pending = match self.audio_recycle.pop() {
+            Some(mut reused) => {
+                reused.clear();
+                reused
+            }
+            None => Vec::with_capacity(2048),
+        };
+        let chunk = std::mem::replace(&mut self.pending_audio, next_pending);
+        self.audio_chunks.push_back(chunk);
 
-        // Cap at max_snapshots AND max_bytes (64MB default)
+        // Cap at max_snapshots AND max_bytes while keeping audio_chunks 1-to-1 with snapshots
         while self.snapshots.len() > self.max_snapshots || self.total_bytes > self.max_bytes {
             if let Some(old) = self.snapshots.pop_front() {
                 self.total_bytes = self.total_bytes.saturating_sub(old.len());
                 self.recycle_buf(old);
+                if let Some(old_audio) = self.audio_chunks.pop_front() {
+                    self.recycle_audio_buf(old_audio);
+                }
             } else {
                 break;
             }
@@ -661,14 +702,42 @@ impl RewindBuffer {
         true
     }
 
-    fn pop_frame(&mut self, bus: &mut Bus, cpu: &mut Cpu) -> bool {
+    fn pop_frame_with_audio(
+        &mut self,
+        bus: &mut Bus,
+        cpu: &mut Cpu,
+        out_reversed_audio: Option<&mut Vec<f32>>,
+    ) -> bool {
         let Some(snapshot) = self.snapshots.pop_back() else {
             return false;
         };
+        let audio_chunk = self.audio_chunks.pop_back();
         self.total_bytes = self.total_bytes.saturating_sub(snapshot.len());
         let restored = Self::restore_snapshot(&snapshot, bus, cpu);
         self.recycle_buf(snapshot);
+        if let Some(chunk) = audio_chunk {
+            if let Some(dst) = out_reversed_audio {
+                dst.extend(chunk.iter().rev().copied());
+            }
+            self.recycle_audio_buf(chunk);
+        }
         restored
+    }
+
+    #[cfg(test)]
+    fn pop_frame(&mut self, bus: &mut Bus, cpu: &mut Cpu) -> bool {
+        self.pop_frame_with_audio(bus, cpu, None)
+    }
+
+    fn remaining_nes_frames(&self) -> u32 {
+        (self.snapshots.len() as u32).saturating_mul(self.frame_skip.max(1))
+    }
+
+    fn capacity_pct(&self) -> u8 {
+        (self.snapshots.len() * 100)
+            .checked_div(self.max_snapshots)
+            .unwrap_or(0)
+            .min(100) as u8
     }
 
     fn clear(&mut self) {
@@ -680,6 +749,17 @@ impl RewindBuffer {
             }
         }
         self.snapshots.clear();
+        while let Some(buf) = self.audio_chunks.pop_front() {
+            if self.audio_recycle.len() < 16 {
+                let mut reused = buf;
+                reused.clear();
+                self.audio_recycle.push(reused);
+            } else {
+                break;
+            }
+        }
+        self.audio_chunks.clear();
+        self.pending_audio.clear();
         self.total_bytes = 0;
         self.frame_counter = 0;
     }
@@ -1568,6 +1648,128 @@ fn poll_connected_gamepad_lr(
     (false, false)
 }
 
+const SHOULDER_CHORD_WINDOW_FRAMES: u8 = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum GamepadShoulderPhase {
+    #[default]
+    Idle,
+    PendingLoad(u8),
+    PendingSave(u8),
+    SingleLatched,
+    Rewinding,
+    ReleasingRewind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct GamepadShoulderState {
+    phase: GamepadShoulderPhase,
+}
+
+impl GamepadShoulderState {
+    fn suppress_until_release(&mut self, pad_l_held: bool, pad_r_held: bool) {
+        self.phase = if pad_l_held || pad_r_held {
+            GamepadShoulderPhase::SingleLatched
+        } else {
+            GamepadShoulderPhase::Idle
+        };
+    }
+
+    fn step(&mut self, pad_l_held: bool, pad_r_held: bool) -> (bool, Option<InGameStateHotkey>) {
+        match self.phase {
+            GamepadShoulderPhase::Idle => match (pad_l_held, pad_r_held) {
+                (true, true) => {
+                    self.phase = GamepadShoulderPhase::Rewinding;
+                    (true, None)
+                }
+                (true, false) => {
+                    self.phase = GamepadShoulderPhase::PendingLoad(1);
+                    (false, None)
+                }
+                (false, true) => {
+                    self.phase = GamepadShoulderPhase::PendingSave(1);
+                    (false, None)
+                }
+                (false, false) => (false, None),
+            },
+            GamepadShoulderPhase::PendingLoad(n) => match (pad_l_held, pad_r_held) {
+                (true, true) => {
+                    self.phase = GamepadShoulderPhase::Rewinding;
+                    (true, None)
+                }
+                (false, false) => {
+                    self.phase = GamepadShoulderPhase::Idle;
+                    (false, Some(InGameStateHotkey::LoadState))
+                }
+                (true, false) => {
+                    if n.saturating_add(1) >= SHOULDER_CHORD_WINDOW_FRAMES {
+                        self.phase = GamepadShoulderPhase::SingleLatched;
+                        (false, Some(InGameStateHotkey::LoadState))
+                    } else {
+                        self.phase = GamepadShoulderPhase::PendingLoad(n + 1);
+                        (false, None)
+                    }
+                }
+                (false, true) => {
+                    self.phase = GamepadShoulderPhase::SingleLatched;
+                    (false, Some(InGameStateHotkey::LoadState))
+                }
+            },
+            GamepadShoulderPhase::PendingSave(n) => match (pad_l_held, pad_r_held) {
+                (true, true) => {
+                    self.phase = GamepadShoulderPhase::Rewinding;
+                    (true, None)
+                }
+                (false, false) => {
+                    self.phase = GamepadShoulderPhase::Idle;
+                    (false, Some(InGameStateHotkey::SaveState))
+                }
+                (false, true) => {
+                    if n.saturating_add(1) >= SHOULDER_CHORD_WINDOW_FRAMES {
+                        self.phase = GamepadShoulderPhase::SingleLatched;
+                        (false, Some(InGameStateHotkey::SaveState))
+                    } else {
+                        self.phase = GamepadShoulderPhase::PendingSave(n + 1);
+                        (false, None)
+                    }
+                }
+                (true, false) => {
+                    self.phase = GamepadShoulderPhase::SingleLatched;
+                    (false, Some(InGameStateHotkey::SaveState))
+                }
+            },
+            GamepadShoulderPhase::SingleLatched => {
+                if !pad_l_held && !pad_r_held {
+                    self.phase = GamepadShoulderPhase::Idle;
+                }
+                (false, None)
+            }
+            GamepadShoulderPhase::Rewinding => match (pad_l_held, pad_r_held) {
+                (true, true) => (true, None),
+                (false, false) => {
+                    self.phase = GamepadShoulderPhase::Idle;
+                    (false, None)
+                }
+                (true, false) | (false, true) => {
+                    self.phase = GamepadShoulderPhase::ReleasingRewind;
+                    (false, None)
+                }
+            },
+            GamepadShoulderPhase::ReleasingRewind => match (pad_l_held, pad_r_held) {
+                (true, true) => {
+                    self.phase = GamepadShoulderPhase::Rewinding;
+                    (true, None)
+                }
+                (false, false) => {
+                    self.phase = GamepadShoulderPhase::Idle;
+                    (false, None)
+                }
+                _ => (false, None),
+            },
+        }
+    }
+}
+
 struct GameUiState {
     paused: bool,
     pause_selected: usize,
@@ -1581,6 +1783,7 @@ struct GameUiState {
     start_select_tap_frames: u32,
     prev_pad_l_held: bool,
     prev_pad_r_held: bool,
+    shoulder_state: GamepadShoulderState,
     prev_pad_pause_combo: bool,
     game_left_column_blanked: bool,
     current_save_slot: u8,
@@ -1604,6 +1807,7 @@ impl GameUiState {
             start_select_tap_frames: 0,
             prev_pad_l_held: false,
             prev_pad_r_held: false,
+            shoulder_state: GamepadShoulderState::default(),
             prev_pad_pause_combo: false,
             game_left_column_blanked: false,
             current_save_slot: 1,
@@ -1626,6 +1830,7 @@ impl GameUiState {
         self.start_select_tap_frames = 0;
         self.prev_pad_l_held = false;
         self.prev_pad_r_held = false;
+        self.shoulder_state = GamepadShoulderState::default();
         self.prev_pad_pause_combo = false;
         self.game_left_column_blanked = false;
         self.last_saved_slot = None;
@@ -2365,6 +2570,591 @@ fn render_standby_to_composite(
     standby.tick();
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum VcrTransportMode {
+    #[default]
+    Inactive,
+    Rewind1x,
+    Rewind2x,
+    TapeStart,
+    PlayResume,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct VcrOverlayStatus {
+    mode: VcrTransportMode,
+    tick: u64,
+    remaining_nes_frames: u32,
+    capacity_pct: u8,
+    play_flash_remaining: u32,
+}
+
+const VCR_PLAY_FLASH_FRAMES: u32 = 45;
+
+fn snapshots_to_pop_for_hold_frame(hold_frames: u32) -> usize {
+    match hold_frames {
+        0 => 0,
+        1..=18 => usize::from(hold_frames % 2 == 1),
+        19..=120 => 1,
+        _ => 2,
+    }
+}
+
+struct VcrRewindRuntime {
+    is_rewinding: bool,
+    hold_frames: u32,
+    rewound_any_in_burst: bool,
+    tape_start_clicked: bool,
+    play_flash_frames: u32,
+    visual_tick: u64,
+    motor_phase: f32,
+    drum_phase: f32,
+    wow_phase: f32,
+    tape_lp: f32,
+    rev_audio_scratch: Vec<f32>,
+}
+
+impl VcrRewindRuntime {
+    fn new() -> Self {
+        Self {
+            is_rewinding: false,
+            hold_frames: 0,
+            rewound_any_in_burst: false,
+            tape_start_clicked: false,
+            play_flash_frames: 0,
+            visual_tick: 0,
+            motor_phase: 0.0,
+            drum_phase: 0.0,
+            wow_phase: 0.0,
+            tape_lp: 0.0,
+            rev_audio_scratch: Vec::with_capacity(4096),
+        }
+    }
+
+    fn cancel(&mut self) {
+        self.is_rewinding = false;
+        self.hold_frames = 0;
+        self.rewound_any_in_burst = false;
+        self.tape_start_clicked = false;
+        self.play_flash_frames = 0;
+        self.tape_lp = 0.0;
+        self.rev_audio_scratch.clear();
+    }
+
+    /// Steps one active rewind frame. Returns `(started_burst, hit_tape_start, popped_snapshots)`.
+    fn step_rewind_frame(
+        &mut self,
+        rewind_buffer: &mut RewindBuffer,
+        bus: &mut Bus,
+        cpu: &mut Cpu,
+        collect_audio: bool,
+    ) -> (bool, bool, usize) {
+        let started = !self.is_rewinding;
+        if started {
+            self.hold_frames = 0;
+            self.rewound_any_in_burst = false;
+            self.tape_start_clicked = false;
+            self.play_flash_frames = 0;
+        }
+        self.is_rewinding = true;
+        self.hold_frames = self.hold_frames.saturating_add(1);
+        self.visual_tick = self.visual_tick.wrapping_add(1);
+        let target_pops = snapshots_to_pop_for_hold_frame(self.hold_frames);
+        if target_pops > 0 {
+            self.rev_audio_scratch.clear();
+        }
+        let mut popped = 0usize;
+        for _ in 0..target_pops {
+            let out_audio = if collect_audio {
+                Some(&mut self.rev_audio_scratch)
+            } else {
+                None
+            };
+            if rewind_buffer.pop_frame_with_audio(bus, cpu, out_audio) {
+                popped += 1;
+                self.rewound_any_in_burst = true;
+            } else {
+                break;
+            }
+        }
+        let hit_tape_start = if rewind_buffer.snapshots.is_empty() && !self.tape_start_clicked {
+            self.tape_start_clicked = true;
+            true
+        } else {
+            false
+        };
+        (started, hit_tape_start, popped)
+    }
+
+    /// Ends an active rewind burst. Returns true if `> PLAY` click should fire.
+    fn finish_burst_if_active(&mut self) -> bool {
+        if !self.is_rewinding {
+            return false;
+        }
+        let play_resume = self.rewound_any_in_burst;
+        self.is_rewinding = false;
+        self.hold_frames = 0;
+        self.rewound_any_in_burst = false;
+        self.tape_start_clicked = false;
+        self.tape_lp = 0.0;
+        self.rev_audio_scratch.clear();
+        if play_resume {
+            self.play_flash_frames = VCR_PLAY_FLASH_FRAMES;
+        }
+        play_resume
+    }
+
+    fn tick_idle(&mut self) {
+        self.play_flash_frames = self.play_flash_frames.saturating_sub(1);
+    }
+
+    fn overlay_status(&self, rewind_buffer: &RewindBuffer) -> VcrOverlayStatus {
+        let mode = if self.is_rewinding {
+            if rewind_buffer.snapshots.is_empty() {
+                VcrTransportMode::TapeStart
+            } else if self.hold_frames > 120 {
+                VcrTransportMode::Rewind2x
+            } else {
+                VcrTransportMode::Rewind1x
+            }
+        } else if self.play_flash_frames > 0 {
+            VcrTransportMode::PlayResume
+        } else {
+            VcrTransportMode::Inactive
+        };
+        VcrOverlayStatus {
+            mode,
+            tick: self.visual_tick,
+            remaining_nes_frames: rewind_buffer.remaining_nes_frames(),
+            capacity_pct: rewind_buffer.capacity_pct(),
+            play_flash_remaining: self.play_flash_frames,
+        }
+    }
+}
+
+#[inline(always)]
+fn vcr_hash(x: usize, y: usize, f: u64) -> u32 {
+    let mut h = (x as u32).wrapping_mul(0x9E37_79B1)
+        ^ (y as u32).wrapping_mul(0x85EB_CA6B)
+        ^ (f as u32).wrapping_mul(0xC2B2_AE35);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    h
+}
+
+#[inline]
+fn fill_vcr_crt_rect_alpha(
+    crt_buf: &mut [u32],
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+    color: u32,
+    alpha: u32,
+) {
+    let sr = (color >> 16) & 0xFF;
+    let sg = (color >> 8) & 0xFF;
+    let sb = color & 0xFF;
+    let x1 = (x0 + w).min(SCREEN_W);
+    let y1 = (y0 + h).min(SCREEN_H);
+    if alpha >= 255 {
+        for y in y0..y1 {
+            let row = y * SCREEN_W;
+            for x in x0..x1 {
+                crt_buf[row + x] = color;
+            }
+        }
+        return;
+    }
+    let inv = 256 - alpha.min(255);
+    for y in y0..y1 {
+        let row = y * SCREEN_W;
+        for x in x0..x1 {
+            let p = crt_buf[row + x];
+            let r = (((p >> 16) & 0xFF) * inv + sr * alpha) >> 8;
+            let g = (((p >> 8) & 0xFF) * inv + sg * alpha) >> 8;
+            let b = ((p & 0xFF) * inv + sb * alpha) >> 8;
+            crt_buf[row + x] = (r << 16) | (g << 8) | b;
+        }
+    }
+}
+
+fn apply_vcr_crt_scanlines(crt_buf: &mut [u32], x0: usize, y0: usize, x1: usize, y1: usize) {
+    let sx0 = x0.min(SCREEN_W);
+    let sy0 = y0.min(SCREEN_H);
+    let sx1 = x1.min(SCREEN_W);
+    let sy1 = y1.min(SCREEN_H);
+    for y in sy0..sy1 {
+        if y & 1 == 1 {
+            let row = y * SCREEN_W;
+            for x in sx0..sx1 {
+                let p = crt_buf[row + x];
+                let r = (((p >> 16) & 0xFF) * 162) >> 8;
+                let g = (((p >> 8) & 0xFF) * 162) >> 8;
+                let b = ((p & 0xFF) * 162) >> 8;
+                crt_buf[row + x] = (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+}
+
+fn draw_vcr_crt_text(
+    crt_buf: &mut [u32],
+    text: &str,
+    start_x: usize,
+    start_y: usize,
+    scale: usize,
+    fg_color: u32,
+    alpha: u32,
+) {
+    if text.is_empty() || crt_buf.len() < SCREEN_W * SCREEN_H {
+        return;
+    }
+    const BLANK_COLOR: u32 = 0x020406;
+    let outline = 2usize;
+    let advance = 8 * scale;
+
+    for (ci, ch) in text.chars().enumerate() {
+        let glyph = get_font_glyph(ch);
+        let gx0 = start_x + ci * advance;
+        for (row, &bits) in glyph.iter().enumerate() {
+            if bits == 0 {
+                continue;
+            }
+            for col in 0..8usize {
+                if bits & (0x80 >> col) != 0 {
+                    fill_vcr_crt_rect_alpha(
+                        crt_buf,
+                        (gx0 + col * scale).saturating_sub(outline),
+                        (start_y + row * scale).saturating_sub(outline),
+                        scale + outline * 2,
+                        scale + outline * 2,
+                        BLANK_COLOR,
+                        alpha,
+                    );
+                }
+            }
+        }
+    }
+
+    for (ci, ch) in text.chars().enumerate() {
+        let glyph = get_font_glyph(ch);
+        let gx0 = start_x + ci * advance;
+        for (row, &bits) in glyph.iter().enumerate() {
+            if bits == 0 {
+                continue;
+            }
+            for col in 0..8usize {
+                if bits & (0x80 >> col) != 0 {
+                    fill_vcr_crt_rect_alpha(
+                        crt_buf,
+                        gx0 + col * scale,
+                        start_y + row * scale,
+                        scale,
+                        scale,
+                        fg_color,
+                        alpha,
+                    );
+                }
+            }
+        }
+    }
+
+    apply_vcr_crt_scanlines(
+        crt_buf,
+        start_x.saturating_sub(outline),
+        start_y.saturating_sub(outline),
+        start_x + text.chars().count() * advance + outline,
+        start_y + 8 * scale + outline,
+    );
+}
+
+/// Applies authentic helical-scan VHS transport effects and NEC-style VCR OSD directly
+/// inside `crt_buffer` (`SCREEN_W x SCREEN_H`) so `composite_screen_with_glass` clips
+/// every pixel cleanly to the curved TV bezel and layers 3D glass reflections on top.
+fn apply_vcr_transport_overlay(crt_buf: &mut [u32], status: VcrOverlayStatus) {
+    if status.mode == VcrTransportMode::Inactive || crt_buf.len() < SCREEN_W * SCREEN_H {
+        return;
+    }
+
+    if status.mode == VcrTransportMode::PlayResume {
+        let alpha = if status.play_flash_remaining >= 15 {
+            255u32
+        } else {
+            (status.play_flash_remaining * 255 / 15).max(24)
+        };
+        draw_vcr_crt_text(crt_buf, "> PLAY", 64, 48, 3, 0x38FF54, alpha);
+        draw_vcr_crt_text(crt_buf, "VHS SP", 64, 80, 2, 0x38FF54, alpha);
+        return;
+    }
+
+    let tick = status.tick;
+    let is_fast = status.mode == VcrTransportMode::Rewind2x;
+    let is_tape_start = status.mode == VcrTransportMode::TapeStart;
+
+    let mut bar_centers = [0usize; 3];
+    let bar_count = if is_tape_start {
+        bar_centers[0] = (SCREEN_H * 3) / 4 + ((tick % 4) as usize);
+        1usize
+    } else if is_fast {
+        for (b, slot) in bar_centers.iter_mut().enumerate() {
+            *slot = ((tick
+                .wrapping_mul(9)
+                .wrapping_add((b as u64) * (SCREEN_H as u64 / 3)))
+                % (SCREEN_H as u64 - 36)) as usize
+                + 12;
+        }
+        3usize
+    } else {
+        for (b, slot) in bar_centers.iter_mut().enumerate().take(2) {
+            *slot = ((tick
+                .wrapping_mul(5)
+                .wrapping_add((b as u64) * (SCREEN_H as u64 / 2)))
+                % (SCREEN_H as u64 - 36)) as usize
+                + 12;
+        }
+        2usize
+    };
+
+    // Fleeting horizontal magnetic oxide dropout comet streaks (white core + dark tail)
+    struct OxideDropout {
+        row: usize,
+        x0: usize,
+        len: usize,
+    }
+    let mut dropouts = [const {
+        OxideDropout {
+            row: 0,
+            x0: 0,
+            len: 0,
+        }
+    }; 8];
+    for (i, d) in dropouts.iter_mut().enumerate() {
+        let h = vcr_hash(i * 17, i * 31, tick.wrapping_mul(7));
+        d.row = (h as usize) % (SCREEN_H - 26);
+        d.x0 = ((h >> 11) as usize) % (SCREEN_W - 28);
+        d.len = 8 + (((h >> 22) as usize) % 15);
+    }
+
+    let head_switch_shift = if is_tape_start {
+        10isize + ((tick % 3) as isize)
+    } else {
+        12isize + (tick.wrapping_mul(3) % 13) as isize
+    };
+    const AFC_OFFSETS: [isize; 11] = [18, 15, 11, 8, 6, 3, -3, -2, -1, 1, 0];
+
+    let mut src_row = [0u32; SCREEN_W];
+    for y in 0..SCREEN_H {
+        let row_start = y * SCREEN_W;
+        src_row.copy_from_slice(&crt_buf[row_start..row_start + SCREEN_W]);
+
+        // Layer A/B: Compute horizontal displacement from wave wobble, AFC tail, and head switch.
+        let wave_phase = (y.wrapping_add((tick as usize).wrapping_mul(6))) % 96;
+        let tri = if wave_phase < 48 {
+            wave_phase as isize - 24
+        } else {
+            72 - wave_phase as isize
+        };
+        let mut row_shift = tri / 12; // gentle +/-2 px tape-tension wave
+
+        let mut bar_dist: usize = usize::MAX;
+        for &bc in &bar_centers[..bar_count] {
+            let abs_d = y.abs_diff(bc);
+            if abs_d < bar_dist {
+                bar_dist = abs_d;
+            }
+            if y > bc && y <= bc + 22 {
+                let tail_idx = ((y - bc - 1) / 2).min(AFC_OFFSETS.len() - 1);
+                let jitter = (vcr_hash(0, y, tick) % 5) as isize - 2;
+                row_shift += AFC_OFFSETS[tail_idx] + jitter;
+            } else if abs_d <= 6 {
+                let jitter = (vcr_hash(1, y, tick) % 9) as isize - 4;
+                row_shift += jitter;
+            }
+        }
+
+        let in_head_switch = y >= SCREEN_H - 22;
+        if in_head_switch {
+            let ramp = (y - (SCREEN_H - 22)) as isize;
+            let osc = if (tick & 1) == 0 { 1 } else { -1 };
+            row_shift += head_switch_shift + ((ramp * osc) / 8);
+        }
+
+        // Layer C: 3px red-left / blue-right VHS chroma lag on ~40% of scanlines.
+        let chroma_lag = (vcr_hash(7, y / 2, tick / 2) % 5) < 2;
+        let snow_seam = y == SCREEN_H - 22 || y == SCREEN_H - 21;
+
+        for x in 0..SCREEN_W {
+            let sx = ((x as isize) - row_shift).clamp(0, (SCREEN_W - 1) as isize) as usize;
+            let (r, g, b) = if chroma_lag {
+                let sr_x = (sx + 3).min(SCREEN_W - 1);
+                let sb_x = sx.saturating_sub(3);
+                (
+                    (src_row[sr_x] >> 16) & 0xFF,
+                    (src_row[sx] >> 8) & 0xFF,
+                    src_row[sb_x] & 0xFF,
+                )
+            } else {
+                let p = src_row[sx];
+                ((p >> 16) & 0xFF, (p >> 8) & 0xFF, p & 0xFF)
+            };
+
+            // Preserve vivid readable sprites (~82% saturation) with subtle cool shadow cast.
+            let gray = (r * 77 + g * 150 + b * 29) >> 8;
+            let mut rr = (r * 210 + gray * 46) >> 8;
+            let mut gg = (g * 210 + gray * 46) >> 8;
+            let mut bb = (b * 210 + gray * 46) >> 8;
+            if gray < 96 {
+                bb = (bb + 6).min(255);
+            }
+
+            // Helical-scan FM-loss snow wavelets inside tracking bars (|dy| <= 14)
+            if bar_dist <= 14 || snow_seam {
+                let eff_d = if snow_seam { 2 } else { bar_dist };
+                let threshold = if eff_d <= 5 {
+                    220u32
+                } else {
+                    220u32.saturating_sub(((eff_d - 5) as u32) * 20)
+                };
+                let wavelet_x = x / (4 + ((y + tick as usize) & 3));
+                let wseed = vcr_hash(wavelet_x, y, tick);
+                if (wseed & 0xFF) < threshold {
+                    let bright_roll = (wseed >> 8) & 0xFF;
+                    if bright_roll > 88 {
+                        let luma = 175 + ((wseed >> 16) % 78);
+                        // Faint VHS chroma subcarrier flecks on snow streaks
+                        let fleck = (wseed >> 24) & 0x0F;
+                        rr = if fleck == 1 {
+                            luma
+                        } else {
+                            (rr + luma * 3) >> 2
+                        };
+                        gg = if fleck == 2 {
+                            (luma * 230) >> 8
+                        } else {
+                            (gg + luma * 3) >> 2
+                        };
+                        bb = if fleck == 3 {
+                            luma.min(255)
+                        } else {
+                            (bb + luma * 3) >> 2
+                        };
+                    } else {
+                        let dark = 18 + ((wseed >> 16) % 39);
+                        rr = (rr + dark * 3) >> 2;
+                        gg = (gg + dark * 3) >> 2;
+                        bb = (bb + dark * 3) >> 2;
+                    }
+                }
+            }
+
+            crt_buf[row_start + x] = (rr.min(255) << 16) | (gg.min(255) << 8) | bb.min(255);
+        }
+
+        // Paint oxide dropout comet streaks on matching scanline.
+        for d in &dropouts {
+            if d.row == y {
+                let end_x = (d.x0 + d.len).min(SCREEN_W);
+                let tail_start = (d.x0 + (d.len * 3) / 5).min(end_x);
+                for x in d.x0..tail_start {
+                    crt_buf[row_start + x] = 0xE8F0F4;
+                }
+                for x in tail_start..end_x {
+                    crt_buf[row_start + x] = 0x181C22;
+                }
+            }
+        }
+    }
+
+    // Layer D: 1990 VCR Character-Generator Transport OSD (inside curved tube safe margins)
+    let (primary, secondary, fg_col) = match status.mode {
+        VcrTransportMode::Rewind1x => ("<< REW", "VHS SP", 0xE8FCFF),
+        VcrTransportMode::Rewind2x => ("<< REW 2X", "SHUTTLE", 0xE8FCFF),
+        VcrTransportMode::TapeStart => ("[] STOP", "TAPE START", 0xFFE898),
+        VcrTransportMode::Inactive | VcrTransportMode::PlayResume => return,
+    };
+    draw_vcr_crt_text(crt_buf, primary, 64, 48, 3, fg_col, 255);
+    draw_vcr_crt_text(
+        crt_buf,
+        secondary,
+        64,
+        80,
+        2,
+        if is_tape_start { 0xFFE898 } else { 0xA8E8F0 },
+        255,
+    );
+
+    // Real remaining tape counter (MM:SS:FF at 60 fps) + bordered VCR tape-gauge bar
+    let total_frames = status.remaining_nes_frames;
+    let mm = (total_frames / 3600) % 100;
+    let ss = (total_frames / 60) % 60;
+    let ff = total_frames % 60;
+    let tc_buf: [u8; 8] = [
+        b'0' + (mm / 10) as u8,
+        b'0' + (mm % 10) as u8,
+        b':',
+        b'0' + (ss / 10) as u8,
+        b'0' + (ss % 10) as u8,
+        b':',
+        b'0' + (ff / 10) as u8,
+        b'0' + (ff % 10) as u8,
+    ];
+    // SAFETY: ASCII digits and ':' only.
+    let tc = unsafe { std::str::from_utf8_unchecked(&tc_buf) };
+    let gauge_x = SCREEN_W - 64 - 192; // 644
+    draw_vcr_crt_text(crt_buf, tc, gauge_x, SCREEN_H - 94, 3, fg_col, 255);
+
+    let gauge_y = SCREEN_H - 60;
+    let gauge_w = 192usize;
+    let gauge_h = 10usize;
+    fill_vcr_crt_rect_alpha(
+        crt_buf,
+        gauge_x.saturating_sub(2),
+        gauge_y.saturating_sub(2),
+        gauge_w + 4,
+        gauge_h + 4,
+        0x020406,
+        255,
+    );
+    fill_vcr_crt_rect_alpha(crt_buf, gauge_x, gauge_y, gauge_w, gauge_h, 0x90C8D8, 255);
+    let inner_w = gauge_w - 2;
+    let inner_h = gauge_h - 2;
+    fill_vcr_crt_rect_alpha(
+        crt_buf,
+        gauge_x + 1,
+        gauge_y + 1,
+        inner_w,
+        inner_h,
+        0x0C141A,
+        255,
+    );
+    let fill_w = (inner_w * status.capacity_pct.min(100) as usize) / 100;
+    let fill_col = if status.capacity_pct >= 20 {
+        0x70F0FF
+    } else {
+        0xFFB030
+    };
+    if fill_w > 0 {
+        fill_vcr_crt_rect_alpha(
+            crt_buf,
+            gauge_x + 1,
+            gauge_y + 1,
+            fill_w,
+            inner_h,
+            fill_col,
+            255,
+        );
+    }
+    apply_vcr_crt_scanlines(
+        crt_buf,
+        gauge_x,
+        gauge_y,
+        gauge_x + gauge_w,
+        gauge_y + gauge_h,
+    );
+}
+
 struct CabinetCompositor {
     crt_buffer: Vec<u32>,
     padded_crt_input: Vec<u32>,
@@ -2372,6 +3162,7 @@ struct CabinetCompositor {
     ca_temp: Vec<u32>,
     crt_glow_scratch: CrtGlowScratch,
     frame_phase: u32,
+    vcr_status: VcrOverlayStatus,
     tv_frame_bg: Vec<u32>,
     composite_buffer: Vec<u32>,
     bezel_glow_table: BezelGlowTable,
@@ -2468,6 +3259,7 @@ impl CabinetCompositor {
             ca_temp: vec![0; SCREEN_W * SCREEN_H],
             crt_glow_scratch: CrtGlowScratch::new(),
             frame_phase: 0,
+            vcr_status: VcrOverlayStatus::default(),
             tv_frame_bg,
             composite_buffer,
             bezel_glow_table,
@@ -2581,6 +3373,9 @@ impl CabinetCompositor {
             self.frame_phase,
             None,
         );
+        if !is_menu {
+            apply_vcr_transport_overlay(&mut self.crt_buffer, self.vcr_status);
+        }
     }
 
     #[cfg(test)]
@@ -5146,6 +5941,7 @@ fn render_input_settings(
                 ControllerLayoutPreset::Custom => "GAME: CUSTOM BINDINGS",
             };
             draw_text_centered_8x8(fb, game_legend, 19, MENU_DARK_GRAY);
+            draw_text_centered_8x8(fb, "L:LOAD  R:SAVE  L+R:REW", 20, MENU_GOLD);
         }
         _ => {}
     }
@@ -5940,7 +6736,8 @@ impl MenuInput {
                 | HeadlessMenuEvent::PanelVolDown
                 | HeadlessMenuEvent::SelectSlot(_)
                 | HeadlessMenuEvent::CycleFilter
-                | HeadlessMenuEvent::CycleCrtPreset => {}
+                | HeadlessMenuEvent::CycleCrtPreset
+                | HeadlessMenuEvent::Rewind => {}
                 HeadlessMenuEvent::PanelChUp => mi.up = true,
                 HeadlessMenuEvent::PanelChDown => mi.down = true,
                 HeadlessMenuEvent::Scan => mi.scan_library = true,
@@ -6478,6 +7275,117 @@ fn play_tv_power_sound<P: ringbuf::traits::Producer<Item = f32>>(
     }
 }
 
+fn play_vcr_solenoid_sound<P: ringbuf::traits::Producer<Item = f32>>(
+    producer: &mut P,
+    engaging_rewind: bool,
+    sample_rate: u32,
+    volume: f32,
+) {
+    if volume <= 0.0001 {
+        return;
+    }
+    let sr = sample_rate.max(8_000) as f32;
+    let num_samples = (sr * 0.024) as usize;
+    let master = volume.clamp(0.0, 1.0) * 0.30;
+    let mut seed: u32 = if engaging_rewind {
+        0x5EC0_4321
+    } else {
+        0x10AF_9876
+    };
+    let mut phase = 0.0_f32;
+    for i in 0..num_samples {
+        let t = i as f32 / sr;
+        let p = i as f32 / num_samples.max(1) as f32;
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let noise = ((seed >> 16) as f32 / 32768.0) - 1.0;
+
+        let click_a = if t < 0.004 {
+            noise * (1.0 - t / 0.004) * 0.72
+        } else {
+            0.0
+        };
+        let click_b_t = t - 0.011;
+        let click_b = if (0.0..0.0045).contains(&click_b_t) {
+            noise * (1.0 - click_b_t / 0.0045) * 0.50
+        } else {
+            0.0
+        };
+        let freq = if engaging_rewind {
+            190.0 - 80.0 * p
+        } else {
+            130.0 + 80.0 * p
+        };
+        phase += freq / sr;
+        let mech = (phase * std::f32::consts::TAU).sin() * (-t * 110.0).exp() * 0.45;
+        let sample = ((click_a + click_b + mech) * master).clamp(-0.28, 0.28);
+        let _ = producer.try_push(sample);
+    }
+}
+
+fn push_vcr_rewind_frame_audio<P: ringbuf::traits::Producer<Item = f32>>(
+    producer: &mut P,
+    runtime: &mut VcrRewindRuntime,
+    sample_rate: u32,
+    volume: f32,
+    target_fill: usize,
+    tape_active: bool,
+) {
+    if target_fill > 0 && producer.occupied_len() >= target_fill * 2 {
+        return;
+    }
+    let sr = sample_rate.max(8_000) as f32;
+    let n = (sample_rate.max(8_000) / 60) as usize;
+    if volume <= 0.0001 || !tape_active {
+        for _ in 0..n {
+            let _ = producer.try_push(0.0);
+        }
+        return;
+    }
+    let vol = volume.clamp(0.0, 1.0);
+    let fast_shuttle = runtime.hold_frames > 120;
+    let motor_hz = if fast_shuttle { 168.0 } else { 118.0 };
+    let rev_len = runtime.rev_audio_scratch.len();
+    let (slice_start, slice_len) = if rev_len >= 2 && (1..=18).contains(&runtime.hold_frames) {
+        let half = rev_len / 2;
+        if runtime.hold_frames % 2 == 1 {
+            (0, half)
+        } else {
+            (half, rev_len - half)
+        }
+    } else {
+        (0, rev_len)
+    };
+    const LP_ALPHA: f32 = 0.42;
+
+    for i in 0..n {
+        runtime.wow_phase = (runtime.wow_phase + 18.0 / sr).fract();
+        runtime.motor_phase = (runtime.motor_phase + motor_hz / sr).fract();
+        runtime.drum_phase = (runtime.drum_phase + 18.0 / sr).fract();
+
+        let reversed = if slice_len > 0 {
+            let flutter = 1.0 + (runtime.wow_phase * std::f32::consts::TAU).sin() * 0.008;
+            let pos = ((i as f32 / n.max(1) as f32) * slice_len as f32 * flutter)
+                .clamp(0.0, (slice_len - 1) as f32);
+            let idx0 = pos as usize;
+            let idx1 = (idx0 + 1).min(slice_len - 1);
+            let frac = pos - idx0 as f32;
+            let raw = runtime.rev_audio_scratch[slice_start + idx0] * (1.0 - frac)
+                + runtime.rev_audio_scratch[slice_start + idx1] * frac;
+            runtime.tape_lp += LP_ALPHA * (raw - runtime.tape_lp);
+            runtime.tape_lp * 0.52 * vol
+        } else {
+            0.0
+        };
+
+        let motor = (runtime.motor_phase * std::f32::consts::TAU).sin() * 0.045 * vol;
+        let drum_env = 0.5 + 0.5 * (runtime.drum_phase * std::f32::consts::TAU).sin();
+        let swish =
+            ((runtime.drum_phase * 7.0 * std::f32::consts::TAU).sin() * drum_env) * 0.03 * vol;
+        let sample = (reversed + motor + swish).clamp(-0.65, 0.65);
+        let _ = producer.try_push(sample);
+    }
+}
+
 fn play_pause_sound_event<P: ringbuf::traits::Producer<Item = f32>>(
     producer: &mut P,
     ev: PauseSoundEvent,
@@ -6646,7 +7554,7 @@ fn print_cli_help() {
     println!("    Shift + F1               Cycle TV Cabinet Theme");
     println!("    Ctrl+Alt+P (Cmd+Opt+P)   Toggle TV Power (or click TV POWER)");
     println!("    F11                      Toggle Fullscreen");
-    println!("    Backspace / Tab          Rewind / Fast Forward (hold)");
+    println!("    L+R (Pad) / Backspace    VCR Rewind (hold; Tab = Fast Forward)");
 }
 
 struct ParsedCliArgs {
@@ -12215,7 +13123,7 @@ fn step_pause_ui_interaction(
                             result.reset_afterglow = true;
                             ui.confirm_reset = false;
                             result.overlay_message =
-                                Some(("GAME RESET (BKSP:UNDO)".to_string(), 90));
+                                Some(("GAME RESET (L+R/BKSP:UNDO)".to_string(), 90));
                             result.sound = Some(PauseSoundEvent::Confirm);
                             ui.paused = false;
                         }
@@ -12360,7 +13268,7 @@ fn render_pause_ui_to_fb(
                 ("P.LOD", "L/F9"),
                 ("P.MNU", "ST+SL"),
                 ("SHOT", "F8"),
-                ("RW/FF", "BS/TB"),
+                ("REW", "LR/BS"),
                 ("CRT/M", "F1/M"),
             ];
             for (i, ((ll, lv), (rl, rv))) in sys_left.iter().zip(sys_right.iter()).enumerate() {
@@ -12374,7 +13282,8 @@ fn render_pause_ui_to_fb(
             draw_text_8x8(fb, "SH+-/=", 10, 23, MENU_LIGHT_BLUE);
             draw_text_8x8(fb, "RESET", 17, 23, MENU_GRAY);
             draw_text_8x8(fb, "F7x2", 24, 23, MENU_LIGHT_BLUE);
-            draw_text_centered_8x8(fb, "2-BTN: TAP START+SEL=MENU", 24, MENU_GOLD);
+            draw_text_centered_8x8(fb, "PAD: HOLD L+R = VCR REW", 24, MENU_GOLD);
+            draw_text_centered_8x8(fb, "2-BTN: TAP START+SEL=MENU", 25, MENU_LIGHT_BLUE);
             draw_text_centered_8x8(fb, "R-CLICK / ESC / OK: BACK", 26, MENU_DARK_GRAY);
         }
         PauseSubMenu::Settings(screen) => match screen {
@@ -12906,6 +13815,7 @@ fn render_pause_ui_to_fb(
                     }
                 }
                 Some(PauseMainItem::SettingsAndControls) => "CRT, TV, VOL & CONTROLS".to_string(),
+                Some(PauseMainItem::ResumeGame) => "HOLD L+R / BKSP: REWIND".to_string(),
                 Some(PauseMainItem::EjectCartridge) => "SAVE & RETURN TO TV MENU".to_string(),
                 _ => "SEL:NEXT  EJECT:NEW GAME".to_string(),
             };
@@ -13068,14 +13978,15 @@ fn render_help_overlay_on_composite(composite_buffer: &mut [u32], config: &Emula
     let save_line = format!("{}/F5    QUICK SAVE", save_hotkey_tag());
     let load_line = format!("{}/F9   LOAD STATE", load_hotkey_tag());
     let power_line = format!("{}/PWR TV POWER", tv_power_hotkey_tag());
-    let emu_lines: [&str; 13] = [
+    let emu_lines: [&str; 14] = [
         "ESC/ST+SEL  PAUSE MENU",
         "R-CLICK     PAUSE MENU",
         &eject_line,
         &save_line,
         &load_line,
         "R / L       SAVE / LOAD",
-        "TAB / BKSP  FFWD / REW",
+        "L+R / BKSP  VCR REWIND",
+        "TAB         FAST FWD",
         "F2-F4,F6    SLOT 1-5",
         "1-5         SELECT SLOT",
         "F7 (x2)     RESET GAME",
@@ -13188,6 +14099,8 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
     let mut mapper_id: Option<u16> = None;
     let mut has_battery = false;
     let mut game_ui = GameUiState::new();
+    let mut rewind_buffer = RewindBuffer::new();
+    let mut vcr_rewind = VcrRewindRuntime::new();
     let mut repeat_tracker = RepeatTracker::new();
     let mut netplay = NetplaySession::new();
     let mut achievement_engine = AchievementEngine::new();
@@ -13344,6 +14257,7 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                 auto_save_sram(bus, &config);
             }
             tv_standby.enter();
+            vcr_rewind.cancel();
             compositor.osd_timer = 0;
             compositor.overlay_timer = 0;
             compositor.overlay_message = None;
@@ -13435,6 +14349,8 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                 }
                 EmulatorState::Game => {
                     if frame_input.menu_events.contains(&HeadlessMenuEvent::Eject) {
+                        rewind_buffer.clear();
+                        vcr_rewind.cancel();
                         let menu = eject_game_to_metaos(
                             &mut game_bus,
                             &mut game_cpu,
@@ -13476,6 +14392,7 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                                 game_ui.submenu = PauseSubMenu::None;
                                 game_ui.confirm_reset = false;
                             } else {
+                                vcr_rewind.cancel();
                                 game_ui.open_pause(&config, &saves_dir, &current_rom_path);
                             }
                         }
@@ -13503,9 +14420,29 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                                 compositor.osd_timer = 105;
                             }
                         }
-                        let allow_headless_lr = !game_ui.paused
-                            || (!game_ui.pause_vkb.open
-                                && !matches!(game_ui.input_context(), MenuInputContext::TextEntry));
+                        let both_lr = frame_input
+                            .menu_events
+                            .contains(&HeadlessMenuEvent::QuickSave)
+                            && frame_input
+                                .menu_events
+                                .contains(&HeadlessMenuEvent::QuickLoad);
+                        let pad_lr_chord = !game_ui.paused && both_lr;
+                        let headless_rewinding = !game_ui.paused
+                            && !tv_standby.active
+                            && (frame_input.rewind
+                                || pad_lr_chord
+                                || frame_input.menu_events.contains(&HeadlessMenuEvent::Rewind)
+                                || frame_input
+                                    .menu_events
+                                    .contains(&HeadlessMenuEvent::Backspace));
+                        let allow_headless_lr = !both_lr
+                            && !headless_rewinding
+                            && (!game_ui.paused
+                                || (!game_ui.pause_vkb.open
+                                    && !matches!(
+                                        game_ui.input_context(),
+                                        MenuInputContext::TextEntry
+                                    )));
                         if allow_headless_lr
                             && frame_input
                                 .menu_events
@@ -13549,6 +14486,8 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                                 compositor.overlay_timer = 90;
                             }
                             compositor.crt_glow_scratch.reset_afterglow();
+                            rewind_buffer.clear();
+                            vcr_rewind.cancel();
                             game_ui.paused = false;
                             game_ui.submenu = PauseSubMenu::None;
                             game_ui.confirm_reset = false;
@@ -13568,6 +14507,8 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                         }
 
                         if game_ui.quit_hold_frames >= 60 {
+                            rewind_buffer.clear();
+                            vcr_rewind.cancel();
                             let menu = eject_game_to_metaos(
                                 &mut game_bus,
                                 &mut game_cpu,
@@ -13590,6 +14531,7 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                             has_battery = false;
                             emulator_state = EmulatorState::Menu(menu);
                         } else if game_ui.paused {
+                            vcr_rewind.cancel();
                             game_ui.pause_cursor_timer += 1;
                             if game_ui.pause_cursor_timer >= 30 {
                                 game_ui.pause_cursor_timer = 0;
@@ -13621,10 +14563,14 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                                     &saves_dir,
                                     config_save_path.as_deref(),
                                     false,
-                                    None,
+                                    Some(&mut rewind_buffer),
                                 );
                                 if step_res.reset_afterglow || step_res.clear_rewind {
                                     compositor.crt_glow_scratch.reset_afterglow();
+                                }
+                                if step_res.clear_rewind {
+                                    rewind_buffer.clear();
+                                    vcr_rewind.cancel();
                                 }
                                 if let Some(c) = step_res.sync_crt_enabled {
                                     crt_enabled = c;
@@ -13670,6 +14616,8 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                                     compositor.overlay_timer = frames;
                                 }
                                 if step_res.eject_to_metaos {
+                                    rewind_buffer.clear();
+                                    vcr_rewind.cancel();
                                     let menu = eject_game_to_metaos(
                                         &mut game_bus,
                                         &mut game_cpu,
@@ -13693,8 +14641,17 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                                     emulator_state = EmulatorState::Menu(menu);
                                 }
                             }
+                        } else if headless_rewinding {
+                            let (_, _, popped) =
+                                vcr_rewind.step_rewind_frame(&mut rewind_buffer, bus, cpu, false);
+                            if popped > 0 {
+                                compositor.crt_glow_scratch.reset_afterglow();
+                            }
                         } else {
+                            let _ = vcr_rewind.finish_burst_if_active();
+                            vcr_rewind.tick_idle();
                             if frame_input.reset {
+                                rewind_buffer.push_immediate(bus, cpu);
                                 cpu.reset(bus);
                                 compositor.crt_glow_scratch.reset_afterglow();
                             }
@@ -13702,7 +14659,9 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                             apply_joypad_mask(&mut bus.joypad2, frame_input.p2_mask);
                             step_nes_frame(bus, cpu);
                             let samples = bus.apu.drain_samples();
+                            rewind_buffer.record_frame_audio(&samples);
                             audio_acc.add_samples(&samples);
+                            rewind_buffer.push_frame(bus, cpu);
                             if let Some(ref mut script) = script_engine {
                                 let ram_snapshot = bus.ram_snapshot();
                                 script.on_frame(&ram_snapshot, frame_idx as u64)?;
@@ -13791,6 +14750,8 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
             recorder = InputRecording::new(rom_sha256);
             bus.cheats = load_cheats(&current_rom_name);
             compositor.crt_glow_scratch.reset_afterglow();
+            rewind_buffer.clear();
+            vcr_rewind.cancel();
             bus.update_cheats_cache();
             game_ui.reset_for_eject();
             game_ui.sync_slots_for_loaded_rom(&saves_dir, &current_rom_path, &config, resume_slot);
@@ -13888,6 +14849,14 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                 opts.screenshot.as_deref().map(Path::new)
             } else {
                 None
+            };
+            compositor.vcr_status = if !tv_standby.active
+                && matches!(emulator_state, EmulatorState::Game)
+                && !game_ui.paused
+            {
+                vcr_rewind.overlay_status(&rewind_buffer)
+            } else {
+                VcrOverlayStatus::default()
             };
             capture_headless_screenshot_target(
                 &mut screenshots,
@@ -14493,7 +15462,7 @@ fn main() {
     let mut prev_mouse_right = false;
     let mut last_mouse_nes_tile: Option<(usize, usize)> = None;
     let mut rewind_buffer = RewindBuffer::new();
-    let mut is_rewinding = false;
+    let mut vcr_rewind = VcrRewindRuntime::new();
 
     // Netplay state
     let mut netplay = NetplaySession::new();
@@ -14613,6 +15582,7 @@ fn main() {
                     auto_load_sram(&mut bus, &config);
                 }
                 rewind_buffer.clear();
+                vcr_rewind.cancel();
                 game_bus = Some(bus);
                 game_cpu = Some(cpu);
                 emulator_state = EmulatorState::Game;
@@ -14645,6 +15615,9 @@ fn main() {
                     &config.input_bindings.controller_p1,
                     true,
                 );
+                game_ui
+                    .shoulder_state
+                    .suppress_until_release(game_ui.prev_pad_l_held, game_ui.prev_pad_r_held);
                 game_ui.sync_slots_for_loaded_rom(
                     &save_state_dir(),
                     &current_rom_path,
@@ -15228,7 +16201,7 @@ fn main() {
                         osd_timer = 0;
                         overlay_timer = 0;
                         overlay_message = None;
-                        is_rewinding = false;
+                        vcr_rewind.cancel();
                         play_tv_power_sound(
                             &mut power_sfx_producer,
                             false,
@@ -17007,6 +17980,7 @@ fn main() {
                                             }
                                         }
                                         rewind_buffer.clear();
+                                        vcr_rewind.cancel();
                                         game_bus = Some(bus);
                                         game_cpu = Some(cpu);
                                         next_state = Some(EmulatorState::Game);
@@ -17041,6 +18015,10 @@ fn main() {
                                                 &config.input_bindings.controller_p1,
                                                 true,
                                             );
+                                        game_ui.shoulder_state.suppress_until_release(
+                                            game_ui.prev_pad_l_held,
+                                            game_ui.prev_pad_r_held,
+                                        );
                                         game_ui.sync_slots_for_loaded_rom(
                                             &saves_dir,
                                             &current_rom_path,
@@ -17589,6 +18567,8 @@ fn main() {
                             );
                             config_save_debounce = 0;
                         }
+                        rewind_buffer.clear();
+                        vcr_rewind.cancel();
                         let _ = eject_game_to_metaos(
                             &mut game_bus,
                             &mut game_cpu,
@@ -17626,6 +18606,7 @@ fn main() {
                                         game_ui.confirm_reset = false;
                                         overlay_message = Some("RESUMED".to_string());
                                     } else {
+                                        vcr_rewind.cancel();
                                         game_ui.open_pause(&config, &saves_dir, &current_rom_path);
                                         overlay_message = Some("PAUSED".to_string());
                                     }
@@ -17633,12 +18614,14 @@ fn main() {
                                 }
                                 DesktopMenuAction::ResetCartridge => {
                                     rewind_buffer.push_immediate(bus, cpu);
+                                    vcr_rewind.cancel();
                                     cpu.reset(bus);
                                     crt_glow_scratch.reset_afterglow();
                                     game_ui.paused = false;
                                     game_ui.submenu = PauseSubMenu::None;
                                     game_ui.confirm_reset = false;
-                                    overlay_message = Some("GAME RESET (BKSP:UNDO)".to_string());
+                                    overlay_message =
+                                        Some("GAME RESET (L+R/BKSP:UNDO)".to_string());
                                     overlay_timer = 90;
                                 }
                                 DesktopMenuAction::QuickSaveState => {
@@ -17685,6 +18668,7 @@ fn main() {
                                     ) {
                                         Ok(slot) => {
                                             rewind_buffer.clear();
+                                            vcr_rewind.cancel();
                                             crt_glow_scratch.reset_afterglow();
                                             game_ui.paused = false;
                                             game_ui.submenu = PauseSubMenu::None;
@@ -17779,6 +18763,10 @@ fn main() {
                             game_ui.prev_pad_l_held = pad_l_held;
                             game_ui.prev_pad_r_held = pad_r_held;
                             game_ui.prev_pad_pause_combo = false;
+                            vcr_rewind.cancel();
+                            game_ui
+                                .shoulder_state
+                                .suppress_until_release(pad_l_held, pad_r_held);
 
                             if let Some(hotkey) = lr_action {
                                 match hotkey {
@@ -17827,6 +18815,7 @@ fn main() {
                                         ) {
                                             Ok(slot) => {
                                                 rewind_buffer.clear();
+                                                vcr_rewind.cancel();
                                                 crt_glow_scratch.reset_afterglow();
                                                 game_ui.paused = false;
                                                 game_ui.submenu = PauseSubMenu::None;
@@ -18006,6 +18995,7 @@ fn main() {
                                     );
                                     if step_res.clear_rewind {
                                         rewind_buffer.clear();
+                                        vcr_rewind.cancel();
                                     }
                                     if step_res.reset_afterglow || step_res.clear_rewind {
                                         crt_glow_scratch.reset_afterglow();
@@ -18131,6 +19121,7 @@ fn main() {
                                             ) {
                                                 Ok(slot) => {
                                                     rewind_buffer.clear();
+                                                    vcr_rewind.cancel();
                                                     crt_glow_scratch.reset_afterglow();
                                                     game_ui.paused = false;
                                                     game_ui.submenu = PauseSubMenu::None;
@@ -18166,6 +19157,8 @@ fn main() {
                                             );
                                             config_save_debounce = 0;
                                         }
+                                        rewind_buffer.clear();
+                                        vcr_rewind.cancel();
                                         let menu = eject_game_to_metaos(
                                             &mut game_bus,
                                             &mut game_cpu,
@@ -18213,120 +19206,7 @@ fn main() {
                                     );
                                 }
                             }
-                            // Normal game emulation when not paused
-                            {
-                                let rewinding = window.is_key_down(Key::Backspace);
-                                is_rewinding = rewinding;
-
-                                if rewinding {
-                                    // Rewind: pop snapshots and render them
-                                    // Pop 2 frames for visible speed (since we only save every 2nd frame)
-                                    if rewind_buffer.pop_frame(bus, cpu) {
-                                        crt_glow_scratch.reset_afterglow();
-                                    }
-                                } else {
-                                    let fast_forward = window.is_key_down(Key::Tab);
-                                    let frame_count = if fast_forward { 4 } else { 1 };
-                                    let base_clock = if config.region == "pal" {
-                                        1_662_607.0
-                                    } else {
-                                        1_789_773.0
-                                    };
-                                    if fast_forward {
-                                        bus.set_apu_clock_and_sample_rate(
-                                            base_clock,
-                                            actual_sample_rate,
-                                        );
-                                    } else {
-                                        let occupied = producer.occupied_len();
-                                        if occupied == 0 {
-                                            prime_audio_cushion(
-                                                &mut producer,
-                                                target_audio_fill / 2,
-                                            );
-                                        }
-                                        let error = (occupied as f64 - target_audio_fill as f64)
-                                            / (target_audio_fill as f64);
-                                        let adj = (error * 0.004).clamp(-0.005, 0.005);
-                                        bus.set_apu_clock_and_sample_rate(
-                                            base_clock * (1.0 + adj),
-                                            actual_sample_rate,
-                                        );
-                                    }
-
-                                    for ff in 0..frame_count {
-                                        // Run one frame of emulation
-                                        loop {
-                                            cpu.clock(bus);
-                                            bus.tick(1);
-                                            bus.tick_apu();
-                                            let _ = bus.service_dmc_dma(cpu.is_odd_cycle());
-
-                                            if bus.ppu.frame_complete() {
-                                                break;
-                                            }
-                                        }
-
-                                        // End APU frame
-                                        bus.apu.end_frame();
-
-                                        if ff == frame_count - 1 {
-                                            std::mem::swap(
-                                                &mut audio_swap_buf,
-                                                &mut bus.apu.sample_buffer,
-                                            );
-                                            let vol = audio_volume as f32 / 100.0;
-                                            for &sample in &audio_swap_buf {
-                                                let _ = producer.try_push(sample * vol);
-                                            }
-                                            audio_swap_buf.clear();
-                                        } else {
-                                            bus.apu.sample_buffer.clear();
-                                        }
-                                    }
-
-                                    // Save snapshot for rewind (only during normal play, not fast-forward)
-                                    if !fast_forward {
-                                        rewind_buffer.push_frame(bus, cpu);
-                                    }
-
-                                    // Fast forward overlay
-                                    if fast_forward {
-                                        if overlay_message.is_none() {
-                                            overlay_message = Some(">> FAST FORWARD".to_string());
-                                        }
-                                        overlay_timer = 2;
-                                    }
-
-                                    // Lua scripting: run per-frame callback
-                                    if let Some(ref mut script) = script_engine {
-                                        if let Err(e) =
-                                            script.on_frame(bus.cpu_ram(), frame_counter as u64)
-                                        {
-                                            eprintln!("[scripting] {}", e);
-                                        }
-                                        // Apply overlay pixels onto PPU frame
-                                        for (x, y, color) in script.overlay_pixels.drain(..) {
-                                            if x < 256 && y < 240 {
-                                                bus.ppu.frame_data[y * 256 + x] = color;
-                                            }
-                                        }
-                                        // Show script messages as overlay
-                                        for (msg, _frames) in script.messages.drain(..) {
-                                            overlay_message = Some(msg);
-                                            overlay_timer = 2;
-                                        }
-                                    }
-
-                                    // Achievement system: check RAM conditions each frame
-                                    {
-                                        achievement_engine.check_frame(bus.cpu_ram());
-                                        achievement_engine.tick_notifications();
-                                    }
-                                }
-                            }
-
-                            // Handle input when not paused
+                            // Poll controller/keyboard input before stepping rewind or emulation
                             frame_counter = frame_counter.wrapping_add(1);
                             let pad = handle_input(
                                 &window,
@@ -18339,116 +19219,271 @@ fn main() {
                                 &mut game_ui.p2_keyboard_active,
                                 netplay.is_connected(),
                             );
-
-                            // Recording: capture current joypad state after input handling
-                            if recorder.is_recording() {
-                                let p1 = joypad_to_byte(bus, 1);
-                                let p2 = joypad_to_byte(bus, 2);
-                                recorder.record_frame(p1, p2);
-                            }
-
-                            // Playback: override joypad input from recording
-                            if recorder.is_playing() {
-                                if let Some((p1, p2)) = recorder.next_frame() {
-                                    byte_to_joypad(bus, 1, p1);
-                                    byte_to_joypad(bus, 2, p2);
-                                } else {
-                                    overlay_message = Some("PLAYBACK FINISHED".to_string());
-                                    overlay_timer = 90;
+                            let (pad_rewinding, pad_lr_action) = if game_ui.show_help {
+                                game_ui
+                                    .shoulder_state
+                                    .suppress_until_release(pad.l_held, pad.r_held);
+                                (false, None)
+                            } else {
+                                game_ui.shoulder_state.step(pad.l_held, pad.r_held)
+                            };
+                            let kb_rewinding = !game_ui.show_help
+                                && !mod_held
+                                && !alt_held
+                                && window.is_key_down(Key::Backspace)
+                                && !is_key_bound_to_any_joypad(
+                                    &config.input_bindings,
+                                    Key::Backspace,
+                                );
+                            let want_rewind = pad_rewinding || kb_rewinding;
+                            let rewinding = if want_rewind && netplay.is_connected() {
+                                if !vcr_rewind.is_rewinding {
+                                    overlay_message =
+                                        Some("REWIND DISABLED IN NETPLAY".to_string());
+                                    overlay_timer = 60;
                                 }
-                            }
+                                false
+                            } else {
+                                want_rewind
+                            };
 
-                            // Netplay: exchange inputs with remote peer
-                            if netplay.is_connected() {
-                                if netplay.should_send_keepalive() {
-                                    netplay.send_keepalive();
+                            if !rewinding {
+                                // Recording: capture current joypad state after input handling
+                                if recorder.is_recording() {
+                                    let p1 = joypad_to_byte(bus, 1);
+                                    let p2 = joypad_to_byte(bus, 2);
+                                    recorder.record_frame(p1, p2);
                                 }
-                                netplay.frame_num = netplay.frame_num.wrapping_add(1);
 
-                                // Encode local input (from whichever player we are)
-                                let local_bits = if netplay.local_player == 0 {
-                                    // We're P1 - encode our P1 joypad state
-                                    NetplaySession::encode_input(
-                                        bus.joypad1.get_button(JoypadButton::A),
-                                        bus.joypad1.get_button(JoypadButton::B),
-                                        bus.joypad1.get_button(JoypadButton::Select),
-                                        bus.joypad1.get_button(JoypadButton::Start),
-                                        bus.joypad1.get_button(JoypadButton::Up),
-                                        bus.joypad1.get_button(JoypadButton::Down),
-                                        bus.joypad1.get_button(JoypadButton::Left),
-                                        bus.joypad1.get_button(JoypadButton::Right),
-                                    )
-                                } else {
-                                    // We're P2 - encode our local input (read from P1 keys, applied to P2 remotely)
-                                    NetplaySession::encode_input(
-                                        bus.joypad1.get_button(JoypadButton::A),
-                                        bus.joypad1.get_button(JoypadButton::B),
-                                        bus.joypad1.get_button(JoypadButton::Select),
-                                        bus.joypad1.get_button(JoypadButton::Start),
-                                        bus.joypad1.get_button(JoypadButton::Up),
-                                        bus.joypad1.get_button(JoypadButton::Down),
-                                        bus.joypad1.get_button(JoypadButton::Left),
-                                        bus.joypad1.get_button(JoypadButton::Right),
-                                    )
-                                };
-
-                                // Simple checksum of frame state
-                                let checksum = netplay.frame_num as u32 ^ (local_bits as u32);
-                                netplay.send_input(netplay.frame_num, local_bits, checksum);
-
-                                // Receive remote input
-                                let remote_bits = netplay
-                                    .receive_input()
-                                    .unwrap_or(netplay.last_remote_input());
-                                let (ra, rb, rsel, rst, rup, rdn, rlt, rrt) =
-                                    NetplaySession::decode_input(remote_bits);
-
-                                // Apply remote input to the other player's joypad
-                                if netplay.local_player == 0 {
-                                    // We're P1, remote controls P2
-                                    bus.joypad2.set_button_pressed(JoypadButton::A, ra);
-                                    bus.joypad2.set_button_pressed(JoypadButton::B, rb);
-                                    bus.joypad2.set_button_pressed(JoypadButton::Select, rsel);
-                                    bus.joypad2.set_button_pressed(JoypadButton::Start, rst);
-                                    bus.joypad2.set_button_pressed(JoypadButton::Up, rup);
-                                    bus.joypad2.set_button_pressed(JoypadButton::Down, rdn);
-                                    bus.joypad2.set_button_pressed(JoypadButton::Left, rlt);
-                                    bus.joypad2.set_button_pressed(JoypadButton::Right, rrt);
-                                } else {
-                                    // We're P2: our local input goes to P2 joypad, remote goes to P1
-                                    // First, move our local input from joypad1 to joypad2
-                                    let (la, lb, lsel, lst, lup, ldn, llt, lrt) =
-                                        NetplaySession::decode_input(local_bits);
-                                    bus.joypad2.set_button_pressed(JoypadButton::A, la);
-                                    bus.joypad2.set_button_pressed(JoypadButton::B, lb);
-                                    bus.joypad2.set_button_pressed(JoypadButton::Select, lsel);
-                                    bus.joypad2.set_button_pressed(JoypadButton::Start, lst);
-                                    bus.joypad2.set_button_pressed(JoypadButton::Up, lup);
-                                    bus.joypad2.set_button_pressed(JoypadButton::Down, ldn);
-                                    bus.joypad2.set_button_pressed(JoypadButton::Left, llt);
-                                    bus.joypad2.set_button_pressed(JoypadButton::Right, lrt);
-                                    // Remote (host) controls P1
-                                    bus.joypad1.set_button_pressed(JoypadButton::A, ra);
-                                    bus.joypad1.set_button_pressed(JoypadButton::B, rb);
-                                    bus.joypad1.set_button_pressed(JoypadButton::Select, rsel);
-                                    bus.joypad1.set_button_pressed(JoypadButton::Start, rst);
-                                    bus.joypad1.set_button_pressed(JoypadButton::Up, rup);
-                                    bus.joypad1.set_button_pressed(JoypadButton::Down, rdn);
-                                    bus.joypad1.set_button_pressed(JoypadButton::Left, rlt);
-                                    bus.joypad1.set_button_pressed(JoypadButton::Right, rrt);
+                                // Playback: override joypad input from recording before emulation
+                                if recorder.is_playing() {
+                                    if let Some((p1, p2)) = recorder.next_frame() {
+                                        byte_to_joypad(bus, 1, p1);
+                                        byte_to_joypad(bus, 2, p2);
+                                    } else {
+                                        overlay_message = Some("PLAYBACK FINISHED".to_string());
+                                        overlay_timer = 90;
+                                    }
                                 }
-                            } else if netplay.state != NetplayState::Disconnected {
-                                // Still hosting/connecting - poll for handshake packets
-                                if netplay.should_send_keepalive() {
-                                    netplay.send_keepalive();
-                                }
-                                let _ = netplay.receive_input();
+
+                                // Netplay: exchange inputs with remote peer before emulation
                                 if netplay.is_connected() {
-                                    overlay_message = Some(format!(
-                                        "NETPLAY CONNECTED (P{})",
-                                        netplay.local_player + 1
-                                    ));
-                                    overlay_timer = 120;
+                                    if netplay.should_send_keepalive() {
+                                        netplay.send_keepalive();
+                                    }
+                                    netplay.frame_num = netplay.frame_num.wrapping_add(1);
+
+                                    // Encode local input from P1 controls for both host (P1) and client (P2)
+                                    let local_bits = NetplaySession::encode_input(
+                                        bus.joypad1.get_button(JoypadButton::A),
+                                        bus.joypad1.get_button(JoypadButton::B),
+                                        bus.joypad1.get_button(JoypadButton::Select),
+                                        bus.joypad1.get_button(JoypadButton::Start),
+                                        bus.joypad1.get_button(JoypadButton::Up),
+                                        bus.joypad1.get_button(JoypadButton::Down),
+                                        bus.joypad1.get_button(JoypadButton::Left),
+                                        bus.joypad1.get_button(JoypadButton::Right),
+                                    );
+
+                                    // Simple checksum of frame state
+                                    let checksum = netplay.frame_num as u32 ^ (local_bits as u32);
+                                    netplay.send_input(netplay.frame_num, local_bits, checksum);
+
+                                    // Receive remote input
+                                    let remote_bits = netplay
+                                        .receive_input()
+                                        .unwrap_or(netplay.last_remote_input());
+                                    let (ra, rb, rsel, rst, rup, rdn, rlt, rrt) =
+                                        NetplaySession::decode_input(remote_bits);
+
+                                    // Apply remote input to the other player's joypad
+                                    if netplay.local_player == 0 {
+                                        bus.joypad2.set_button_pressed(JoypadButton::A, ra);
+                                        bus.joypad2.set_button_pressed(JoypadButton::B, rb);
+                                        bus.joypad2.set_button_pressed(JoypadButton::Select, rsel);
+                                        bus.joypad2.set_button_pressed(JoypadButton::Start, rst);
+                                        bus.joypad2.set_button_pressed(JoypadButton::Up, rup);
+                                        bus.joypad2.set_button_pressed(JoypadButton::Down, rdn);
+                                        bus.joypad2.set_button_pressed(JoypadButton::Left, rlt);
+                                        bus.joypad2.set_button_pressed(JoypadButton::Right, rrt);
+                                    } else {
+                                        let (la, lb, lsel, lst, lup, ldn, llt, lrt) =
+                                            NetplaySession::decode_input(local_bits);
+                                        bus.joypad2.set_button_pressed(JoypadButton::A, la);
+                                        bus.joypad2.set_button_pressed(JoypadButton::B, lb);
+                                        bus.joypad2.set_button_pressed(JoypadButton::Select, lsel);
+                                        bus.joypad2.set_button_pressed(JoypadButton::Start, lst);
+                                        bus.joypad2.set_button_pressed(JoypadButton::Up, lup);
+                                        bus.joypad2.set_button_pressed(JoypadButton::Down, ldn);
+                                        bus.joypad2.set_button_pressed(JoypadButton::Left, llt);
+                                        bus.joypad2.set_button_pressed(JoypadButton::Right, lrt);
+                                        bus.joypad1.set_button_pressed(JoypadButton::A, ra);
+                                        bus.joypad1.set_button_pressed(JoypadButton::B, rb);
+                                        bus.joypad1.set_button_pressed(JoypadButton::Select, rsel);
+                                        bus.joypad1.set_button_pressed(JoypadButton::Start, rst);
+                                        bus.joypad1.set_button_pressed(JoypadButton::Up, rup);
+                                        bus.joypad1.set_button_pressed(JoypadButton::Down, rdn);
+                                        bus.joypad1.set_button_pressed(JoypadButton::Left, rlt);
+                                        bus.joypad1.set_button_pressed(JoypadButton::Right, rrt);
+                                    }
+                                } else if netplay.state != NetplayState::Disconnected {
+                                    if netplay.should_send_keepalive() {
+                                        netplay.send_keepalive();
+                                    }
+                                    let _ = netplay.receive_input();
+                                    if netplay.is_connected() {
+                                        overlay_message = Some(format!(
+                                            "NETPLAY CONNECTED (P{})",
+                                            netplay.local_player + 1
+                                        ));
+                                        overlay_timer = 120;
+                                    }
+                                }
+                            }
+
+                            // Normal game emulation when not paused
+                            if rewinding {
+                                if recorder.is_playing() {
+                                    recorder.stop_recording();
+                                }
+                                let (started, hit_tape_start, popped) = vcr_rewind
+                                    .step_rewind_frame(&mut rewind_buffer, bus, cpu, true);
+                                if popped > 0 {
+                                    crt_glow_scratch.reset_afterglow();
+                                }
+                                let vol = audio_volume as f32 / 100.0;
+                                if started {
+                                    play_vcr_solenoid_sound(
+                                        &mut producer,
+                                        true,
+                                        actual_sample_rate,
+                                        vol,
+                                    );
+                                } else if hit_tape_start {
+                                    play_vcr_solenoid_sound(
+                                        &mut producer,
+                                        false,
+                                        actual_sample_rate,
+                                        vol,
+                                    );
+                                }
+                                let tape_active = !rewind_buffer.snapshots.is_empty() || popped > 0;
+                                push_vcr_rewind_frame_audio(
+                                    &mut producer,
+                                    &mut vcr_rewind,
+                                    actual_sample_rate,
+                                    vol,
+                                    target_audio_fill,
+                                    tape_active,
+                                );
+                            } else {
+                                if vcr_rewind.finish_burst_if_active() {
+                                    play_vcr_solenoid_sound(
+                                        &mut producer,
+                                        false,
+                                        actual_sample_rate,
+                                        audio_volume as f32 / 100.0,
+                                    );
+                                }
+                                vcr_rewind.tick_idle();
+
+                                let fast_forward = window.is_key_down(Key::Tab);
+                                let frame_count = if fast_forward { 4 } else { 1 };
+                                let base_clock = if config.region == "pal" {
+                                    1_662_607.0
+                                } else {
+                                    1_789_773.0
+                                };
+                                if fast_forward {
+                                    bus.set_apu_clock_and_sample_rate(
+                                        base_clock,
+                                        actual_sample_rate,
+                                    );
+                                } else {
+                                    let occupied = producer.occupied_len();
+                                    if occupied == 0 {
+                                        prime_audio_cushion(&mut producer, target_audio_fill / 2);
+                                    }
+                                    let error = (occupied as f64 - target_audio_fill as f64)
+                                        / (target_audio_fill as f64);
+                                    let adj = (error * 0.004).clamp(-0.005, 0.005);
+                                    bus.set_apu_clock_and_sample_rate(
+                                        base_clock * (1.0 + adj),
+                                        actual_sample_rate,
+                                    );
+                                }
+
+                                for ff in 0..frame_count {
+                                    // Run one frame of emulation
+                                    loop {
+                                        cpu.clock(bus);
+                                        bus.tick(1);
+                                        bus.tick_apu();
+                                        let _ = bus.service_dmc_dma(cpu.is_odd_cycle());
+
+                                        if bus.ppu.frame_complete() {
+                                            break;
+                                        }
+                                    }
+
+                                    // End APU frame
+                                    bus.apu.end_frame();
+
+                                    if ff == frame_count - 1 {
+                                        std::mem::swap(
+                                            &mut audio_swap_buf,
+                                            &mut bus.apu.sample_buffer,
+                                        );
+                                        if !fast_forward {
+                                            rewind_buffer.record_frame_audio(&audio_swap_buf);
+                                        }
+                                        let vol = audio_volume as f32 / 100.0;
+                                        for &sample in &audio_swap_buf {
+                                            let _ = producer.try_push(sample * vol);
+                                        }
+                                        audio_swap_buf.clear();
+                                    } else {
+                                        bus.apu.sample_buffer.clear();
+                                    }
+                                }
+
+                                // Save snapshot for rewind (only during normal play, not fast-forward)
+                                if !fast_forward {
+                                    rewind_buffer.push_frame(bus, cpu);
+                                }
+
+                                // Fast forward overlay
+                                if fast_forward {
+                                    if overlay_message.is_none() {
+                                        overlay_message = Some(">> FAST FORWARD".to_string());
+                                    }
+                                    overlay_timer = 2;
+                                }
+
+                                // Lua scripting: run per-frame callback
+                                if let Some(ref mut script) = script_engine {
+                                    if let Err(e) =
+                                        script.on_frame(bus.cpu_ram(), frame_counter as u64)
+                                    {
+                                        eprintln!("[scripting] {}", e);
+                                    }
+                                    // Apply overlay pixels onto PPU frame
+                                    for (x, y, color) in script.overlay_pixels.drain(..) {
+                                        if x < 256 && y < 240 {
+                                            bus.ppu.frame_data[y * 256 + x] = color;
+                                        }
+                                    }
+                                    // Show script messages as overlay
+                                    for (msg, _frames) in script.messages.drain(..) {
+                                        overlay_message = Some(msg);
+                                        overlay_timer = 2;
+                                    }
+                                }
+
+                                // Achievement system: check RAM conditions each frame
+                                {
+                                    achievement_engine.check_frame(bus.cpu_ram());
+                                    achievement_engine.tick_notifications();
                                 }
                             }
 
@@ -18467,6 +19502,8 @@ fn main() {
                                         );
                                         config_save_debounce = 0;
                                     }
+                                    rewind_buffer.clear();
+                                    vcr_rewind.cancel();
                                     let menu = eject_game_to_metaos(
                                         &mut game_bus,
                                         &mut game_cpu,
@@ -18545,6 +19582,7 @@ fn main() {
                                 ) {
                                     Ok(slot) => {
                                         rewind_buffer.clear();
+                                        vcr_rewind.cancel();
                                         crt_glow_scratch.reset_afterglow();
                                         overlay_message = Some(format!("STATE {slot} LOADED"));
                                         play_menu_sound(
@@ -18625,7 +19663,8 @@ fn main() {
                                     rewind_buffer.push_immediate(bus, cpu);
                                     cpu.reset(bus);
                                     crt_glow_scratch.reset_afterglow();
-                                    overlay_message = Some("GAME RESET (BKSP:UNDO)".to_string());
+                                    overlay_message =
+                                        Some("GAME RESET (L+R/BKSP:UNDO)".to_string());
                                     overlay_timer = 90;
                                     play_menu_sound(
                                         &mut producer,
@@ -18769,15 +19808,15 @@ fn main() {
                             }
 
                             // Direct state hotkeys (rising-edge triggered at any time in game):
-                            // - R (controller R/ZR or unbound keyboard R): Quick Save current state
-                            // - L (controller L/ZL or unbound keyboard L): Load selected/last saved state
+                            // - Controller L/R taps go through `shoulder_state` so Hold L+R triggers VCR Rewind
+                            // - Unbound keyboard R/L remain instant save/load triggers
                             // - Guide/Home: Open Pause & Quick Actions Menu
                             {
-                                let lr_action = resolve_in_game_lr_state_action(
-                                    pad.l_held,
-                                    pad.r_held,
-                                    game_ui.prev_pad_l_held,
-                                    game_ui.prev_pad_r_held,
+                                let kb_lr_action = resolve_in_game_lr_state_action(
+                                    false,
+                                    false,
+                                    false,
+                                    false,
                                     window.is_key_pressed(Key::L, KeyRepeat::No),
                                     window.is_key_pressed(Key::R, KeyRepeat::No),
                                     mod_held,
@@ -18786,6 +19825,7 @@ fn main() {
                                     false,
                                     &config.input_bindings,
                                 );
+                                let lr_action = pad_lr_action.or(kb_lr_action);
                                 let pad_pause_combo = pad.guide_held;
                                 let prev_pause_combo = game_ui.prev_pad_pause_combo;
                                 game_ui.prev_pad_l_held = pad.l_held;
@@ -18835,6 +19875,7 @@ fn main() {
                                         ) {
                                             Ok(slot) => {
                                                 rewind_buffer.clear();
+                                                vcr_rewind.cancel();
                                                 crt_glow_scratch.reset_afterglow();
                                                 overlay_message =
                                                     Some(format!("STATE {slot} LOADED"));
@@ -18861,6 +19902,10 @@ fn main() {
                                     None => {}
                                 }
                                 if pad_pause_combo && !prev_pause_combo {
+                                    vcr_rewind.cancel();
+                                    game_ui
+                                        .shoulder_state
+                                        .suppress_until_release(pad.l_held, pad.r_held);
                                     game_ui.open_pause(&config, &saves_dir, &current_rom_path);
                                     play_menu_sound(
                                         &mut producer,
@@ -18890,6 +19935,10 @@ fn main() {
                                     || (!help_dismissed_this_frame
                                         && window.is_key_pressed(Key::Escape, KeyRepeat::No)))
                             {
+                                vcr_rewind.cancel();
+                                game_ui
+                                    .shoulder_state
+                                    .suppress_until_release(pad.l_held, pad.r_held);
                                 game_ui.open_pause(&config, &saves_dir, &current_rom_path);
                                 play_menu_sound(
                                     &mut producer,
@@ -18941,6 +19990,12 @@ fn main() {
                                 signal_frame_phase,
                                 stage_timings,
                             );
+                            if !game_ui.show_help {
+                                apply_vcr_transport_overlay(
+                                    &mut crt_buffer,
+                                    vcr_rewind.overlay_status(&rewind_buffer),
+                                );
+                            }
 
                             // Stage 3 + Stage 4: Composite game output into TV frame with CRT glass effects
                             let t_composite = if do_detail_sample {
@@ -18980,272 +20035,10 @@ fn main() {
                         if do_detail_sample {
                             fmt_detail_line(&mut detail_display, &perf_snapshot);
                         }
-                        if is_rewinding {
-                            let sx = SCREEN_X;
-                            let sy = SCREEN_Y;
-                            let sw = SCREEN_W;
-                            let sh = SCREEN_H;
-                            let fc = frame_counter as u64;
-
-                            // Deterministic pseudo-random hash (no rand crate)
-                            #[inline(always)]
-                            fn vhs_hash(x: usize, y: usize, f: u64) -> u32 {
-                                (x as u32).wrapping_mul(2654435761)
-                                    ^ (y as u32).wrapping_mul(340573321)
-                                    ^ (f as u32).wrapping_mul(1013904223)
-                            }
-
-                            // ── 5. Brightness pumping: triangle wave 0.70–0.94 ──
-                            let pump = (fc % 120) as u32;
-                            let pump = if pump < 60 { pump } else { 120 - pump };
-                            let bright = 180 + pump; // numerator out of 256
-
-                            // ── Scanline loop (tearing → color bleed → per-pixel) ──
-                            for row in 0..sh {
-                                let buf_y = sy + row;
-
-                                // ── 2. Horizontal tearing: groups of ~12 lines shift ──
-                                let tear_seed = vhs_hash(0, row / 12, fc.wrapping_mul(3));
-                                let tear = (tear_seed % 47) as i32 - 23; // −23..+23 px
-                                if tear > 0 {
-                                    let t = tear as usize;
-                                    for x in (t..sw).rev() {
-                                        let d = buf_y * WINDOW_WIDTH + sx + x;
-                                        let s = d - t;
-                                        if d < composite_buffer.len() && s < composite_buffer.len()
-                                        {
-                                            composite_buffer[d] = composite_buffer[s];
-                                        }
-                                    }
-                                    for x in 0..t.min(sw) {
-                                        let i = buf_y * WINDOW_WIDTH + sx + x;
-                                        if i < composite_buffer.len() {
-                                            let n = vhs_hash(x, row, fc) & 0x3F;
-                                            composite_buffer[i] = (n << 16) | (n << 8) | n;
-                                        }
-                                    }
-                                } else if tear < 0 {
-                                    let t = (-tear) as usize;
-                                    for x in 0..sw.saturating_sub(t) {
-                                        let d = buf_y * WINDOW_WIDTH + sx + x;
-                                        let s = d + t;
-                                        if d < composite_buffer.len() && s < composite_buffer.len()
-                                        {
-                                            composite_buffer[d] = composite_buffer[s];
-                                        }
-                                    }
-                                    for x in sw.saturating_sub(t)..sw {
-                                        let i = buf_y * WINDOW_WIDTH + sx + x;
-                                        if i < composite_buffer.len() {
-                                            let n = vhs_hash(x, row, fc) & 0x3F;
-                                            composite_buffer[i] = (n << 16) | (n << 8) | n;
-                                        }
-                                    }
-                                }
-
-                                // ── 3. Color bleeding on ~30 % of scanlines ──
-                                let bleed_h = vhs_hash(0, row, fc / 2);
-                                if bleed_h % 10 < 3 {
-                                    let sp = 1 + (bleed_h as usize % 2); // 1–2 px
-                                                                         // Shift red channel left (source = right neighbour)
-                                    for x in 0..sw.saturating_sub(sp) {
-                                        let di = buf_y * WINDOW_WIDTH + sx + x;
-                                        let si = di + sp;
-                                        if di < composite_buffer.len()
-                                            && si < composite_buffer.len()
-                                        {
-                                            let src_r = (composite_buffer[si] >> 16) & 0xFF;
-                                            composite_buffer[di] =
-                                                (src_r << 16) | (composite_buffer[di] & 0x00FFFF);
-                                        }
-                                    }
-                                    // Shift blue channel right (source = left neighbour)
-                                    for x in (sp..sw).rev() {
-                                        let di = buf_y * WINDOW_WIDTH + sx + x;
-                                        let si = di - sp;
-                                        if di < composite_buffer.len()
-                                            && si < composite_buffer.len()
-                                        {
-                                            let src_b = composite_buffer[si] & 0xFF;
-                                            composite_buffer[di] =
-                                                (composite_buffer[di] & 0xFFFF00) | src_b;
-                                        }
-                                    }
-                                }
-
-                                // ── Per-pixel: desaturate, pump, snow, roll bar, speed lines ──
-                                for x in 0..sw {
-                                    let idx = buf_y * WINDOW_WIDTH + sx + x;
-                                    if idx >= composite_buffer.len() {
-                                        break;
-                                    }
-                                    let p = composite_buffer[idx];
-                                    let mut r = (p >> 16) & 0xFF;
-                                    let mut g = (p >> 8) & 0xFF;
-                                    let mut b = p & 0xFF;
-
-                                    // Desaturate + blue tint
-                                    let gray = (r * 77 + g * 150 + b * 29) >> 8;
-                                    r = (r * 55 + gray * 45) / 100;
-                                    g = (g * 55 + gray * 45) / 100;
-                                    b = ((b * 55 + gray * 45) / 100) * 135 / 100;
-
-                                    // Brightness pumping
-                                    r = (r * bright) >> 8;
-                                    g = (g * bright) >> 8;
-                                    b = (b * bright) >> 8;
-
-                                    // ── 4. Static / snow (heavier at top & bottom edges) ──
-                                    let noise = vhs_hash(x, row, fc);
-                                    let edge = if row < 40 || row + 40 > sh { 3u32 } else { 0 };
-                                    if (noise & 0x07) < 1 + edge {
-                                        let snow = (noise >> 3) & 0xFF;
-                                        r = (r * 60 + snow * 40) / 100;
-                                        g = (g * 60 + snow * 40) / 100;
-                                        b = (b * 60 + snow * 40) / 100;
-                                    }
-
-                                    // ── 6. Rolling dark bar (~40 px, scrolls upward) ──
-                                    let roll_y = ((fc.wrapping_mul(3)) % sh as u64) as usize;
-                                    let dist = if row >= roll_y {
-                                        row - roll_y
-                                    } else {
-                                        row + sh - roll_y
-                                    };
-                                    if dist < 40 {
-                                        let fade = if dist < 10 {
-                                            128u32
-                                        } else if dist < 30 {
-                                            160
-                                        } else {
-                                            192
-                                        };
-                                        r = (r * fade) >> 8;
-                                        g = (g * fade) >> 8;
-                                        b = (b * fade) >> 8;
-                                    }
-
-                                    // ── 8. Diagonal speed lines (3 faint, ~20 % white) ──
-                                    for ln in 0..3u64 {
-                                        let diag =
-                                            (x as u64 + row as u64 + fc * 11 + ln * 257) % 200;
-                                        if diag < 2 {
-                                            r = r + (255 - r) / 5;
-                                            g = g + (255 - g) / 5;
-                                            b = b + (255 - b) / 5;
-                                        }
-                                    }
-
-                                    composite_buffer[idx] =
-                                        (r.min(255) << 16) | (g.min(255) << 8) | b.min(255);
-                                }
-                            }
-
-                            // ── 1. Tracking lines: 4 bright noise bands scrolling down ──
-                            for band in 0..4u64 {
-                                let by = ((fc.wrapping_mul(7).wrapping_add(band * 193)) % sh as u64)
-                                    as usize;
-                                for dy in 0..3usize {
-                                    let row = (by + dy) % sh;
-                                    let buf_y = sy + row;
-                                    for x in 0..sw {
-                                        let idx = buf_y * WINDOW_WIDTH + sx + x;
-                                        if idx < composite_buffer.len() {
-                                            let n = vhs_hash(x, row, fc) & 0xFF;
-                                            let v = 128 + n / 2; // bright static 128..255
-                                            composite_buffer[idx] = (v << 16) | (v << 8) | v;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        let has_rewind_bar =
-                            !game_ui.paused && is_rewinding && !rewind_buffer.snapshots.is_empty();
-
-                        // Rewind buffer HUD bar (VCR style, top-right)
-                        if has_rewind_bar {
-                            let rewind_pct =
-                                (rewind_buffer.snapshots.len() * 100) / rewind_buffer.max_snapshots;
-                            let bar_w: usize = 60;
-                            let bar_h: usize = 4;
-                            let bar_x = SCREEN_X + SCREEN_W - 70;
-                            let bar_y = SCREEN_Y + 8;
-                            let filled = (bar_w * rewind_pct) / 100;
-                            for dy in 0..bar_h {
-                                for dx in 0..bar_w {
-                                    let px = bar_x + dx;
-                                    let py = bar_y + dy;
-                                    let idx = py * WINDOW_WIDTH + px;
-                                    if idx < composite_buffer.len() {
-                                        composite_buffer[idx] =
-                                            if dx < filled { 0x00DDDD } else { 0x102030 };
-                                    }
-                                }
-                            }
-                        }
-
-                        // ── 7. VCR on-screen display: "<< REW" + backward timecode ──
-                        if is_rewinding {
-                            let fc = frame_counter as u64;
-                            let osd_x = SCREEN_X + SCREEN_W - 156;
-                            let osd_y = SCREEN_Y + SCREEN_H - 60;
-                            // Semi-transparent dark background box clipped inside curved CRT glass
-                            for y in osd_y.saturating_sub(4)..=(osd_y + 42) {
-                                for x in osd_x.saturating_sub(8)..=(osd_x + 124) {
-                                    if y < WINDOW_HEIGHT && x < WINDOW_WIDTH && hud_box_in_crt(x, y)
-                                    {
-                                        let idx = y * WINDOW_WIDTH + x;
-                                        if idx < composite_buffer.len() {
-                                            let p = composite_buffer[idx];
-                                            composite_buffer[idx] = ((((p >> 16) & 0xFF) / 4)
-                                                << 16)
-                                                | ((((p >> 8) & 0xFF) / 4) << 8)
-                                                | ((p & 0xFF) / 4);
-                                        }
-                                    }
-                                }
-                            }
-                            draw_crt_hud_text(
-                                &mut composite_buffer,
-                                "<< REW",
-                                osd_x,
-                                osd_y,
-                                0x00FFFF,
-                                255,
-                            );
-                            // Fake backward-counting timecode  MM:SS:FF
-                            let tc_total = 36000u64.saturating_sub(fc % 36000);
-                            let display_s = tc_total / 60;
-                            let mm = (display_s / 60) % 100;
-                            let ss = display_s % 60;
-                            let ff = tc_total % 60;
-                            let tc_buf: [u8; 8] = [
-                                b'0' + (mm / 10) as u8,
-                                b'0' + (mm % 10) as u8,
-                                b':',
-                                b'0' + (ss / 10) as u8,
-                                b'0' + (ss % 10) as u8,
-                                b':',
-                                b'0' + (ff / 10) as u8,
-                                b'0' + (ff % 10) as u8,
-                            ];
-                            // SAFETY: all bytes are ASCII digits or ':', guaranteed valid UTF-8
-                            let tc = unsafe { std::str::from_utf8_unchecked(&tc_buf) };
-                            draw_crt_hud_text(
-                                &mut composite_buffer,
-                                tc,
-                                osd_x,
-                                osd_y + 22,
-                                0x00DDDD,
-                                255,
-                            );
-                        }
-
                         // Achievement notification toasts (top-right, gold background)
                         {
                             let mut notify_y = achievement_toast_start_y(
-                                has_rewind_bar,
+                                false,
                                 overlay_level != PerfOverlayLevel::Off,
                             );
                             for notif in achievement_engine.notifications.iter() {
@@ -19364,7 +20157,7 @@ fn main() {
                             if !fps_display.is_empty() {
                                 let fx = (SCREEN_X + SCREEN_W)
                                     .saturating_sub(crt_hud_text_width(&fps_display) + 26);
-                                let fy = perf_basic_overlay_y(has_rewind_bar);
+                                let fy = perf_basic_overlay_y(false);
                                 draw_crt_hud_text(
                                     &mut composite_buffer,
                                     &fps_display,
@@ -25179,6 +25972,248 @@ mod tests {
                     crt_ms <= 16.67,
                     "{preset:?} crt_ms exceeded 16.67 ms budget: {crt_ms:.2} ms"
                 );
+            }
+        }
+
+        #[test]
+        fn gamepad_shoulder_chord_arbiter_handles_simultaneous_staggered_release_and_single_taps() {
+            // Simultaneous press enters rewind immediately and stops on first lift.
+            let mut s = GamepadShoulderState::default();
+            assert_eq!(s.step(true, true), (true, None));
+            assert_eq!(s.step(true, true), (true, None));
+            // Asymmetric release stops rewind without firing single Load/Save.
+            assert_eq!(s.step(true, false), (false, None));
+            assert_eq!(s.step(true, false), (false, None));
+            // Re-squeeze during release resumes rewind immediately.
+            assert_eq!(s.step(true, true), (true, None));
+            assert_eq!(s.step(false, false), (false, None));
+
+            // Staggered L->R within chord window (< 5 frames) cancels LoadState.
+            let mut s = GamepadShoulderState::default();
+            for _ in 0..4 {
+                assert_eq!(s.step(true, false), (false, None));
+            }
+            assert_eq!(s.step(true, true), (true, None));
+            assert_eq!(s.step(false, true), (false, None));
+            assert_eq!(s.step(false, false), (false, None));
+
+            // Staggered R->L within chord window (< 5 frames) cancels SaveState.
+            let mut s = GamepadShoulderState::default();
+            for _ in 0..4 {
+                assert_eq!(s.step(false, true), (false, None));
+            }
+            assert_eq!(s.step(true, true), (true, None));
+            assert_eq!(s.step(false, false), (false, None));
+
+            // Quick single L tap (< 5 frames) fires LoadState on release.
+            let mut s = GamepadShoulderState::default();
+            assert_eq!(s.step(true, false), (false, None));
+            assert_eq!(s.step(true, false), (false, None));
+            assert_eq!(
+                s.step(false, false),
+                (false, Some(InGameStateHotkey::LoadState))
+            );
+
+            // Quick single R tap (< 5 frames) fires SaveState on release.
+            let mut s = GamepadShoulderState::default();
+            assert_eq!(s.step(false, true), (false, None));
+            assert_eq!(
+                s.step(false, false),
+                (false, Some(InGameStateHotkey::SaveState))
+            );
+
+            // Held single L (>= 5 frames) fires once and latches without repeat.
+            let mut s = GamepadShoulderState::default();
+            assert_eq!(s.step(true, false), (false, None));
+            assert_eq!(s.step(true, false), (false, None));
+            assert_eq!(s.step(true, false), (false, None));
+            assert_eq!(s.step(true, false), (false, None));
+            assert_eq!(
+                s.step(true, false),
+                (false, Some(InGameStateHotkey::LoadState))
+            );
+            assert_eq!(s.step(true, false), (false, None));
+            assert_eq!(s.step(true, true), (false, None));
+            assert_eq!(s.step(false, false), (false, None));
+
+            // suppress_until_release blocks immediate re-trigger while either or both triggers stay held.
+            let mut s = GamepadShoulderState::default();
+            s.suppress_until_release(true, true);
+            assert_eq!(s.step(true, true), (false, None));
+            assert_eq!(s.step(true, false), (false, None));
+            assert_eq!(s.step(false, false), (false, None));
+            assert_eq!(s.step(true, true), (true, None));
+        }
+
+        #[test]
+        fn vcr_rewind_overlay_respects_curved_bezel_corners_and_syncs_audio() {
+            // Verify multi-speed pop schedule (1x -> 2x -> 4x).
+            for f in 1..=18 {
+                assert_eq!(snapshots_to_pop_for_hold_frame(f), usize::from(f % 2 == 1));
+            }
+            for f in 19..=120 {
+                assert_eq!(snapshots_to_pop_for_hold_frame(f), 1);
+            }
+            assert_eq!(snapshots_to_pop_for_hold_frame(121), 2);
+            assert_eq!(snapshots_to_pop_for_hold_frame(240), 2);
+
+            let rom = oxidenes::test_game::build_test_game_rom();
+            let cart = Cartridge::new(&rom).expect("valid OXIDE RUNNER ROM");
+            let mut bus = Bus::new(cart);
+            let mut cpu = Cpu::new();
+            cpu.reset(&mut bus);
+            let mut rewind = RewindBuffer::new();
+
+            // Push 4 snapshots with distinct audio chunks; verify 1-to-1 sync and reversal.
+            for idx in 0..4u32 {
+                let base = idx as f32 * 0.2;
+                rewind.record_frame_audio(&[base + 0.01, base + 0.02, base + 0.03]);
+                rewind.push_immediate(&bus, &cpu);
+                assert_eq!(rewind.snapshots.len(), rewind.audio_chunks.len());
+            }
+            let mut rev = Vec::new();
+            assert!(rewind.pop_frame_with_audio(&mut bus, &mut cpu, Some(&mut rev)));
+            assert_eq!(rewind.snapshots.len(), rewind.audio_chunks.len());
+            assert_eq!(rev.len(), 3);
+            assert!((rev[0] - 0.63).abs() < 1e-5);
+            assert!((rev[1] - 0.62).abs() < 1e-5);
+            assert!((rev[2] - 0.61).abs() < 1e-5);
+
+            // Runtime state transitions: Rewind1x -> TapeStart -> PlayResume.
+            let mut runtime = VcrRewindRuntime::new();
+            let (started, hit_start, popped) =
+                runtime.step_rewind_frame(&mut rewind, &mut bus, &mut cpu, true);
+            assert!(started);
+            assert!(!hit_start);
+            assert_eq!(popped, 1);
+            assert_eq!(
+                runtime.overlay_status(&rewind).mode,
+                VcrTransportMode::Rewind1x
+            );
+            assert!(!runtime.rev_audio_scratch.is_empty());
+
+            let tape_active = !rewind.snapshots.is_empty() || popped > 0;
+            // Audio helpers emit silence when muted and non-zero samples when unmuted.
+            let (mut prod_muted, mut cons_muted) = HeapRb::<f32>::new(4096).split();
+            play_vcr_solenoid_sound(&mut prod_muted, true, 44_100, 0.0);
+            assert_eq!(cons_muted.occupied_len(), 0);
+            push_vcr_rewind_frame_audio(
+                &mut prod_muted,
+                &mut runtime,
+                44_100,
+                0.0,
+                2048,
+                tape_active,
+            );
+            assert!(cons_muted.occupied_len() > 0);
+            while let Some(s) = cons_muted.try_pop() {
+                assert_eq!(s, 0.0);
+            }
+
+            let (mut prod_live, mut cons_live) = HeapRb::<f32>::new(4096).split();
+            play_vcr_solenoid_sound(&mut prod_live, true, 44_100, 0.8);
+            let mut any_solenoid = false;
+            while let Some(s) = cons_live.try_pop() {
+                if s.abs() > 1e-4 {
+                    any_solenoid = true;
+                }
+            }
+            assert!(any_solenoid);
+            push_vcr_rewind_frame_audio(
+                &mut prod_live,
+                &mut runtime,
+                44_100,
+                0.8,
+                2048,
+                tape_active,
+            );
+            let mut any_frame_audio = false;
+            while let Some(s) = cons_live.try_pop() {
+                if s.abs() > 1e-4 {
+                    any_frame_audio = true;
+                }
+            }
+            assert!(any_frame_audio);
+
+            // Even frame 2 of 1x ramp pops 0 snapshots but keeps reversed audio and motor continuous.
+            let (started2, hit_start2, popped2) =
+                runtime.step_rewind_frame(&mut rewind, &mut bus, &mut cpu, true);
+            assert!(!started2);
+            assert!(!hit_start2);
+            assert_eq!(popped2, 0);
+            assert!(!rewind.snapshots.is_empty());
+            assert!(!runtime.rev_audio_scratch.is_empty());
+            push_vcr_rewind_frame_audio(&mut prod_live, &mut runtime, 44_100, 0.8, 2048, true);
+            let mut any_even_frame_audio = false;
+            while let Some(s) = cons_live.try_pop() {
+                if s.abs() > 1e-4 {
+                    any_even_frame_audio = true;
+                }
+            }
+            assert!(any_even_frame_audio);
+
+            // Drain remaining snapshots until TapeStart fires once and emits silence thereafter.
+            let mut tape_start_hits = 0;
+            for _ in 0..10 {
+                let (_, hit, _) = runtime.step_rewind_frame(&mut rewind, &mut bus, &mut cpu, false);
+                if hit {
+                    tape_start_hits += 1;
+                }
+            }
+            assert_eq!(tape_start_hits, 1);
+            push_vcr_rewind_frame_audio(&mut prod_live, &mut runtime, 44_100, 0.8, 2048, false);
+            assert!(cons_live.occupied_len() > 0);
+            while let Some(s) = cons_live.try_pop() {
+                assert_eq!(s, 0.0);
+            }
+            assert_eq!(
+                runtime.overlay_status(&rewind).mode,
+                VcrTransportMode::TapeStart
+            );
+            assert!(runtime.finish_burst_if_active());
+            assert_eq!(
+                runtime.overlay_status(&rewind).mode,
+                VcrTransportMode::PlayResume
+            );
+
+            // Curved bezel corner invariant under Rewind1x and Rewind2x (with ambient glow off so
+            // we assert pure curved-tube clipping rather than intentional screen-bounce light).
+            let mut cfg = EmulatorConfig::default();
+            cfg.crt_config.glow_intensity = 0;
+            let src = vec![0x3366_99FF; 256 * 240];
+            let mut compositor = CabinetCompositor::new(&cfg);
+            compositor.vcr_status = VcrOverlayStatus::default();
+            compositor.render_cabinet(&src, &cfg, true, true, 60, false, false);
+            let base_frame = compositor.composite_buffer.clone();
+            let center_idx = (SCREEN_Y + SCREEN_H / 2) * WINDOW_WIDTH + (SCREEN_X + SCREEN_W / 2);
+
+            let corner_coords = [
+                (SCREEN_X + 2, SCREEN_Y + 2),
+                (SCREEN_X + SCREEN_W - 3, SCREEN_Y + 2),
+                (SCREEN_X + 2, SCREEN_Y + SCREEN_H - 3),
+                (SCREEN_X + SCREEN_W - 3, SCREEN_Y + SCREEN_H - 3),
+            ];
+            for mode in [VcrTransportMode::Rewind1x, VcrTransportMode::Rewind2x] {
+                compositor.vcr_status = VcrOverlayStatus {
+                    mode,
+                    tick: 17,
+                    remaining_nes_frames: 360,
+                    capacity_pct: 50,
+                    play_flash_remaining: 0,
+                };
+                compositor.render_cabinet(&src, &cfg, true, true, 60, false, false);
+                let rew_frame = &compositor.composite_buffer;
+                assert_ne!(
+                    rew_frame[center_idx], base_frame[center_idx],
+                    "expected center CRT pixels to change under {mode:?}"
+                );
+                for (cx, cy) in corner_coords {
+                    let idx = cy * WINDOW_WIDTH + cx;
+                    assert_eq!(
+                        rew_frame[idx], compositor.tv_frame_bg[idx],
+                        "outer curved bezel corner ({cx},{cy}) changed under {mode:?}"
+                    );
+                }
             }
         }
     }

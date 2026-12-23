@@ -135,11 +135,12 @@ On first launch with zero external cartridges, **MetaOS** boots cleanly inside t
 |  CRT Shader On / Off      |  F1                    |  Pause > CRT: ON/OFF   |
 |  Cycle TV Cabinet Theme   |  Shift + F1            |  Pause / TV & Controls |
 |  Toggle TV Power (Standby)|  Ctrl+Alt+P / Cmd+Opt+P|  Click TV POWER Button |
-|  Fast Forward / Rewind    |  Tab / Backspace       |  —                     |
+|  VCR Rewind (hold)        |  Backspace             |  Hold L + R (L1+R1)    |
+|  Fast Forward (hold)      |  Tab                   |  -                     |
 +---------------------------+------------------------+------------------------+
 ```
 
-> **Instant `R` Save & `L` Load Anywhere:** Each cartridge automatically remembers its most recently saved slot (`last_saved_slot`). Press **`R`** to save the current slot or **`L`** to restore the last saved state at any time during gameplay or from the Pause screen (both on controller shoulder triggers and keyboard when `L`/`R` are not custom-bound to a joypad button).
+> **Instant `R` Save, `L` Load & `Hold L + R` VCR Rewind:** Each cartridge automatically remembers its most recently saved slot (`last_saved_slot`). Tap **`R`** to save the current slot or **`L`** to restore the last saved state during gameplay or from the Pause screen (both on controller shoulder triggers and keyboard when `L`/`R` are not custom-bound to a joypad button). Hold **`L + R`** together (`L1+R1`, `LB+RB`, or `ZL+ZR`) during gameplay to engage multi-speed VCR Rewind with helical-scan tracking effects and reversed audio, releasing right before death to resume cleanly.
 
 ### 1990s TV Bezel Controls
 

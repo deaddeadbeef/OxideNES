@@ -235,7 +235,7 @@ Desktop & gameplay shortcuts (Windows `Ctrl` and macOS `Cmd` / Menu Bar):
 | F10 | Cycle performance overlay |
 | F11 / Alt+Enter / Ctrl+Cmd+F | Toggle fullscreen |
 | F12 | Toggle help overlay (press `Esc`, `Enter`, `F12`, P1 `B`/`J`, or click to close) |
-| Backspace | Rewind while held |
+| Backspace | VCR Rewind while held (1x -> 2x -> 4x shuttle with reversed audio) |
 | Tab | Fast forward while held |
 | M | Toggle mute |
 | Shift + - / = | Decrease/increase audio volume (±1%) |
@@ -243,7 +243,8 @@ Desktop & gameplay shortcuts (Windows `Ctrl` and macOS `Cmd` / Menu Bar):
 | [ / ] | Decrease/increase contrast |
 | Shift+R | Start/stop input recording |
 | Shift+P | Start/stop input playback |
-| R / L (controller triggers) | Quick Save state / Load last saved state at any time |
+| R / L tap (controller triggers) | Quick Save state / Load last saved state at any time |
+| Hold L + R (controller triggers) | VCR Rewind while held (L1+R1 / LB+RB / ZL+ZR); release to resume |
 | Start+Select tap (or Guide/Home) | Open Pause & Quick Actions menu |
 | Start+Select held (~1s) | Eject cartridge back to MetaOS Home from gameplay |
 
