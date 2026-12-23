@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.3.70] - 2026-12-22
+
+### Added
+- **Device- & Preset-Aware Prompts, Mouse Controls & Reset Defaults**: Added dynamic keyboard and gamepad prompt bars (`MenuPromptLabels` adapting between `DirectAb` and `AltBy`), physical-first controller face labels (`EAST (B/A)`, `SOUTH (A/B)`), single-player Arrow key fallback until P2 acts, click- and drag-ready 10-tick OSD sliders, `[X]` search clear and `[UP ..]` mouse header targets, wake-on-move `[MENU]` pill and CRT right-click pause, two-step `Reset Game` (`F7 x2` and Pause row) with automatic `RewindBuffer` snapshot, `RESET CRT DEFAULTS`, and per-tab input `RESET DEFAULTS`.
+
+### Changed
+- **Plain-Language Navigation & Unified 13-Item Pause Menu**: Simplified menu terminology (`SETTINGS`, `TUBE CURVE`, `AUTO-UPDATES`, `GAME LIBRARY >`, two-stage `READY TO PLAY` vs `GAME INFO` cartridge cards), replaced the split Quick Overlay with a single 13-item Pause modal featuring inline `SETTINGS & CONTROLS >` and exact-slot `LOAD STATE` (staying paused on empty slots), unified `F1`/`AV` filter cycling with green OSD feedback, aligned `-`/`=` (`VOL +/-5`) vs `Shift+-`/`=` (brightness), and hardened `--config` persistence isolation and input-rebinding capture guards.
+
 ## [0.3.69] - 2026-12-22
 
 ### Added
