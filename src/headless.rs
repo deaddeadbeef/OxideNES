@@ -66,6 +66,7 @@ pub enum HeadlessMenuEvent {
     SelectSlot(u8),
     CycleFilter,
     CycleCrtPreset,
+    Rewind,
     TypeText(String),
 }
 
@@ -74,6 +75,7 @@ pub struct HeadlessFrameInput {
     pub p1_mask: u8,
     pub p2_mask: u8,
     pub reset: bool,
+    pub rewind: bool,
     pub menu_events: Vec<HeadlessMenuEvent>,
 }
 
@@ -82,6 +84,7 @@ impl HeadlessFrameInput {
         self.p1_mask |= other.p1_mask;
         self.p2_mask |= other.p2_mask;
         self.reset |= other.reset;
+        self.rewind |= other.rewind;
         self.menu_events.extend(other.menu_events.iter().cloned());
     }
 }
@@ -311,6 +314,7 @@ fn parse_actions(actions_raw: &str) -> Result<HeadlessFrameInput, String> {
                 "slot5" => HeadlessMenuEvent::SelectSlot(5),
                 "filter" | "f1" => HeadlessMenuEvent::CycleFilter,
                 "preset" | "crt_preset" | "alt_f1" => HeadlessMenuEvent::CycleCrtPreset,
+                "rewind" | "rew" | "pad_lr" | "vcr_rewind" => HeadlessMenuEvent::Rewind,
                 other => return Err(format!("unknown menu action 'menu:{other}'")),
             };
             input.menu_events.push(ev);
@@ -320,6 +324,7 @@ fn parse_actions(actions_raw: &str) -> Result<HeadlessFrameInput, String> {
         match token.as_str() {
             "none" | "idle" => {}
             "reset" => input.reset = true,
+            "rewind" | "rew" | "pad_lr" | "vcr_rewind" => input.rewind = true,
             _ => {
                 let bit = parse_joypad_button_bit(&token)
                     .ok_or_else(|| format!("unknown input token '{token_trimmed}'"))?;
@@ -658,6 +663,28 @@ mod tests {
             lr_state_aliases.frame_input(9).menu_events,
             vec![HeadlessMenuEvent::Link]
         );
+
+        let rew_script = HeadlessInputScript::parse(
+            "hold:15:rewind; tap:pad_lr; tap:menu:rewind; hold:10:menu:pad_l+menu:pad_r",
+        )
+        .unwrap();
+        assert!(rew_script.frame_input(0).rewind);
+        assert!(rew_script.frame_input(14).rewind);
+        assert!(rew_script.frame_input(15).rewind);
+        assert!(!rew_script.frame_input(16).rewind);
+        assert_eq!(
+            rew_script.frame_input(17).menu_events,
+            vec![HeadlessMenuEvent::Rewind]
+        );
+        assert_eq!(
+            rew_script.frame_input(19).menu_events,
+            vec![HeadlessMenuEvent::QuickLoad, HeadlessMenuEvent::QuickSave]
+        );
+        assert_eq!(
+            rew_script.frame_input(28).menu_events,
+            vec![HeadlessMenuEvent::QuickLoad, HeadlessMenuEvent::QuickSave]
+        );
+        assert!(rew_script.frame_input(29).menu_events.is_empty());
     }
 
     #[test]
