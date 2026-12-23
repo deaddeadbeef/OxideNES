@@ -20,7 +20,7 @@ use oxidenes::cartridge::Cartridge;
 use oxidenes::config::{
     add_recent_game, config_dir, is_favorite, load_config, load_config_from_path,
     promote_rom_reference, save_config, save_config_to_path, toggle_favorite, ControllerBindings,
-    ControllerLayoutPreset, EmulatorConfig, InputBindings, TvCabinetTheme,
+    ControllerLayoutPreset, EmulatorConfig, InputBindings, TvCabinetTheme, VideoFilterPreset,
 };
 use oxidenes::cpu::Cpu;
 use oxidenes::file_browser::FileBrowser;
@@ -254,6 +254,7 @@ enum OsdType {
     ChannelSlot { slot: u8 },
     ChannelWake,
     ChannelBoot,
+    FilterPreset(VideoFilterPreset),
 }
 
 // =====================================================================
@@ -1266,6 +1267,7 @@ struct PauseUiStepResult {
     sound: Option<PauseSoundEvent>,
     overlay_message: Option<(String, u32)>,
     sync_crt_enabled: Option<bool>,
+    sync_signal_mode: Option<CrtSignalMode>,
     sync_tv_cabinet_theme: Option<TvCabinetTheme>,
     sync_audio_volume: Option<u32>,
     trigger_osd: Option<(OsdType, i32)>,
@@ -2114,8 +2116,10 @@ fn render_standby_to_composite(
 struct CabinetCompositor {
     crt_buffer: Vec<u32>,
     padded_crt_input: Vec<u32>,
+    analog_padded_512: Vec<u32>,
     ca_temp: Vec<u32>,
     crt_glow_scratch: CrtGlowScratch,
+    frame_phase: u32,
     tv_frame_bg: Vec<u32>,
     composite_buffer: Vec<u32>,
     bezel_glow_table: BezelGlowTable,
@@ -2196,14 +2200,21 @@ impl CabinetCompositor {
             &config.crt_config.mask_mode,
             config.crt_config.mask_intensity,
         );
-        let ca_table = build_ca_table(SCREEN_W, SCREEN_H, config.glass_intensity);
+        let ca_table = build_ca_table_for_signal(
+            SCREEN_W,
+            SCREEN_H,
+            config.glass_intensity,
+            config.crt_config.signal_mode,
+        );
         let ghost_alpha_table = build_ghost_alpha_table(config.glass_intensity);
 
         Self {
             crt_buffer: vec![0; SCREEN_W * SCREEN_H],
             padded_crt_input: vec![0; 256 * 241 + 1],
+            analog_padded_512: vec![0; ANALOG_PADDED_LEN],
             ca_temp: vec![0; SCREEN_W * SCREEN_H],
             crt_glow_scratch: CrtGlowScratch::new(),
+            frame_phase: 0,
             tv_frame_bg,
             composite_buffer,
             bezel_glow_table,
@@ -2243,8 +2254,8 @@ impl CabinetCompositor {
     }
 
     #[allow(dead_code)]
-    fn refresh_glass(&mut self, glass_intensity: u8) {
-        self.ca_table = build_ca_table(SCREEN_W, SCREEN_H, glass_intensity);
+    fn refresh_glass(&mut self, glass_intensity: u8, signal_mode: CrtSignalMode) {
+        self.ca_table = build_ca_table_for_signal(SCREEN_W, SCREEN_H, glass_intensity, signal_mode);
         self.ghost_alpha_table = build_ghost_alpha_table(glass_intensity);
     }
 
@@ -2297,48 +2308,25 @@ impl CabinetCompositor {
             (false, true) => &self.flat_packed_distortion_left8_table,
             (false, false) => &self.flat_packed_distortion_table,
         };
-        if crt_enabled {
-            crt_filter_packed(
-                source_256x240,
-                &mut self.padded_crt_input,
-                &mut self.crt_buffer,
-                &self.sv_table,
-                pdt,
-                &config.crt_config,
-                &self.mask_tile,
-                config.crt_config.brightness as i32,
-                config.crt_config.contrast as i32,
-            );
-            apply_phosphor_bloom(
-                &mut self.crt_buffer,
-                SCREEN_W,
-                SCREEN_H,
-                config.crt_config.phosphor_warmth as u32,
-            );
-            apply_scanline_glow(
-                &mut self.crt_buffer,
-                SCREEN_W,
-                SCREEN_H,
-                config.crt_config.phosphor_warmth as u32,
-            );
-            apply_crt_halation_glow(
-                &mut self.crt_buffer,
-                &mut self.crt_glow_scratch,
-                config.crt_config.glow_intensity,
-            );
-            if !is_menu && glass_intensity > 30 && self.ca_table.has_shifts {
-                apply_chromatic_aberration(
-                    &mut self.ca_temp,
-                    &self.crt_buffer,
-                    &self.ca_table,
-                    SCREEN_W,
-                    SCREEN_H,
-                );
-                std::mem::swap(&mut self.crt_buffer, &mut self.ca_temp);
-            }
-        } else {
-            scale_simple_cropped(source_256x240, &mut self.crt_buffer, crop_active);
-        }
+        execute_crt_display_pipeline(
+            source_256x240,
+            &mut self.padded_crt_input,
+            &mut self.analog_padded_512,
+            &mut self.crt_buffer,
+            &mut self.ca_temp,
+            &mut self.crt_glow_scratch,
+            &self.vignette_table,
+            pdt,
+            &config.crt_config,
+            &self.mask_tile,
+            &self.ca_table,
+            glass_intensity,
+            crt_enabled,
+            is_menu,
+            crop_active,
+            self.frame_phase,
+            None,
+        );
     }
 
     #[cfg(test)]
@@ -2799,6 +2787,25 @@ fn render_90s_tv_osd(buf: &mut [u32], osd_type: OsdType, osd_value: i32, osd_tim
         return;
     }
 
+    if let OsdType::FilterPreset(preset) = osd_type {
+        let scale = 3usize;
+        let (line1, line2) = preset.osd_lines();
+        let box_w = line1.len().max(line2.len()) * 8 * scale;
+        let tx = SCREEN_X + SCREEN_W - 60 - box_w;
+        let ty1 = SCREEN_Y + 42;
+        let ty2 = SCREEN_Y + 74;
+        draw_osd_90s_text(buf, line1, tx, ty1, scale, OSD_GREEN, alpha);
+        draw_osd_90s_text(buf, line2, tx, ty2, scale, OSD_GREEN, alpha);
+        apply_osd_scanlines(
+            buf,
+            tx.saturating_sub(4),
+            ty1.saturating_sub(4),
+            tx + box_w + 4,
+            ty2 + 8 * scale + 4,
+        );
+        return;
+    }
+
     if osd_type == OsdType::ChannelBoot {
         let line1 = "CH 03";
         let line2 = "START+SEL:MENU";
@@ -2837,7 +2844,8 @@ fn render_90s_tv_osd(buf: &mut [u32], osd_type: OsdType, osd_value: i32, osd_tim
         OsdType::None
         | OsdType::ChannelSlot { .. }
         | OsdType::ChannelWake
-        | OsdType::ChannelBoot => return,
+        | OsdType::ChannelBoot
+        | OsdType::FilterPreset(_) => return,
     };
 
     if matches!(osd_type, OsdType::Volume { .. }) {
@@ -3430,6 +3438,30 @@ mod cli_tests {
             .map(str::to_string)
             .collect();
         assert!(parse_cli_args(&bad_theme).is_err());
+
+        for (flag, raw, expected) in [
+            ("--filter", "composite", VideoFilterPreset::NtscComposite),
+            ("--filter", "ntsc", VideoFilterPreset::NtscComposite),
+            ("--filter", "rf", VideoFilterPreset::RfChannel3),
+            ("--crt-filter", "ch3", VideoFilterPreset::RfChannel3),
+            ("--filter", "svideo", VideoFilterPreset::SVideo),
+            ("--filter", "rgb", VideoFilterPreset::RgbPvm),
+            ("--filter", "pvm", VideoFilterPreset::RgbPvm),
+            ("--filter", "off", VideoFilterPreset::RawPixels),
+            ("--filter", "raw", VideoFilterPreset::RawPixels),
+        ] {
+            let args: Vec<String> = ["oxidenes", flag, raw]
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            let parsed = parse_cli_args(&args).expect("parse --filter");
+            assert_eq!(parsed.filter_override, Some(expected), "{flag} {raw}");
+        }
+        let bad_filter: Vec<String> = ["oxidenes", "--filter", "hdmi-8k"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert!(parse_cli_args(&bad_filter).is_err());
     }
 }
 
@@ -4189,7 +4221,7 @@ fn render_settings(
 
     let settings_items = [
         format!("TV: <{}>", cfg.tv_cabinet_theme.short_menu_label()),
-        format!("CRT FILTER: {}", if cfg.crt_enabled { "ON" } else { "OFF" }),
+        cfg.video_filter_preset().settings_menu_label().to_string(),
         format!(
             "BARREL DISTORTION: {}",
             if cfg.barrel_distortion { "ON" } else { "OFF" }
@@ -4322,7 +4354,7 @@ fn render_rom_library(
     draw_text_centered_8x8(fb, "ESC: BACK", 25, MENU_DARK_GRAY);
 }
 
-const CRT_SETTING_ROWS: [usize; 12] = [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18];
+const CRT_SETTING_ROWS: [usize; 13] = [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19];
 
 fn render_crt_settings(
     fb: &mut [u32],
@@ -4357,7 +4389,11 @@ fn render_crt_settings(
         None,
     }
 
-    let items: [(&str, CrtRowValue<'_>); 12] = [
+    let items: [(&str, CrtRowValue<'_>); 13] = [
+        (
+            "SIGNAL",
+            CrtRowValue::Text(crt.signal_mode.crt_settings_label()),
+        ),
         ("SCANLINES", CrtRowValue::Unipolar(crt.scanline_intensity)),
         ("PHOSPHOR", CrtRowValue::Unipolar(crt.phosphor_warmth)),
         ("CRT GLOW", CrtRowValue::Unipolar(crt.glow_intensity)),
@@ -5047,153 +5083,85 @@ fn build_screen_curve_table() -> Vec<u32> {
     table
 }
 
-fn build_mask_table(mode: &CrtMaskMode, mask_intensity: u8) -> Vec<(u16, u16, u16)> {
-    let intensity = mask_intensity as u32;
-    let inv = 100 - intensity;
+struct MaskTriadLevels {
+    on: u16,
+    off: u16,
+    dim_on: u16,
+    dim_off: u16,
+    slot_bridge_mul: u16,
+}
 
-    // Pre-bake mask value with intensity lerp into a >>8 friendly multiplier.
-    // result = (255 * inv + mask_val * intensity) / 100, clamped to 0..=256
-    // Per-pixel apply becomes just: (channel * mul) >> 8
-    let bake = |mask_val: u8| -> u16 {
-        ((255u32 * inv + mask_val as u32 * intensity) / 100).min(256) as u16
-    };
+fn mask_triad_levels(mask_intensity: u8) -> MaskTriadLevels {
+    let t = mask_intensity.min(100) as i32;
+    MaskTriadLevels {
+        on: (256 + (t * 92) / 100).clamp(64, 348) as u16,
+        off: (256 - (t * 82) / 100).clamp(64, 256) as u16,
+        dim_on: (256 + (t * 58) / 100).clamp(64, 320) as u16,
+        dim_off: (256 - (t * 96) / 100).clamp(56, 256) as u16,
+        slot_bridge_mul: (256 - (t * 26) / 100).clamp(180, 256) as u16,
+    }
+}
 
-    let mut table = vec![(256u16, 256u16, 256u16); SCREEN_W * SCREEN_H];
+#[inline]
+fn mask_cell_rgb(mode: &CrtMaskMode, x: usize, y: usize, lv: &MaskTriadLevels) -> (u16, u16, u16) {
     match mode {
-        CrtMaskMode::Off => {} // all (256,256,256) — no effect
+        CrtMaskMode::Off => (256, 256, 256),
         CrtMaskMode::ShadowMask => {
-            // Shadow mask: 3×2 repeating phosphor triads with half-cell row offset
-            // Finer pattern — each dot is 1 output pixel wide
-            for y in 0..SCREEN_H {
-                let row_in_cell = y % 2;
-                let col_offset = if (y / 2) % 2 == 0 { 0 } else { 1 };
-                for x in 0..SCREEN_W {
-                    let col_in_cell = (x + col_offset) % 3;
-                    let (r, g, b) = match (row_in_cell, col_in_cell) {
-                        (0, 0) => (255, 180, 180), // R bright — off channels at 70%
-                        (0, 1) => (180, 255, 180), // G bright
-                        (0, 2) => (180, 180, 255), // B bright
-                        (1, 0) => (220, 160, 160), // R dim
-                        (1, 1) => (160, 220, 160), // G dim
-                        (1, 2) => (160, 160, 220), // B dim
-                        _ => (200, 200, 200),
-                    };
-                    table[y * SCREEN_W + x] = (bake(r), bake(g), bake(b));
-                }
+            let row_in_cell = y % 2;
+            let col_offset = if (y / 2).is_multiple_of(2) { 0 } else { 1 };
+            match (row_in_cell, (x + col_offset) % 3) {
+                (0, 0) => (lv.on, lv.off, lv.off),
+                (0, 1) => (lv.off, lv.on, lv.off),
+                (0, 2) => (lv.off, lv.off, lv.on),
+                (1, 0) => (lv.dim_on, lv.dim_off, lv.dim_off),
+                (1, 1) => (lv.dim_off, lv.dim_on, lv.dim_off),
+                _ => (lv.dim_off, lv.dim_off, lv.dim_on),
             }
         }
-        CrtMaskMode::ApertureGrille => {
-            // Aperture grille: 3-wide vertical RGB stripes (Trinitron style)
-            // Each color stripe is exactly 1 output pixel wide
-            for y in 0..SCREEN_H {
-                for x in 0..SCREEN_W {
-                    let (r, g, b) = match x % 3 {
-                        0 => (255, 180, 180), // R stripe
-                        1 => (180, 255, 180), // G stripe
-                        2 => (180, 180, 255), // B stripe
-                        _ => unreachable!(),
-                    };
-                    table[y * SCREEN_W + x] = (bake(r), bake(g), bake(b));
-                }
-            }
-        }
+        CrtMaskMode::ApertureGrille => match x % 3 {
+            0 => (lv.on, lv.off, lv.off),
+            1 => (lv.off, lv.on, lv.off),
+            _ => (lv.off, lv.off, lv.on),
+        },
         CrtMaskMode::SlotMask => {
-            // Slot mask: 3-wide RGB groups with vertical offset every 2 rows
-            // Most common consumer TV pattern — groups of RGB phosphor triads
-            // arranged in a brick-like offset pattern
-            for y in 0..SCREEN_H {
-                let row_in_cell = y % 3;
-                let col_offset = if (y / 3) % 2 == 0 { 0 } else { 2 };
-                for x in 0..SCREEN_W {
-                    let col_in_cell = (x + col_offset) % 6;
-                    let (r, g, b) = match row_in_cell {
-                        0 | 1 => {
-                            // Active phosphor rows
-                            match col_in_cell {
-                                0 | 1 => (255, 180, 180), // R slot
-                                2 | 3 => (180, 255, 180), // G slot
-                                4 | 5 => (180, 180, 255), // B slot
-                                _ => unreachable!(),
-                            }
-                        }
-                        2 => {
-                            // Dark gap row between slot groups
-                            (160, 160, 160)
-                        }
-                        _ => unreachable!(),
-                    };
-                    table[y * SCREEN_W + x] = (bake(r), bake(g), bake(b));
-                }
+            let (mut r, mut g, mut b) = match x % 3 {
+                0 => (lv.on, lv.off, lv.off),
+                1 => (lv.off, lv.on, lv.off),
+                _ => (lv.off, lv.off, lv.on),
+            };
+            // Alternating tie-bar bridge across adjacent RGB triads keeps row transmittance uniform
+            // and eliminates low-frequency moire beating with curved 240p scanlines.
+            if (y + ((x / 3) & 1) * 2).is_multiple_of(4) {
+                r = ((r as u32 * lv.slot_bridge_mul as u32) >> 8) as u16;
+                g = ((g as u32 * lv.slot_bridge_mul as u32) >> 8) as u16;
+                b = ((b as u32 * lv.slot_bridge_mul as u32) >> 8) as u16;
             }
+            (r, g, b)
+        }
+    }
+}
+
+fn fill_mask_buffer(mode: &CrtMaskMode, mask_intensity: u8, rows: usize) -> Vec<(u16, u16, u16)> {
+    let mut table = vec![(256u16, 256u16, 256u16); SCREEN_W * rows];
+    if *mode == CrtMaskMode::Off || mask_intensity == 0 {
+        return table;
+    }
+    let lv = mask_triad_levels(mask_intensity);
+    for y in 0..rows {
+        let row_off = y * SCREEN_W;
+        for x in 0..SCREEN_W {
+            table[row_off + x] = mask_cell_rgb(mode, x, y, &lv);
         }
     }
     table
 }
 
-fn build_mask_tile(mode: &CrtMaskMode, mask_intensity: u8) -> Vec<(u16, u16, u16)> {
-    let intensity = mask_intensity as u32;
-    let inv = 100 - intensity;
-    let bake = |mask_val: u8| -> u16 {
-        ((255u32 * inv + mask_val as u32 * intensity) / 100).min(256) as u16
-    };
+fn build_mask_table(mode: &CrtMaskMode, mask_intensity: u8) -> Vec<(u16, u16, u16)> {
+    fill_mask_buffer(mode, mask_intensity, SCREEN_H)
+}
 
-    let mut tile = vec![(256u16, 256u16, 256u16); SCREEN_W * MASK_TILE_ROWS];
-    match mode {
-        CrtMaskMode::Off => {}
-        CrtMaskMode::ShadowMask => {
-            for y in 0..MASK_TILE_ROWS {
-                let row_in_cell = y % 2;
-                let col_offset = if (y / 2) % 2 == 0 { 0 } else { 1 };
-                for x in 0..SCREEN_W {
-                    let col_in_cell = (x + col_offset) % 3;
-                    let (r, g, b) = match (row_in_cell, col_in_cell) {
-                        (0, 0) => (255, 180, 180),
-                        (0, 1) => (180, 255, 180),
-                        (0, 2) => (180, 180, 255),
-                        (1, 0) => (220, 160, 160),
-                        (1, 1) => (160, 220, 160),
-                        (1, 2) => (160, 160, 220),
-                        _ => (200, 200, 200),
-                    };
-                    tile[y * SCREEN_W + x] = (bake(r), bake(g), bake(b));
-                }
-            }
-        }
-        CrtMaskMode::ApertureGrille => {
-            for y in 0..MASK_TILE_ROWS {
-                for x in 0..SCREEN_W {
-                    let (r, g, b) = match x % 3 {
-                        0 => (255, 180, 180),
-                        1 => (180, 255, 180),
-                        2 => (180, 180, 255),
-                        _ => unreachable!(),
-                    };
-                    tile[y * SCREEN_W + x] = (bake(r), bake(g), bake(b));
-                }
-            }
-        }
-        CrtMaskMode::SlotMask => {
-            for y in 0..MASK_TILE_ROWS {
-                let row_in_cell = y % 3;
-                let col_offset = if (y / 3) % 2 == 0 { 0 } else { 2 };
-                for x in 0..SCREEN_W {
-                    let col_in_cell = (x + col_offset) % 6;
-                    let (r, g, b) = match row_in_cell {
-                        0 | 1 => match col_in_cell {
-                            0 | 1 => (255, 180, 180),
-                            2 | 3 => (180, 255, 180),
-                            4 | 5 => (180, 180, 255),
-                            _ => unreachable!(),
-                        },
-                        2 => (160, 160, 160),
-                        _ => unreachable!(),
-                    };
-                    tile[y * SCREEN_W + x] = (bake(r), bake(g), bake(b));
-                }
-            }
-        }
-    }
-    tile
+fn build_mask_tile(mode: &CrtMaskMode, mask_intensity: u8) -> Vec<(u16, u16, u16)> {
+    fill_mask_buffer(mode, mask_intensity, MASK_TILE_ROWS)
 }
 
 struct RepeatTracker {
@@ -5406,7 +5374,8 @@ impl MenuInput {
                 | HeadlessMenuEvent::QuickSave
                 | HeadlessMenuEvent::QuickLoad
                 | HeadlessMenuEvent::PanelPower
-                | HeadlessMenuEvent::PanelAv => {}
+                | HeadlessMenuEvent::PanelAv
+                | HeadlessMenuEvent::CycleFilter => {}
                 HeadlessMenuEvent::Scan => mi.scan_library = true,
                 HeadlessMenuEvent::TypeText(text) => mi.typed_text.push_str(text),
             }
@@ -6085,6 +6054,7 @@ fn print_cli_help() {
     println!("    --save-state-out <FILE>      Write final save state bytes after stepping");
     println!("    --sram-path <FILE>           Load/save cartridge battery SRAM at this path");
     println!("    --tv-theme <THEME>           TV cabinet theme (1a..3b or theme slug)");
+    println!("    --filter <MODE>              Video filter (composite, rf, svideo, rgb, off)");
     println!("    --no-crt                     Disable CRT filter for this run");
     println!("    --quiet                      Suppress stdout summary in headless mode");
     println!();
@@ -6097,6 +6067,7 @@ fn print_cli_help() {
     println!("    Ctrl+E (Cmd+E)           Eject Cartridge -> MetaOS");
     println!("    Ctrl+Shift+P / F8        Save PNG Screenshot");
     println!("    Shift + -/=              Volume -1 / +1");
+    println!("    F1                       Cycle Video Signal Filter");
     println!("    Shift + F1               Cycle TV Cabinet Theme");
     println!("    Ctrl+Alt+P (Cmd+Opt+P)   Toggle TV Power (or click TV POWER)");
     println!("    F11                      Toggle Fullscreen");
@@ -6128,6 +6099,7 @@ struct ParsedCliArgs {
     load_state_in: Option<String>,
     sram_path: Option<String>,
     tv_theme: Option<TvCabinetTheme>,
+    filter_override: Option<VideoFilterPreset>,
     no_crt: bool,
     quiet: bool,
 }
@@ -6174,6 +6146,7 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCliArgs, String> {
         load_state_in: None,
         sram_path: None,
         tv_theme: None,
+        filter_override: None,
         no_crt: false,
         quiet: false,
     };
@@ -6290,6 +6263,15 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCliArgs, String> {
                         "invalid --tv-theme value '{raw}' (expected 1a, 1b, 2a, 2b, 3a, 3b, or theme slug)"
                     )
                 })?);
+            }
+            "--filter" | "--crt-filter" => {
+                let raw = take_cli_value(args, &mut i, arg)?;
+                parsed.filter_override =
+                    Some(VideoFilterPreset::parse_cli(raw).ok_or_else(|| {
+                        format!(
+                        "invalid {arg} value '{raw}' (expected composite, rf, svideo, rgb, or off)"
+                    )
+                    })?);
             }
             "--help" | "-h" | "--version" | "--import-roms" | "--import-mode" => {
                 i += 1;
@@ -7844,9 +7826,22 @@ fn step_settings_input(
                 sound = Some(PauseSoundEvent::Confirm);
             }
             1 => {
-                *crt_enabled = !*crt_enabled;
-                config.crt_enabled = *crt_enabled;
+                let next_preset = if input.left {
+                    config.video_filter_preset().prev()
+                } else {
+                    config.video_filter_preset().next()
+                };
+                config.set_video_filter_preset_persisted(next_preset);
+                *crt_enabled = config.crt_enabled;
+                *crt_tables.ca_table = build_ca_table_for_signal(
+                    SCREEN_W,
+                    SCREEN_H,
+                    *glass_intensity,
+                    config.crt_config.signal_mode,
+                );
                 persist_config_target(config, explicit_config_path, save_default_config);
+                *value_flash = 8;
+                osd = Some((OsdType::FilterPreset(next_preset), 0));
                 sound = Some(PauseSoundEvent::Confirm);
             }
             2 => {
@@ -7863,7 +7858,12 @@ fn step_settings_input(
                     *glass_intensity = glass_intensity.saturating_sub(5);
                 }
                 config.glass_intensity = *glass_intensity;
-                *crt_tables.ca_table = build_ca_table(SCREEN_W, SCREEN_H, *glass_intensity);
+                *crt_tables.ca_table = build_ca_table_for_signal(
+                    SCREEN_W,
+                    SCREEN_H,
+                    *glass_intensity,
+                    config.crt_config.signal_mode,
+                );
                 *crt_tables.ghost_alpha_table = build_ghost_alpha_table(*glass_intensity);
                 persist_config_target(config, explicit_config_path, save_default_config);
                 *value_flash = 8;
@@ -7976,6 +7976,7 @@ fn step_crt_settings_input(
     config: &mut EmulatorConfig,
     explicit_config_path: Option<&Path>,
     save_default_config: bool,
+    crt_enabled: &mut bool,
     glass_intensity: &mut u8,
     crt_tables: &mut CrtTableRefs<'_>,
 ) -> (
@@ -7986,17 +7987,35 @@ fn step_crt_settings_input(
     let mut sound = None;
     let mut osd = None;
     if input.up {
-        *selected = if *selected == 0 { 11 } else { *selected - 1 };
+        *selected = if *selected == 0 {
+            CRT_SETTING_ROWS.len() - 1
+        } else {
+            *selected - 1
+        };
         sound = Some(PauseSoundEvent::Cursor);
     }
     if input.down || input.select {
-        *selected = (*selected + 1) % 12;
+        *selected = (*selected + 1) % CRT_SETTING_ROWS.len();
         sound = Some(PauseSoundEvent::Cursor);
     }
-    if (input.left || input.right) && *selected <= 10 {
-        let delta: i16 = if input.right { 5 } else { -5 };
+    let adjust_text_on_confirm = input.confirm && (*selected == 0 || *selected == 8);
+    if (input.left || input.right || adjust_text_on_confirm) && *selected <= 11 {
+        let step_right = input.right || adjust_text_on_confirm;
+        let delta: i16 = if step_right { 5 } else { -5 };
         match *selected {
             0 => {
+                let next_mode = if step_right {
+                    config.crt_config.signal_mode.next()
+                } else {
+                    config.crt_config.signal_mode.prev()
+                };
+                config.set_signal_mode_persisted(next_mode);
+                *crt_enabled = true;
+                *crt_tables.ca_table =
+                    build_ca_table_for_signal(SCREEN_W, SCREEN_H, *glass_intensity, next_mode);
+                osd = Some((OsdType::FilterPreset(config.video_filter_preset()), 0));
+            }
+            1 => {
                 config.crt_config.scanline_intensity =
                     (config.crt_config.scanline_intensity as i16 + delta).clamp(0, 100) as u8;
                 apply_scanline_intensity_change(
@@ -8010,18 +8029,18 @@ fn step_crt_settings_input(
                     config.crt_config.scanline_intensity as i32,
                 ));
             }
-            1 => {
+            2 => {
                 config.crt_config.phosphor_warmth =
                     (config.crt_config.phosphor_warmth as i16 + delta).clamp(0, 100) as u8;
                 *tables_dirty = true;
                 osd = Some((OsdType::Phosphor, config.crt_config.phosphor_warmth as i32));
             }
-            2 => {
+            3 => {
                 config.crt_config.glow_intensity =
                     (config.crt_config.glow_intensity as i16 + delta).clamp(0, 100) as u8;
                 osd = Some((OsdType::CrtGlow, config.crt_config.glow_intensity as i32));
             }
-            3 => {
+            4 => {
                 config.crt_config.vignette_strength =
                     (config.crt_config.vignette_strength as i16 + delta).clamp(0, 100) as u8;
                 apply_vignette_strength_change(
@@ -8032,12 +8051,12 @@ fn step_crt_settings_input(
                 );
                 *tables_dirty = true;
             }
-            4 => {
+            5 => {
                 config.crt_config.blur_amount =
                     (config.crt_config.blur_amount as i16 + delta).clamp(0, 100) as u8;
                 *tables_dirty = true;
             }
-            5 => {
+            6 => {
                 config.crt_config.curvature_strength =
                     (config.crt_config.curvature_strength as i16 + delta).clamp(0, 100) as u8;
                 *tables_dirty = true;
@@ -8046,38 +8065,43 @@ fn step_crt_settings_input(
                     config.crt_config.curvature_strength as i32,
                 ));
             }
-            6 => {
+            7 => {
                 *glass_intensity = (*glass_intensity as i16 + delta).clamp(0, 100) as u8;
                 config.glass_intensity = *glass_intensity;
-                *crt_tables.ca_table = build_ca_table(SCREEN_W, SCREEN_H, *glass_intensity);
+                *crt_tables.ca_table = build_ca_table_for_signal(
+                    SCREEN_W,
+                    SCREEN_H,
+                    *glass_intensity,
+                    config.crt_config.signal_mode,
+                );
                 *crt_tables.ghost_alpha_table = build_ghost_alpha_table(*glass_intensity);
                 osd = Some((OsdType::Glass, *glass_intensity as i32));
             }
-            7 => {
+            8 => {
                 config.crt_config.mask_mode = match config.crt_config.mask_mode {
                     CrtMaskMode::Off => {
-                        if input.right {
+                        if step_right {
                             CrtMaskMode::ShadowMask
                         } else {
                             CrtMaskMode::SlotMask
                         }
                     }
                     CrtMaskMode::ShadowMask => {
-                        if input.right {
+                        if step_right {
                             CrtMaskMode::ApertureGrille
                         } else {
                             CrtMaskMode::Off
                         }
                     }
                     CrtMaskMode::ApertureGrille => {
-                        if input.right {
+                        if step_right {
                             CrtMaskMode::SlotMask
                         } else {
                             CrtMaskMode::ShadowMask
                         }
                     }
                     CrtMaskMode::SlotMask => {
-                        if input.right {
+                        if step_right {
                             CrtMaskMode::Off
                         } else {
                             CrtMaskMode::ApertureGrille
@@ -8094,7 +8118,7 @@ fn step_crt_settings_input(
                 );
                 *tables_dirty = true;
             }
-            8 => {
+            9 => {
                 config.crt_config.mask_intensity =
                     (config.crt_config.mask_intensity as i16 + delta).clamp(0, 100) as u8;
                 *crt_tables.mask_table = build_mask_table(
@@ -8107,12 +8131,12 @@ fn step_crt_settings_input(
                 );
                 *tables_dirty = true;
             }
-            9 => {
+            10 => {
                 config.crt_config.brightness =
                     (config.crt_config.brightness as i16 + delta).clamp(-50, 50) as i8;
                 osd = Some((OsdType::Brightness, config.crt_config.brightness as i32));
             }
-            10 => {
+            11 => {
                 config.crt_config.contrast =
                     (config.crt_config.contrast as i16 + delta).clamp(-50, 50) as i8;
                 osd = Some((OsdType::Contrast, config.crt_config.contrast as i32));
@@ -8124,7 +8148,7 @@ fn step_crt_settings_input(
         sound = Some(PauseSoundEvent::Confirm);
     }
 
-    if input.back || (input.confirm && *selected == 11) {
+    if input.back || (input.confirm && *selected == CRT_SETTING_ROWS.len() - 1) {
         if *tables_dirty {
             *crt_tables.vignette_table =
                 build_vignette_table_with_strength(config.crt_config.vignette_strength);
@@ -8566,7 +8590,7 @@ fn apply_menu_mouse_interaction(
                 if let Some(idx) = CRT_SETTING_ROWS.iter().position(|&r| r == row) {
                     if left_click {
                         *selected = idx;
-                        if idx == 11 {
+                        if idx == CRT_SETTING_ROWS.len() - 1 {
                             mi.confirm = true;
                         } else if (14..21).contains(&col) {
                             mi.left = true;
@@ -8876,6 +8900,7 @@ fn step_headless_menu_frame(
                     config,
                     config_save_path,
                     false,
+                    crt_enabled,
                     glass_intensity,
                     &mut tables,
                 )
@@ -9671,6 +9696,10 @@ fn apply_pause_mouse_interaction(
                             } else if i == PauseMainItem::QuickVolume as usize && col == 10 {
                                 mi.left = true;
                             } else if i == PauseMainItem::QuickVolume as usize && col == 17 {
+                                mi.right = true;
+                            } else if i == PauseMainItem::ToggleCrtFilter as usize && col == 10 {
+                                mi.left = true;
+                            } else if i == PauseMainItem::ToggleCrtFilter as usize && col == 18 {
                                 mi.right = true;
                             } else if i == PauseMainItem::TvCabinet as usize && col == 9 {
                                 mi.left = true;
@@ -10571,18 +10600,17 @@ fn step_pause_ui_interaction(
             } else if ui.pause_selected == PauseMainItem::ToggleCrtFilter as usize
                 && (input.left || input.right)
             {
-                config.crt_enabled = !config.crt_enabled;
+                let next_preset = if input.left {
+                    config.video_filter_preset().prev()
+                } else {
+                    config.video_filter_preset().next()
+                };
+                config.set_video_filter_preset_persisted(next_preset);
                 persist_config_target(config, explicit_config_path, save_default_config);
                 result.sync_crt_enabled = Some(config.crt_enabled);
-                result.overlay_message = Some((
-                    if config.crt_enabled {
-                        "CRT FILTER: ON"
-                    } else {
-                        "CRT FILTER: OFF"
-                    }
-                    .to_string(),
-                    90,
-                ));
+                result.sync_signal_mode = Some(config.crt_config.signal_mode);
+                result.trigger_osd = Some((OsdType::FilterPreset(next_preset), 0));
+                result.overlay_message = Some((next_preset.toast_label().to_string(), 90));
                 result.sound = Some(PauseSoundEvent::Cursor);
             } else if ui.pause_selected == PauseMainItem::TvCabinet as usize
                 && (input.left || input.right)
@@ -10674,18 +10702,13 @@ fn step_pause_ui_interaction(
                         return result;
                     }
                     Some(PauseMainItem::ToggleCrtFilter) => {
-                        config.crt_enabled = !config.crt_enabled;
+                        let next_preset = config.video_filter_preset().next();
+                        config.set_video_filter_preset_persisted(next_preset);
                         persist_config_target(config, explicit_config_path, save_default_config);
                         result.sync_crt_enabled = Some(config.crt_enabled);
-                        result.overlay_message = Some((
-                            if config.crt_enabled {
-                                "CRT FILTER: ON"
-                            } else {
-                                "CRT FILTER: OFF"
-                            }
-                            .to_string(),
-                            90,
-                        ));
+                        result.sync_signal_mode = Some(config.crt_config.signal_mode);
+                        result.trigger_osd = Some((OsdType::FilterPreset(next_preset), 0));
+                        result.overlay_message = Some((next_preset.toast_label().to_string(), 90));
                         result.sound = Some(PauseSoundEvent::Confirm);
                         ui.submenu = PauseSubMenu::None;
                         return result;
@@ -11290,11 +11313,7 @@ fn render_pause_ui_to_fb(
             } else {
                 format!("VOL: <{:>3}% >", config.audio_volume.clamp(0, 100))
             };
-            let crt_label = if config.crt_enabled {
-                "CRT:  ON"
-            } else {
-                "CRT:  OFF"
-            };
+            let crt_label = config.video_filter_preset().pause_label();
             let tv_label = format!("TV: <{}>", config.tv_cabinet_theme.pause_short_label());
             let fav_label = if !current_rom_path.is_empty() && is_favorite(config, current_rom_path)
             {
@@ -11419,7 +11438,7 @@ fn render_pause_ui_to_fb(
                 }
                 Some(PauseMainItem::SaveScreenshot) => "SAVE PNG SCREENSHOT".to_string(),
                 Some(PauseMainItem::QuickVolume) => "LF/RT:VOL +/-1 ENT:MUTE".to_string(),
-                Some(PauseMainItem::ToggleCrtFilter) => "TOGGLE 90S CRT SHADER".to_string(),
+                Some(PauseMainItem::ToggleCrtFilter) => "LF/RT: SIGNAL & CRT MODE".to_string(),
                 Some(PauseMainItem::TvCabinet) => {
                     format!("<{}>", config.tv_cabinet_theme.full_label())
                 }
@@ -11644,8 +11663,11 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
     } else {
         EmulatorConfig::default()
     };
+    if let Some(preset) = opts.filter_override {
+        config.apply_cli_filter_override(preset);
+    }
     if opts.no_crt {
-        config.crt_enabled = false;
+        config.apply_cli_filter_override(VideoFilterPreset::RawPixels);
     }
     if let Some(theme) = opts.tv_theme {
         config.apply_cli_tv_theme_override(theme);
@@ -11849,6 +11871,25 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
             compositor.overlay_timer = 0;
             compositor.overlay_message = None;
         } else {
+            if frame_input
+                .menu_events
+                .contains(&HeadlessMenuEvent::CycleFilter)
+            {
+                let next_preset = config.video_filter_preset().next();
+                config.set_video_filter_preset_persisted(next_preset);
+                crt_enabled = config.crt_enabled;
+                compositor.ca_table = build_ca_table_for_signal(
+                    SCREEN_W,
+                    SCREEN_H,
+                    glass_intensity,
+                    config.crt_config.signal_mode,
+                );
+                compositor.osd_type = OsdType::FilterPreset(next_preset);
+                compositor.osd_value = 0;
+                compositor.osd_timer = 120;
+                compositor.overlay_message = Some(next_preset.toast_label().to_string());
+                compositor.overlay_timer = 90;
+            }
             match emulator_state {
                 EmulatorState::Menu(ref mut menu) => {
                     if frame_input
@@ -12044,6 +12085,14 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                                 );
                                 if let Some(c) = step_res.sync_crt_enabled {
                                     crt_enabled = c;
+                                }
+                                if let Some(sig) = step_res.sync_signal_mode {
+                                    compositor.ca_table = build_ca_table_for_signal(
+                                        SCREEN_W,
+                                        SCREEN_H,
+                                        glass_intensity,
+                                        sig,
+                                    );
                                 }
                                 if let Some(theme) = step_res.sync_tv_cabinet_theme {
                                     compositor.refresh_tv_cabinet(theme);
@@ -12317,6 +12366,7 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
             }
         }
         tv_standby.tick();
+        compositor.frame_phase = compositor.frame_phase.wrapping_add(1);
     }
 
     if let Some(ref out_state_path) = opts.save_state_out {
@@ -12522,8 +12572,11 @@ fn main() {
     } else {
         load_config()
     };
+    if let Some(preset) = cli_opts.filter_override {
+        config.apply_cli_filter_override(preset);
+    }
     if cli_opts.no_crt {
-        config.crt_enabled = false;
+        config.apply_cli_filter_override(VideoFilterPreset::RawPixels);
     }
     if let Some(theme) = cli_opts.tv_theme {
         config.apply_cli_tv_theme_override(theme);
@@ -12646,8 +12699,10 @@ fn main() {
 
     let mut crt_buffer: Vec<u32> = vec![0; SCREEN_W * SCREEN_H];
     let mut padded_crt_input: Vec<u32> = vec![0; 256 * 241 + 1];
+    let mut analog_padded_512: Vec<u32> = vec![0; ANALOG_PADDED_LEN];
     let mut ca_temp: Vec<u32> = vec![0; SCREEN_W * SCREEN_H];
     let mut crt_glow_scratch = CrtGlowScratch::new();
+    let mut signal_frame_phase: u32 = 0;
 
     // Build static TV frame once at startup (zero per-frame cost)
     let mut tv_frame_bg = Vec::new();
@@ -12699,7 +12754,12 @@ fn main() {
     };
     let mut tv_vol_hold_frames: u32 = 0;
     let mut glass_intensity = config.glass_intensity;
-    let mut ca_table = build_ca_table(SCREEN_W, SCREEN_H, glass_intensity);
+    let mut ca_table = build_ca_table_for_signal(
+        SCREEN_W,
+        SCREEN_H,
+        glass_intensity,
+        config.crt_config.signal_mode,
+    );
     let mut ghost_alpha_table = build_ghost_alpha_table(glass_intensity);
     let mut config_save_debounce: u8 = 0;
     let mut was_active_gameplay = false;
@@ -12941,11 +13001,16 @@ fn main() {
         if config_save_debounce > 0 {
             config_save_debounce -= 1;
             if config_save_debounce == 0 {
-                save_config(&config);
+                persist_config_target(
+                    &config,
+                    cli_opts.config_path.as_deref().map(Path::new),
+                    cli_opts.config_path.is_none(),
+                );
             }
         }
 
         sound_cooldown = sound_cooldown.saturating_sub(1);
+        signal_frame_phase = signal_frame_phase.wrapping_add(1);
 
         let ctrl_held = window.is_key_down(Key::LeftCtrl) || window.is_key_down(Key::RightCtrl);
         let super_held = window.is_key_down(Key::LeftSuper) || window.is_key_down(Key::RightSuper);
@@ -12983,7 +13048,8 @@ fn main() {
             push_unique_action(DesktopMenuAction::ToggleTvPower);
         }
 
-        if !mod_held
+        if !tv_standby.active
+            && !mod_held
             && !alt_held
             && shift_held
             && !in_game_text_entry
@@ -13005,10 +13071,37 @@ fn main() {
                 actual_sample_rate,
                 audio_volume as f32 / 100.0,
             );
-            if !tv_standby.active {
-                overlay_message = Some(format!("TV: {}", config.tv_cabinet_theme.full_label()));
-                overlay_timer = 90;
-            }
+            overlay_message = Some(format!("TV: {}", config.tv_cabinet_theme.full_label()));
+            overlay_timer = 90;
+        } else if !tv_standby.active
+            && !mod_held
+            && !alt_held
+            && !shift_held
+            && !in_game_text_entry
+            && !in_menu_text_entry
+            && window.is_key_pressed(Key::F1, KeyRepeat::No)
+        {
+            let next_preset = config.video_filter_preset().next();
+            config.set_video_filter_preset_persisted(next_preset);
+            crt_enabled = config.crt_enabled;
+            ca_table = build_ca_table_for_signal(
+                SCREEN_W,
+                SCREEN_H,
+                glass_intensity,
+                config.crt_config.signal_mode,
+            );
+            config_save_debounce = 30;
+            play_menu_sound(
+                &mut producer,
+                MenuSound::Cursor,
+                actual_sample_rate,
+                audio_volume as f32 / 100.0,
+            );
+            osd_type = OsdType::FilterPreset(next_preset);
+            osd_value = 0;
+            osd_timer = 120;
+            overlay_message = Some(next_preset.toast_label().to_string());
+            overlay_timer = 90;
         }
 
         if mod_held && !alt_held && !in_game_text_entry {
@@ -14197,8 +14290,9 @@ fn main() {
                             value_flash,
                             &input,
                             &mut config,
-                            None,
-                            true,
+                            cli_opts.config_path.as_deref().map(Path::new),
+                            cli_opts.config_path.is_none(),
+                            &mut crt_enabled,
                             &mut glass_intensity,
                             &mut crt_tables,
                         );
@@ -15279,39 +15373,25 @@ fn main() {
                                 } else {
                                     &flat_packed_distortion_table
                                 };
-                                if crt_enabled {
-                                    crt_filter_packed(
-                                        &menu_framebuffer,
-                                        &mut padded_crt_input,
-                                        &mut crt_buffer,
-                                        &sv_table,
-                                        pdt,
-                                        &config.crt_config,
-                                        &mask_tile,
-                                        config.crt_config.brightness as i32,
-                                        config.crt_config.contrast as i32,
-                                    );
-                                    // Phosphor bloom — bright pixels glow into neighbors
-                                    apply_phosphor_bloom(
-                                        &mut crt_buffer,
-                                        SCREEN_W,
-                                        SCREEN_H,
-                                        config.crt_config.phosphor_warmth as u32,
-                                    );
-                                    apply_scanline_glow(
-                                        &mut crt_buffer,
-                                        SCREEN_W,
-                                        SCREEN_H,
-                                        config.crt_config.phosphor_warmth as u32,
-                                    );
-                                    apply_crt_halation_glow(
-                                        &mut crt_buffer,
-                                        &mut crt_glow_scratch,
-                                        config.crt_config.glow_intensity,
-                                    );
-                                } else {
-                                    scale_simple(&menu_framebuffer, &mut crt_buffer);
-                                }
+                                execute_crt_display_pipeline(
+                                    &menu_framebuffer,
+                                    &mut padded_crt_input,
+                                    &mut analog_padded_512,
+                                    &mut crt_buffer,
+                                    &mut ca_temp,
+                                    &mut crt_glow_scratch,
+                                    &vignette_table,
+                                    pdt,
+                                    &config.crt_config,
+                                    &mask_tile,
+                                    &ca_table,
+                                    glass_intensity,
+                                    crt_enabled,
+                                    true,
+                                    false,
+                                    signal_frame_phase,
+                                    None,
+                                );
                                 let loading_glass = glass_intensity.min(MENU_GLASS_INTENSITY_CAP);
                                 composite_screen_with_glass(
                                     &mut composite_buffer,
@@ -15639,39 +15719,25 @@ fn main() {
                     } else {
                         &flat_packed_distortion_table
                     };
-                    if crt_enabled {
-                        crt_filter_packed(
-                            &menu_framebuffer,
-                            &mut padded_crt_input,
-                            &mut crt_buffer,
-                            &sv_table,
-                            pdt,
-                            &config.crt_config,
-                            &mask_tile,
-                            config.crt_config.brightness as i32,
-                            config.crt_config.contrast as i32,
-                        );
-                        // Phosphor bloom — bright pixels glow into neighbors
-                        apply_phosphor_bloom(
-                            &mut crt_buffer,
-                            SCREEN_W,
-                            SCREEN_H,
-                            config.crt_config.phosphor_warmth as u32,
-                        );
-                        apply_scanline_glow(
-                            &mut crt_buffer,
-                            SCREEN_W,
-                            SCREEN_H,
-                            config.crt_config.phosphor_warmth as u32,
-                        );
-                        apply_crt_halation_glow(
-                            &mut crt_buffer,
-                            &mut crt_glow_scratch,
-                            config.crt_config.glow_intensity,
-                        );
-                    } else {
-                        scale_simple(&menu_framebuffer, &mut crt_buffer);
-                    }
+                    execute_crt_display_pipeline(
+                        &menu_framebuffer,
+                        &mut padded_crt_input,
+                        &mut analog_padded_512,
+                        &mut crt_buffer,
+                        &mut ca_temp,
+                        &mut crt_glow_scratch,
+                        &vignette_table,
+                        pdt,
+                        &config.crt_config,
+                        &mask_tile,
+                        &ca_table,
+                        glass_intensity,
+                        crt_enabled,
+                        true,
+                        false,
+                        signal_frame_phase,
+                        None,
+                    );
                     tv_standby.apply_warmup_ramp(&mut crt_buffer);
                     let menu_glass_intensity = glass_intensity.min(MENU_GLASS_INTENSITY_CAP);
                     composite_screen_with_glass(
@@ -16299,6 +16365,14 @@ fn main() {
                                 if let Some(c) = step_res.sync_crt_enabled {
                                     crt_enabled = c;
                                 }
+                                if let Some(sig) = step_res.sync_signal_mode {
+                                    ca_table = build_ca_table_for_signal(
+                                        SCREEN_W,
+                                        SCREEN_H,
+                                        glass_intensity,
+                                        sig,
+                                    );
+                                }
                                 if let Some(theme) = step_res.sync_tv_cabinet_theme {
                                     rebuild_tv_frame_bg(
                                         &mut tv_frame_bg,
@@ -16868,21 +16942,6 @@ fn main() {
                                 osd_timer = 120;
                             }
 
-                            if !shift_held
-                                && !alt_held
-                                && window.is_key_pressed(Key::F1, KeyRepeat::No)
-                            {
-                                crt_enabled = !crt_enabled;
-                                config.crt_enabled = crt_enabled;
-                                config_save_debounce = 30;
-                                overlay_message = Some(if crt_enabled {
-                                    "CRT FILTER: ON".to_string()
-                                } else {
-                                    "CRT FILTER: OFF".to_string()
-                                });
-                                overlay_timer = 90; // 1.5 seconds
-                            }
-
                             // Volume (Shift + -/=) & Brightness/Contrast OSD hotkeys
                             if window.is_key_pressed(Key::Minus, KeyRepeat::Yes) {
                                 if shift_held {
@@ -17303,75 +17362,31 @@ fn main() {
                                 (false, false) => &flat_packed_distortion_table,
                             };
 
-                            // Stage 1: CRT filter (or passthrough scale)
-                            let t_crt = if do_detail_sample {
-                                Some(std::time::Instant::now())
+                            // Stages 1 & 2: signal synthesis, curved 240p scanlines, bloom, halation, convergence
+                            let stage_timings = if do_detail_sample {
+                                Some((&mut perf_snapshot.crt_us, &mut perf_snapshot.bloom_us))
                             } else {
                                 None
                             };
-                            if crt_enabled {
-                                crt_filter_packed(
-                                    &bus.ppu.frame_data,
-                                    &mut padded_crt_input,
-                                    &mut crt_buffer,
-                                    &sv_table,
-                                    pdt,
-                                    &config.crt_config,
-                                    &mask_tile,
-                                    config.crt_config.brightness as i32,
-                                    config.crt_config.contrast as i32,
-                                );
-                            } else {
-                                scale_simple_cropped(
-                                    &bus.ppu.frame_data,
-                                    &mut crt_buffer,
-                                    crop_left_8,
-                                );
-                            }
-                            if let Some(t) = t_crt {
-                                perf_snapshot.crt_us = t.elapsed().as_micros() as u32;
-                            }
-
-                            // Stage 2: Post-process (bloom + glow + chromatic aberration)
-                            let t_bloom = if do_detail_sample {
-                                Some(std::time::Instant::now())
-                            } else {
-                                None
-                            };
-                            if crt_enabled {
-                                // Phosphor bloom — bright pixels glow into neighbors
-                                apply_phosphor_bloom(
-                                    &mut crt_buffer,
-                                    SCREEN_W,
-                                    SCREEN_H,
-                                    config.crt_config.phosphor_warmth as u32,
-                                );
-                                apply_scanline_glow(
-                                    &mut crt_buffer,
-                                    SCREEN_W,
-                                    SCREEN_H,
-                                    config.crt_config.phosphor_warmth as u32,
-                                );
-                                apply_crt_halation_glow(
-                                    &mut crt_buffer,
-                                    &mut crt_glow_scratch,
-                                    config.crt_config.glow_intensity,
-                                );
-                                // Apply chromatic aberration to crt_buffer (screen area only)
-                                if glass_intensity > 30 && ca_table.has_shifts {
-                                    apply_chromatic_aberration(
-                                        &mut ca_temp,
-                                        &crt_buffer,
-                                        &ca_table,
-                                        SCREEN_W,
-                                        SCREEN_H,
-                                    );
-                                    std::mem::swap(&mut crt_buffer, &mut ca_temp);
-                                }
-                            }
-                            if let Some(t) = t_bloom {
-                                perf_snapshot.bloom_us = t.elapsed().as_micros() as u32;
-                            }
+                            execute_crt_display_pipeline(
+                                &bus.ppu.frame_data,
+                                &mut padded_crt_input,
+                                &mut analog_padded_512,
+                                &mut crt_buffer,
+                                &mut ca_temp,
+                                &mut crt_glow_scratch,
+                                &vignette_table,
+                                pdt,
+                                &config.crt_config,
+                                &mask_tile,
+                                &ca_table,
+                                glass_intensity,
+                                crt_enabled,
+                                false,
+                                crop_left_8,
+                                signal_frame_phase,
+                                stage_timings,
+                            );
 
                             // Stage 3 + Stage 4: Composite game output into TV frame with CRT glass effects
                             let t_composite = if do_detail_sample {
@@ -17925,38 +17940,25 @@ fn main() {
                             } else {
                                 &flat_packed_distortion_table
                             };
-                            if crt_enabled {
-                                crt_filter_packed(
-                                    &menu_framebuffer,
-                                    &mut padded_crt_input,
-                                    &mut crt_buffer,
-                                    &sv_table,
-                                    pdt,
-                                    &config.crt_config,
-                                    &mask_tile,
-                                    config.crt_config.brightness as i32,
-                                    config.crt_config.contrast as i32,
-                                );
-                                apply_phosphor_bloom(
-                                    &mut crt_buffer,
-                                    SCREEN_W,
-                                    SCREEN_H,
-                                    config.crt_config.phosphor_warmth as u32,
-                                );
-                                apply_scanline_glow(
-                                    &mut crt_buffer,
-                                    SCREEN_W,
-                                    SCREEN_H,
-                                    config.crt_config.phosphor_warmth as u32,
-                                );
-                                apply_crt_halation_glow(
-                                    &mut crt_buffer,
-                                    &mut crt_glow_scratch,
-                                    config.crt_config.glow_intensity,
-                                );
-                            } else {
-                                scale_simple(&menu_framebuffer, &mut crt_buffer);
-                            }
+                            execute_crt_display_pipeline(
+                                &menu_framebuffer,
+                                &mut padded_crt_input,
+                                &mut analog_padded_512,
+                                &mut crt_buffer,
+                                &mut ca_temp,
+                                &mut crt_glow_scratch,
+                                &vignette_table,
+                                pdt,
+                                &config.crt_config,
+                                &mask_tile,
+                                &ca_table,
+                                glass_intensity,
+                                crt_enabled,
+                                true,
+                                false,
+                                signal_frame_phase,
+                                None,
+                            );
                             tv_standby.apply_warmup_ramp(&mut crt_buffer);
                             let effective_glass = glass_intensity.min(MENU_GLASS_INTENSITY_CAP);
                             composite_screen_with_glass(
@@ -17999,38 +18001,25 @@ fn main() {
                             } else {
                                 &flat_packed_distortion_table
                             };
-                            if crt_enabled {
-                                crt_filter_packed(
-                                    &menu_framebuffer,
-                                    &mut padded_crt_input,
-                                    &mut crt_buffer,
-                                    &sv_table,
-                                    pdt,
-                                    &config.crt_config,
-                                    &mask_tile,
-                                    config.crt_config.brightness as i32,
-                                    config.crt_config.contrast as i32,
-                                );
-                                apply_phosphor_bloom(
-                                    &mut crt_buffer,
-                                    SCREEN_W,
-                                    SCREEN_H,
-                                    config.crt_config.phosphor_warmth as u32,
-                                );
-                                apply_scanline_glow(
-                                    &mut crt_buffer,
-                                    SCREEN_W,
-                                    SCREEN_H,
-                                    config.crt_config.phosphor_warmth as u32,
-                                );
-                                apply_crt_halation_glow(
-                                    &mut crt_buffer,
-                                    &mut crt_glow_scratch,
-                                    config.crt_config.glow_intensity,
-                                );
-                            } else {
-                                scale_simple(&menu_framebuffer, &mut crt_buffer);
-                            }
+                            execute_crt_display_pipeline(
+                                &menu_framebuffer,
+                                &mut padded_crt_input,
+                                &mut analog_padded_512,
+                                &mut crt_buffer,
+                                &mut ca_temp,
+                                &mut crt_glow_scratch,
+                                &vignette_table,
+                                pdt,
+                                &config.crt_config,
+                                &mask_tile,
+                                &ca_table,
+                                glass_intensity,
+                                crt_enabled,
+                                true,
+                                false,
+                                signal_frame_phase,
+                                None,
+                            );
                             tv_standby.apply_warmup_ramp(&mut crt_buffer);
                             let effective_glass = glass_intensity.min(MENU_GLASS_INTENSITY_CAP);
                             composite_screen_with_glass(
@@ -18870,6 +18859,138 @@ fn build_ca_table(width: usize, height: usize, glass_intensity: u8) -> CaTable {
         shifts,
         row_spans,
         has_shifts,
+    }
+}
+
+fn build_ca_table_for_signal(
+    width: usize,
+    height: usize,
+    glass_intensity: u8,
+    signal_mode: CrtSignalMode,
+) -> CaTable {
+    let (edge_start, max_shift, base_floor) = match signal_mode {
+        CrtSignalMode::RgbPvm | CrtSignalMode::SVideo => {
+            return build_ca_table(width, height, glass_intensity);
+        }
+        CrtSignalMode::NtscComposite => (0.72, 1.35 + 0.8 * (glass_intensity as f64 / 100.0), 0.65),
+        CrtSignalMode::RfChannel3 => (0.62, 1.9 + 1.0 * (glass_intensity as f64 / 100.0), 0.75),
+    };
+    let intensity_factor = base_floor + (1.0 - base_floor) * (glass_intensity as f64 / 100.0);
+    let cx = width as f64 / 2.0;
+    let cy = height as f64 / 2.0;
+    let inv_edge_range = 1.0 / (1.0 - edge_start);
+    let mut shifts = vec![(0i16, 0i16); width * height];
+    let mut row_spans = Vec::with_capacity(height);
+    let mut has_shifts = false;
+
+    for y in 0..height {
+        let mut first_x = usize::MAX;
+        let mut last_x = 0usize;
+        for x in 0..width {
+            let dx = (x as f64 - cx) / cx;
+            let dy = (y as f64 - cy) / cy;
+            let edge_sq = (dx * dx + dy * dy).min(1.0);
+            let edge_factor = edge_sq.sqrt();
+            if edge_factor > edge_start {
+                let strength =
+                    ((edge_factor - edge_start) * inv_edge_range).min(1.0) * intensity_factor;
+                let sx = (dx * edge_factor * max_shift * strength) as i16;
+                let sy = (dy * edge_factor * max_shift * strength) as i16;
+                if sx != 0 || sy != 0 {
+                    shifts[y * width + x] = (sx, sy);
+                    has_shifts = true;
+                    if first_x == usize::MAX {
+                        first_x = x;
+                    }
+                    last_x = x;
+                }
+            }
+        }
+        if first_x == usize::MAX {
+            row_spans.push((0, 0));
+        } else {
+            row_spans.push((first_x as u16, (last_x + 1) as u16));
+        }
+    }
+
+    CaTable {
+        shifts,
+        row_spans,
+        has_shifts,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_crt_display_pipeline(
+    source_256x240: &[u32],
+    padded_crt_input: &mut Vec<u32>,
+    analog_padded_512: &mut Vec<u32>,
+    crt_buffer: &mut Vec<u32>,
+    ca_temp: &mut Vec<u32>,
+    crt_glow_scratch: &mut CrtGlowScratch,
+    vignette_table: &[u16],
+    pdt: &PackedDistortionTable,
+    crt_cfg: &CrtConfig,
+    mask_tile: &[(u16, u16, u16)],
+    ca_table: &CaTable,
+    glass_intensity: u8,
+    crt_enabled: bool,
+    is_menu: bool,
+    crop_left_8: bool,
+    frame_phase: u32,
+    mut stage_timings: Option<(&mut u32, &mut u32)>,
+) {
+    let t_crt = if stage_timings.is_some() {
+        Some(std::time::Instant::now())
+    } else {
+        None
+    };
+    if crt_enabled {
+        crt_filter_signal_packed(
+            source_256x240,
+            padded_crt_input,
+            analog_padded_512,
+            crt_buffer,
+            vignette_table,
+            pdt,
+            crt_cfg,
+            mask_tile,
+            frame_phase,
+            is_menu,
+        );
+    } else {
+        scale_simple_cropped(source_256x240, crt_buffer, crop_left_8);
+    }
+    if let (Some(t), Some((crt_us, _))) = (t_crt, stage_timings.as_mut()) {
+        **crt_us = t.elapsed().as_micros() as u32;
+    }
+
+    let t_bloom = if stage_timings.is_some() {
+        Some(std::time::Instant::now())
+    } else {
+        None
+    };
+    if crt_enabled {
+        apply_phosphor_bloom(
+            crt_buffer,
+            SCREEN_W,
+            SCREEN_H,
+            crt_cfg.phosphor_warmth as u32,
+        );
+        apply_crt_halation_glow(crt_buffer, crt_glow_scratch, crt_cfg.glow_intensity);
+        let allow_ca = ca_table.has_shifts
+            && (glass_intensity > 30
+                || matches!(
+                    crt_cfg.signal_mode,
+                    CrtSignalMode::NtscComposite | CrtSignalMode::RfChannel3
+                ));
+        if !is_menu && allow_ca {
+            apply_chromatic_aberration(ca_temp, crt_buffer, ca_table, SCREEN_W, SCREEN_H);
+            std::mem::swap(crt_buffer, ca_temp);
+        }
+    }
+    if let (Some(t), Some((_, bloom_us))) = (t_bloom, stage_timings) {
+        *bloom_us = t.elapsed().as_micros() as u32;
     }
 }
 
@@ -20946,8 +21067,51 @@ mod tests {
                 Some(&cfg_file),
                 false,
             );
-            assert!(!cfg.crt_enabled);
-            assert_eq!(res_crt.sync_crt_enabled, Some(false));
+            assert!(cfg.crt_enabled);
+            assert_eq!(cfg.video_filter_preset(), VideoFilterPreset::RfChannel3);
+            assert_eq!(res_crt.sync_crt_enabled, Some(true));
+            assert_eq!(res_crt.sync_signal_mode, Some(CrtSignalMode::RfChannel3));
+            assert!(matches!(
+                res_crt.trigger_osd,
+                Some((OsdType::FilterPreset(VideoFilterPreset::RfChannel3), 0))
+            ));
+
+            // Confirm cycles through all remaining presets down to RawPixels and back to NtscComposite.
+            for expected in [
+                VideoFilterPreset::SVideo,
+                VideoFilterPreset::RgbPvm,
+                VideoFilterPreset::RawPixels,
+                VideoFilterPreset::NtscComposite,
+            ] {
+                ui.paused = true;
+                ui.pause_selected = PauseMainItem::ToggleCrtFilter as usize;
+                let res = step_pause_ui_interaction(
+                    &mut ui,
+                    &enter,
+                    &[],
+                    &mut bus,
+                    &mut cpu,
+                    &mut cfg,
+                    &mut fav_v,
+                    &mut rec_v,
+                    &mut netplay,
+                    &mut script_engine,
+                    None,
+                    &mut recorder,
+                    &mut port_in,
+                    &mut ip_in,
+                    &rom_name,
+                    &rom_path,
+                    &root,
+                    Some(&cfg_file),
+                    false,
+                );
+                assert_eq!(cfg.video_filter_preset(), expected);
+                assert_eq!(
+                    res.sync_crt_enabled,
+                    Some(expected != VideoFilterPreset::RawPixels)
+                );
+            }
 
             let _ = fs::remove_dir_all(root);
         }
@@ -20961,37 +21125,78 @@ mod tests {
             let mut cfg = EmulatorConfig::default();
             let mut compositor = CabinetCompositor::new(&cfg);
             let mut glass = cfg.glass_intensity;
+            let mut crt_enabled = false;
 
-            // CRT Settings stepper adjusts CRT GLOW (2) and CONTRAST (10), returning to Settings[6] on BACK (11)
-            let mut sel = 2usize;
+            // CRT Settings row 0 cycles SIGNAL and re-enables CRT output.
+            let mut sel = 0usize;
             let mut dirty = false;
             let mut flash = 0u8;
             let right = MenuInput {
                 right: true,
                 ..Default::default()
             };
+            let (_, _, sig_osd) = {
+                let mut refs = compositor.as_table_refs();
+                step_crt_settings_input(
+                    &mut sel,
+                    &mut dirty,
+                    &mut flash,
+                    &right,
+                    &mut cfg,
+                    None,
+                    false,
+                    &mut crt_enabled,
+                    &mut glass,
+                    &mut refs,
+                )
+            };
+            assert!(crt_enabled);
+            assert_eq!(cfg.crt_config.signal_mode, CrtSignalMode::RfChannel3);
+            assert!(matches!(
+                sig_osd,
+                Some((OsdType::FilterPreset(VideoFilterPreset::RfChannel3), 0))
+            ));
+
+            // CRT Settings stepper adjusts CRT GLOW (3) and CONTRAST (11), returning to Settings[6] on BACK (12)
+            sel = 3;
             let (_, _, glow_osd) = {
                 let mut refs = compositor.as_table_refs();
                 step_crt_settings_input(
-                    &mut sel, &mut dirty, &mut flash, &right, &mut cfg, None, false, &mut glass,
+                    &mut sel,
+                    &mut dirty,
+                    &mut flash,
+                    &right,
+                    &mut cfg,
+                    None,
+                    false,
+                    &mut crt_enabled,
+                    &mut glass,
                     &mut refs,
                 )
             };
             assert_eq!(cfg.crt_config.glow_intensity, 50);
             assert!(matches!(glow_osd, Some((OsdType::CrtGlow, 50))));
 
-            sel = 10;
+            sel = 11;
             let (_, _, osd) = {
                 let mut refs = compositor.as_table_refs();
                 step_crt_settings_input(
-                    &mut sel, &mut dirty, &mut flash, &right, &mut cfg, None, false, &mut glass,
+                    &mut sel,
+                    &mut dirty,
+                    &mut flash,
+                    &right,
+                    &mut cfg,
+                    None,
+                    false,
+                    &mut crt_enabled,
+                    &mut glass,
                     &mut refs,
                 )
             };
             assert_eq!(cfg.crt_config.contrast, 5);
             assert!(matches!(osd, Some((OsdType::Contrast, 5))));
 
-            sel = 11;
+            sel = 12;
             let enter = MenuInput {
                 confirm: true,
                 ..Default::default()
@@ -20999,7 +21204,15 @@ mod tests {
             let (crt_res, _, _) = {
                 let mut refs = compositor.as_table_refs();
                 step_crt_settings_input(
-                    &mut sel, &mut dirty, &mut flash, &enter, &mut cfg, None, false, &mut glass,
+                    &mut sel,
+                    &mut dirty,
+                    &mut flash,
+                    &enter,
+                    &mut cfg,
+                    None,
+                    false,
+                    &mut crt_enabled,
+                    &mut glass,
                     &mut refs,
                 )
             };
@@ -21379,6 +21592,68 @@ mod tests {
                     if sx == 0 && sy == 0 {
                         assert_eq!(out[y * SCREEN_W + x], src[y * SCREEN_W + x]);
                     }
+                }
+            }
+
+            let ca_comp =
+                build_ca_table_for_signal(SCREEN_W, SCREEN_H, 60, CrtSignalMode::NtscComposite);
+            let ca_rf =
+                build_ca_table_for_signal(SCREEN_W, SCREEN_H, 60, CrtSignalMode::RfChannel3);
+            let ca_sv = build_ca_table_for_signal(SCREEN_W, SCREEN_H, 60, CrtSignalMode::SVideo);
+            let ca_rgb = build_ca_table_for_signal(SCREEN_W, SCREEN_H, 60, CrtSignalMode::RgbPvm);
+            assert!(ca_comp.has_shifts);
+            assert!(ca_rf.has_shifts);
+            assert!(!ca_sv.has_shifts);
+            assert!(!ca_rgb.has_shifts);
+        }
+
+        #[test]
+        fn settings_filter_row_cycles_all_presets_and_updates_ca_table() {
+            let mut cfg = EmulatorConfig::default();
+            let mut compositor = CabinetCompositor::new(&cfg);
+            let mut crt_enabled = cfg.crt_enabled;
+            let mut barrel = cfg.barrel_distortion;
+            let mut vol = cfg.audio_volume;
+            let mut glass = cfg.glass_intensity;
+            let mut sel = 1usize;
+            let mut flash = 0u8;
+            let right = MenuInput {
+                right: true,
+                ..Default::default()
+            };
+
+            for expected in [
+                VideoFilterPreset::RfChannel3,
+                VideoFilterPreset::SVideo,
+                VideoFilterPreset::RgbPvm,
+                VideoFilterPreset::RawPixels,
+                VideoFilterPreset::NtscComposite,
+            ] {
+                let (_, _, osd) = {
+                    let mut refs = compositor.as_table_refs();
+                    step_settings_input(
+                        &mut sel,
+                        &mut flash,
+                        &right,
+                        &mut cfg,
+                        None,
+                        false,
+                        &mut crt_enabled,
+                        &mut barrel,
+                        &mut vol,
+                        &mut glass,
+                        &mut refs,
+                    )
+                };
+                assert_eq!(cfg.video_filter_preset(), expected);
+                assert_eq!(crt_enabled, expected != VideoFilterPreset::RawPixels);
+                assert_eq!(osd, Some((OsdType::FilterPreset(expected), 0)));
+                let expect_ca = matches!(
+                    expected,
+                    VideoFilterPreset::NtscComposite | VideoFilterPreset::RfChannel3
+                );
+                if expected != VideoFilterPreset::RawPixels {
+                    assert_eq!(compositor.ca_table.has_shifts, expect_ca);
                 }
             }
         }

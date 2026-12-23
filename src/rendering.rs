@@ -25,6 +25,45 @@ fn default_glow_intensity() -> u8 {
     45
 }
 
+// ── CRT signal mode ──────────────────────────────────────────────────────────
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CrtSignalMode {
+    RfChannel3,
+    #[default]
+    NtscComposite,
+    SVideo,
+    RgbPvm,
+}
+
+impl CrtSignalMode {
+    pub const ALL: [CrtSignalMode; 4] = [
+        Self::NtscComposite,
+        Self::RfChannel3,
+        Self::SVideo,
+        Self::RgbPvm,
+    ];
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&m| m == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let idx = Self::ALL.iter().position(|&m| m == self).unwrap_or(0);
+        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+
+    pub fn crt_settings_label(self) -> &'static str {
+        match self {
+            Self::NtscComposite => "<AV COMPOSITE>",
+            Self::RfChannel3 => "<RF CH.03 87>",
+            Self::SVideo => "<S-VIDEO Y/C>",
+            Self::RgbPvm => "<RGB STUDIO>",
+        }
+    }
+}
+
 // ── CRT configuration ────────────────────────────────────────────────────────
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
@@ -40,21 +79,24 @@ pub struct CrtConfig {
     pub contrast: i8,
     #[serde(default = "default_glow_intensity")]
     pub glow_intensity: u8,
+    #[serde(default)]
+    pub signal_mode: CrtSignalMode,
 }
 
 impl Default for CrtConfig {
     fn default() -> Self {
         Self {
-            scanline_intensity: 40,
-            phosphor_warmth: 30,
-            vignette_strength: 20,
+            scanline_intensity: 55,
+            phosphor_warmth: 35,
+            vignette_strength: 22,
             blur_amount: 0,
             curvature_strength: 28,
             mask_mode: CrtMaskMode::SlotMask,
-            mask_intensity: 50,
+            mask_intensity: 65,
             brightness: 0,
             contrast: 0,
             glow_intensity: default_glow_intensity(),
+            signal_mode: CrtSignalMode::NtscComposite,
         }
     }
 }
@@ -1576,6 +1618,814 @@ pub fn crt_filter_packed(
     }
 }
 
+// ── Hardware-ratio 512x240 analog signal synthesis & curved 240p CRT pass ────
+
+/// Half-dot horizontal resolution: 2x NES dot clock = 3x NTSC colorburst (3.579545 MHz).
+pub const ANALOG_W: usize = 512;
+pub const ANALOG_PADDED_LEN: usize = ANALOG_W * 241 + 1;
+
+/// Exact 3-sample-per-colorburst quadrature carriers scaled by 1024.
+const NTSC_COS: [i32; 3] = [1024, -512, -512];
+const NTSC_SIN: [i32; 3] = [0, 887, -887];
+
+/// Pre-expanded 2x quadrature carrier rows eliminating `% 3` from inner demodulation loops.
+const COS2_PHASE: [[i32; ANALOG_W]; 3] = {
+    let mut rows = [[0i32; ANALOG_W]; 3];
+    let mut p = 0usize;
+    while p < 3 {
+        let mut hx = 0usize;
+        while hx < ANALOG_W {
+            rows[p][hx] = 2 * NTSC_COS[(hx + p) % 3];
+            hx += 1;
+        }
+        p += 1;
+    }
+    rows
+};
+
+const SIN2_PHASE: [[i32; ANALOG_W]; 3] = {
+    let mut rows = [[0i32; ANALOG_W]; 3];
+    let mut p = 0usize;
+    while p < 3 {
+        let mut hx = 0usize;
+        while hx < ANALOG_W {
+            rows[p][hx] = 2 * NTSC_SIN[(hx + p) % 3];
+            hx += 1;
+        }
+        p += 1;
+    }
+    rows
+};
+
+/// Raised-cosine inter-scanline gap curve (`0` at scanline centers, `256` at gap midpoint).
+const GAP_SIN2: [u16; 256] = {
+    let mut table = [0u16; 256];
+    let mut fy = 0usize;
+    while fy < 256 {
+        let folded = if fy <= 128 { fy } else { 255 - fy } as u32;
+        let u = folded * 2;
+        let gap = (u * u * (768 - 2 * u)) >> 16;
+        table[fy] = if gap > 256 { 256 } else { gap as u16 };
+        fy += 1;
+    }
+    table
+};
+
+/// Cubic Hermite S-curve LUT keeping scanline cores tighter across curved 240p rows.
+const SCURVE_U8: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut f = 0usize;
+    while f < 256 {
+        let u = f as u32;
+        let v = (u * u * (768 - 2 * u)) >> 16;
+        table[f] = if v > 255 { 255 } else { v as u8 };
+        f += 1;
+    }
+    table
+};
+
+/// Highlight mask-bloom lift LUT (zero for midtones/sky blue, progressive lift above luma 184).
+const MASK_LIFT_LUT: [u16; 256] = {
+    let mut table = [0u16; 256];
+    let mut luma = 185usize;
+    while luma < 256 {
+        let lift = (((luma as u32 - 184) * 156) / 71) as u16;
+        table[luma] = if lift > 156 { 156 } else { lift };
+        luma += 1;
+    }
+    table
+};
+
+/// Natural consumer-CRT tone curve preserving deep shadow toe and sky saturation
+/// while compensating mid/high luminance for scanline and phosphor mask energy loss.
+pub const ANALOG_GAMMA_TABLE: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 1usize;
+    while i < 256 {
+        let u = i as u32;
+        let toe = (u * u * (765 - 2 * u)) / (255 * 255);
+        let sq = isqrt_const(u * 255);
+        let val = ((22 * toe + 34 * sq + 44 * u) * 109) / 10_000;
+        table[i] = if val > 255 { 255 } else { val as u8 };
+        i += 1;
+    }
+    table
+};
+
+#[inline]
+fn build_analog_gamma_lut(brightness: i32, contrast: i32) -> [u8; 256] {
+    if brightness == 0 && contrast == 0 {
+        return ANALOG_GAMMA_TABLE;
+    }
+
+    let mut lut = [0u8; 256];
+    let con_scale = 256 + (contrast * 256 / 50);
+    for i in 0..256 {
+        let gamma_val = ANALOG_GAMMA_TABLE[i] as i32;
+        let val = (((gamma_val - 128) * con_scale) >> 8) + 128 + brightness * 255 / 50;
+        lut[i] = val.clamp(0, 255) as u8;
+    }
+    lut
+}
+
+/// Quadratic highlight phosphor warmth so bright whites stay warm without muting midtone blues.
+#[inline]
+fn build_analog_phosphor_lut_packed(phosphor_warmth: u32) -> [u64; 256] {
+    let mut lut = [(256u32, 256u32, 256u32); 256];
+    if phosphor_warmth > 0 {
+        let pr_delta = (phosphor_warmth * 22 / 100) as i32;
+        let pg_delta = -((phosphor_warmth * 6 / 100) as i32);
+        let pb_delta = -((phosphor_warmth * 28 / 100) as i32);
+        for br in 0..256u32 {
+            let w_eff = ((br * br) >> 8) as i32;
+            lut[br as usize] = (
+                (256 + ((pr_delta * w_eff) >> 8)) as u32,
+                (256 + ((pg_delta * w_eff) >> 8)) as u32,
+                (256 + ((pb_delta * w_eff) >> 8)) as u32,
+            );
+        }
+    }
+    pack_phosphor_lut(&lut)
+}
+
+#[inline]
+fn build_scanline_bloom_lut(effective_si: u32) -> [[u16; 64]; 64] {
+    let mut lut = [[256u16; 64]; 64];
+    if effective_si == 0 {
+        return lut;
+    }
+    let base_depth = (effective_si * 170) / 100;
+    let core_coeff = effective_si * 40;
+    for (fy_bin, row) in lut.iter_mut().enumerate() {
+        let fy = fy_bin * 4 + 2;
+        let gap = GAP_SIN2[fy] as u32;
+        let core_boost = (core_coeff * (256 - gap)) >> 16;
+        let base_peak = 256 + core_boost;
+        for (luma_bin, cell) in row.iter_mut().enumerate() {
+            let luma = (luma_bin * 4 + 2) as u32;
+            let beam_open = (luma * luma * 184) >> 16;
+            let gap_depth = (base_depth * (256 - beam_open)) >> 8;
+            *cell = base_peak.saturating_sub((gap_depth * gap) >> 8) as u16;
+        }
+    }
+    lut
+}
+
+/// Fast deterministic integer hash returning a centered RF noise sample in `-amp..=amp`.
+#[inline(always)]
+fn rf_snow_sample(x: u32, y: u32, frame_phase: u32, amp: i32) -> i32 {
+    let mut h = x
+        .wrapping_mul(374_761_393)
+        .wrapping_add(y.wrapping_mul(668_265_263))
+        .wrapping_add(frame_phase.wrapping_mul(2_246_822_519));
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    h ^= h >> 16;
+    let centered = (h & 0xFFFF) as i32 - 32_768;
+    (centered * amp) >> 15
+}
+
+/// Exact Q10 YIQ-to-RGB reconstruction with bit-shifts (zero integer divisions).
+#[inline(always)]
+fn yiq_to_packed_rgb(y: i32, i: i32, q: i32) -> u32 {
+    let i_c = i.clamp(-225_000, 225_000);
+    let q_c = q.clamp(-225_000, 225_000);
+    let r = ((y + ((979 * i_c + 636 * q_c) >> 10) + 512) >> 10).clamp(0, 255) as u32;
+    let g = ((y + ((-279 * i_c - 663 * q_c) >> 10) + 512) >> 10).clamp(0, 255) as u32;
+    let b = ((y + ((-1133 * i_c + 1744 * q_c) >> 10) + 512) >> 10).clamp(0, 255) as u32;
+    (r << 16) | (g << 8) | b
+}
+
+/// Exact Q10 RGB-to-YIQ transform (306 + 601 + 117 = 1024 for exact grayscale unity).
+#[inline(always)]
+fn rgb_to_yiq(pixel: u32) -> (i32, i32, i32) {
+    let r = ((pixel >> 16) & 0xFF) as i32;
+    let g = ((pixel >> 8) & 0xFF) as i32;
+    let b = (pixel & 0xFF) as i32;
+    let y = 306 * r + 601 * g + 117 * b;
+    let i = 610 * r - 281 * g - 329 * b;
+    let q = 216 * r - 536 * g + 320 * b;
+    (y, i, q)
+}
+
+/// Fast O(1)-per-sample 2-pass running-sum triangle low-pass filter (radius <= 4).
+#[inline(always)]
+fn box_filter_2pass_512<const RADIUS: usize, const GAIN_Q8: i32>(
+    src: &[i32; ANALOG_W],
+    out: &mut [i32; ANALOG_W],
+) {
+    debug_assert!(RADIUS <= 4);
+    let mut pad = [0i32; ANALOG_W + 16];
+    pad[..8].fill(src[0]);
+    pad[8..8 + ANALOG_W].copy_from_slice(src);
+    pad[8 + ANALOG_W..].fill(src[ANALOG_W - 1]);
+
+    let w = 2 * RADIUS + 1;
+    let lo = 8 - RADIUS;
+    let hi = 8 + ANALOG_W + RADIUS;
+    let mut tmp = [0i32; ANALOG_W + 16];
+
+    let mut sum: i32 = 0;
+    for &v in &pad[lo - RADIUS..=lo + RADIUS] {
+        sum += v;
+    }
+    tmp[lo] = sum;
+    for idx in (lo + 1)..hi {
+        sum += pad[idx + RADIUS] - pad[idx - RADIUS - 1];
+        tmp[idx] = sum;
+    }
+
+    let w2 = (w * w) as i64;
+    let mul_shift_q20 = (GAIN_Q8 as i64 * ((1i64 << 20) / w2) + 128) >> 8;
+    let mut sum2: i32 = 0;
+    for &v in &tmp[8 - RADIUS..=8 + RADIUS] {
+        sum2 += v;
+    }
+    out[0] = ((sum2 as i64 * mul_shift_q20) >> 20) as i32;
+    for hx in 1..ANALOG_W {
+        sum2 += tmp[8 + hx + RADIUS] - tmp[8 + hx - RADIUS - 1];
+        out[hx] = ((sum2 as i64 * mul_shift_q20) >> 20) as i32;
+    }
+}
+
+#[inline(always)]
+fn modulate_ntsc_row(
+    input: &[u32],
+    row_y: usize,
+    mode: CrtSignalMode,
+    frame_phase: u32,
+    is_menu: bool,
+    y_in_out: &mut [i32; ANALOG_W],
+    comp_out: &mut [i32; ANALOG_W],
+) {
+    let row_base = row_y * 256;
+    let phase_idx = (row_y * 2 + (frame_phase as usize) * 2) % 3;
+    let cos_row = &COS2_PHASE[phase_idx];
+    let sin_row = &SIN2_PHASE[phase_idx];
+    for x in 0..256usize {
+        let px = unsafe { *input.get_unchecked(row_base + x) };
+        let (y_in, i_in, q_in) = rgb_to_yiq(px);
+        let hx = x << 1;
+        y_in_out[hx] = y_in;
+        y_in_out[hx + 1] = y_in;
+        // COS2_PHASE/SIN2_PHASE are 2x carrier tables; shift >> 11 matches unit carrier amplitude.
+        comp_out[hx] = y_in + ((i_in * cos_row[hx] + q_in * sin_row[hx]) >> 11);
+        comp_out[hx + 1] = y_in + ((i_in * cos_row[hx + 1] + q_in * sin_row[hx + 1]) >> 11);
+    }
+
+    if mode == CrtSignalMode::RfChannel3 {
+        let snow_amp = if is_menu { 1_640 } else { 5_320 };
+        let ghost_mul: i32 = if is_menu { 28 } else { 57 };
+        let mut raw_copy = [0i32; ANALOG_W];
+        raw_copy.copy_from_slice(comp_out);
+        for x in 0..256usize {
+            let hx = x << 1;
+            let snow = rf_snow_sample(x as u32, row_y as u32, frame_phase, snow_amp);
+            let g0 = ((raw_copy[hx.saturating_sub(6)] - 65_536) * ghost_mul) >> 10;
+            let g1 = ((raw_copy[(hx + 1).saturating_sub(6)] - 65_536) * ghost_mul) >> 10;
+            comp_out[hx] = raw_copy[hx] + g0 + snow + 4_100;
+            comp_out[hx + 1] = raw_copy[hx + 1] + g1 + (snow >> 1) + 4_100;
+        }
+    }
+}
+
+/// Synthesizes a 512x240 (+1 padding row and corner pixel) analog signal buffer
+/// modeling S-Video Y/C separation, NES NTSC Composite subcarrier crosstalk, or
+/// RF Channel 3 demodulation with antenna ghosting, carrier snow, and warm tint.
+pub fn synthesize_analog_ntsc_512x240(
+    input: &[u32],
+    padded_512: &mut Vec<u32>,
+    mode: CrtSignalMode,
+    frame_phase: u32,
+    is_menu: bool,
+) {
+    if input.len() < 256 * 240 || mode == CrtSignalMode::RgbPvm {
+        return;
+    }
+    if padded_512.len() != ANALOG_PADDED_LEN {
+        padded_512.resize(ANALOG_PADDED_LEN, 0);
+    }
+
+    if mode == CrtSignalMode::SVideo {
+        let mut y_buf = [0i32; ANALOG_W];
+        let mut i_buf = [0i32; ANALOG_W];
+        let mut q_buf = [0i32; ANALOG_W];
+        let mut i_lp = [0i32; ANALOG_W];
+        let mut q_lp = [0i32; ANALOG_W];
+        for row_y in 0..240usize {
+            let row_base = row_y * 256;
+            for x in 0..256usize {
+                let px = unsafe { *input.get_unchecked(row_base + x) };
+                let (y, i, q) = rgb_to_yiq(px);
+                let hx = x << 1;
+                y_buf[hx] = y;
+                y_buf[hx + 1] = y;
+                i_buf[hx] = i;
+                i_buf[hx + 1] = i;
+                q_buf[hx] = q;
+                q_buf[hx + 1] = q;
+            }
+            box_filter_2pass_512::<1, 256>(&i_buf, &mut i_lp);
+            box_filter_2pass_512::<1, 256>(&q_buf, &mut q_lp);
+            let out_base = row_y * ANALOG_W;
+            for hx in 0..ANALOG_W {
+                let ym1 = y_buf[hx.saturating_sub(1)];
+                let y0 = y_buf[hx];
+                let yp1 = y_buf[(hx + 1).min(ANALOG_W - 1)];
+                let y_f = if is_menu {
+                    (ym1 + 14 * y0 + yp1) >> 4
+                } else {
+                    (ym1 + 6 * y0 + yp1) >> 3
+                };
+                unsafe {
+                    *padded_512.get_unchecked_mut(out_base + hx) =
+                        yiq_to_packed_rgb(y_f, i_lp[hx], q_lp[hx]);
+                }
+            }
+        }
+    } else {
+        // 3-row sliding composite ring enables NES 120-degree 3-line comb separation
+        // in NtscComposite while keeping everything in L1 cache.
+        let mut comp_rows = [[0i32; ANALOG_W]; 3];
+        let mut y_in_row = [0i32; ANALOG_W];
+        let mut y_in_next = [0i32; ANALOG_W];
+        let mut y_notch = [0i32; ANALOG_W];
+        let mut y_sep = [0i32; ANALOG_W];
+        let mut y_peaked = [0i32; ANALOG_W];
+        let mut i_demod = [0i32; ANALOG_W];
+        let mut q_demod = [0i32; ANALOG_W];
+        let mut i_filt = [0i32; ANALOG_W];
+        let mut q_filt = [0i32; ANALOG_W];
+        let mut i_lp = [0i32; ANALOG_W];
+        let mut q_lp = [0i32; ANALOG_W];
+
+        modulate_ntsc_row(
+            input,
+            0,
+            mode,
+            frame_phase,
+            is_menu,
+            &mut y_in_row,
+            &mut comp_rows[1],
+        );
+        comp_rows[0] = comp_rows[1];
+        let mut y_in_prev = y_in_row;
+        modulate_ntsc_row(
+            input,
+            1,
+            mode,
+            frame_phase,
+            is_menu,
+            &mut y_in_next,
+            &mut comp_rows[2],
+        );
+
+        let is_rf = mode == CrtSignalMode::RfChannel3;
+        let peak_mul: i32 = if is_menu {
+            43
+        } else if is_rf {
+            85
+        } else {
+            102
+        };
+
+        for row_y in 0..240usize {
+            let phase_idx = (row_y * 2 + (frame_phase as usize) * 2) % 3;
+            let cos2_row = &COS2_PHASE[phase_idx];
+            let sin2_row = &SIN2_PHASE[phase_idx];
+            let prev_c = &comp_rows[0];
+            let curr_c = &comp_rows[1];
+            let next_c = &comp_rows[2];
+
+            // 1. Cycle-canceling 3-sample notch + optional 3-line phase-aligned comb (Composite)
+            for hx in 0..ANALOG_W {
+                let cm1 = curr_c[hx.saturating_sub(1)];
+                let c0 = curr_c[hx];
+                let cp1 = curr_c[(hx + 1).min(ANALOG_W - 1)];
+                let yn = (cm1 + c0 + cp1) / 3;
+                y_notch[hx] = yn;
+
+                let mut yd = if !is_rf && row_y > 0 && row_y < 239 {
+                    let dp = (y_in_prev[hx] - y_in_row[hx]).abs();
+                    let dn = (y_in_next[hx] - y_in_row[hx]).abs();
+                    if dp < 22_528 && dn < 22_528 {
+                        let y_comb3 = (prev_c[hx] + c0 + next_c[hx]) / 3;
+                        (yn * 184 + y_comb3 * 72) >> 8
+                    } else {
+                        yn
+                    }
+                } else {
+                    yn
+                };
+
+                if is_menu {
+                    yd = (yd * 90 + y_in_row[hx] * 166) >> 8;
+                }
+                y_sep[hx] = yd;
+            }
+
+            // 2. Mild RF tuner bandwidth rolloff + consumer jungle-IC horizontal sharpness peaking
+            for hx in 0..ANALOG_W {
+                let y_base = if is_rf {
+                    (y_sep[hx.saturating_sub(2)]
+                        + 2 * y_sep[hx.saturating_sub(1)]
+                        + 2 * y_sep[hx]
+                        + 2 * y_sep[(hx + 1).min(ANALOG_W - 1)]
+                        + y_sep[(hx + 2).min(ANALOG_W - 1)])
+                        >> 3
+                } else {
+                    y_sep[hx]
+                };
+                let yl2 = y_sep[hx.saturating_sub(2)];
+                let yr2 = y_sep[(hx + 2).min(ANALOG_W - 1)];
+                let peaking = ((2 * y_sep[hx] - yl2 - yr2) * peak_mul) >> 10;
+                y_peaked[hx] = (y_base + peaking).clamp(0, 276_480);
+            }
+
+            // 3. Quadrature chroma demodulation from notch residual (zero `% 3`)
+            for hx in 0..ANALOG_W {
+                let mut res = curr_c[hx] - y_notch[hx];
+                if is_menu {
+                    res = (res * 102) >> 8;
+                }
+                i_demod[hx] = (res * cos2_row[hx]) >> 10;
+                q_demod[hx] = (res * sin2_row[hx]) >> 10;
+            }
+
+            // 3-sample cycle-canceling carrier trap (exact unity gain on flat colors)
+            for hx in 0..ANALOG_W {
+                let hm1 = hx.saturating_sub(1);
+                let hp1 = (hx + 1).min(ANALOG_W - 1);
+                i_filt[hx] = (i_demod[hm1] + i_demod[hx] + i_demod[hp1]) / 3;
+                q_filt[hx] = (q_demod[hm1] + q_demod[hx] + q_demod[hp1]) / 3;
+            }
+
+            // 4. Asymmetric I/Q chroma low-pass bleed + Q10 YIQ -> RGB reconstruction
+            if is_rf {
+                box_filter_2pass_512::<2, 269>(&i_filt, &mut i_lp);
+                box_filter_2pass_512::<4, 269>(&q_filt, &mut q_lp);
+                let out_base = row_y * ANALOG_W;
+                for hx in 0..ANALOG_W {
+                    unsafe {
+                        *padded_512.get_unchecked_mut(out_base + hx) =
+                            yiq_to_packed_rgb(y_peaked[hx], i_lp[hx] + 2_250, q_lp[hx]);
+                    }
+                }
+            } else {
+                box_filter_2pass_512::<2, 276>(&i_filt, &mut i_lp);
+                box_filter_2pass_512::<3, 276>(&q_filt, &mut q_lp);
+                let out_base = row_y * ANALOG_W;
+                for hx in 0..ANALOG_W {
+                    unsafe {
+                        *padded_512.get_unchecked_mut(out_base + hx) =
+                            yiq_to_packed_rgb(y_peaked[hx], i_lp[hx], q_lp[hx]);
+                    }
+                }
+            }
+
+            // Advance 3-row sliding window
+            let (first, rest) = comp_rows.split_at_mut(1);
+            let (second, third) = rest.split_at_mut(1);
+            std::mem::swap(&mut first[0], &mut second[0]);
+            std::mem::swap(&mut second[0], &mut third[0]);
+            std::mem::swap(&mut y_in_prev, &mut y_in_row);
+            std::mem::swap(&mut y_in_row, &mut y_in_next);
+            if row_y + 2 < 240 {
+                modulate_ntsc_row(
+                    input,
+                    row_y + 2,
+                    mode,
+                    frame_phase,
+                    is_menu,
+                    &mut y_in_next,
+                    &mut comp_rows[2],
+                );
+            } else {
+                comp_rows[2] = comp_rows[1];
+                y_in_next = y_in_row;
+            }
+        }
+    }
+
+    // Populate bottom duplicate row and trailing corner pixel for branchless bilinear taps.
+    let base_len = ANALOG_W * 240;
+    let last_start = ANALOG_W * 239;
+    let (src_part, dst_part) = padded_512.split_at_mut(base_len);
+    let last_row = &src_part[last_start..base_len];
+    dst_part[..ANALOG_W].copy_from_slice(last_row);
+    dst_part[ANALOG_W] = last_row[ANALOG_W - 1];
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn crt_filter_signal_inner<
+    const USE_ANALOG_512: bool,
+    const USE_MASK: bool,
+    const USE_BLUR: bool,
+>(
+    src_buf: &[u32],
+    output: &mut [u32],
+    vignette_table: &[u16],
+    packed_dt: &PackedDistortionTable,
+    packed_phosphor: &[u64; 256],
+    scan_lut: &[[u16; 64]; 64],
+    blur_center: u32,
+    blur_side: u32,
+    mask_tile: &[(u16, u16, u16)],
+    gamma_lut: &[u8; 256],
+) {
+    let has_interior_gaps = packed_dt.has_interior_gaps;
+    let full_mask = mask_tile.len() >= SCREEN_W * SCREEN_H;
+
+    output
+        .chunks_mut(SCREEN_W * PAR_ROWS)
+        .enumerate()
+        .for_each(|(chunk_idx, chunk_output)| {
+            let base_y = chunk_idx * PAR_ROWS;
+            let rows_in_chunk = chunk_output.len() / SCREEN_W;
+
+            for local_y in 0..rows_in_chunk {
+                let dst_y = base_y + local_y;
+                let dst_row = dst_y * SCREEN_W;
+                let out_row = local_y * SCREEN_W;
+                let (span_start, span_end) = unsafe { *packed_dt.row_spans.get_unchecked(dst_y) };
+                let x_start = span_start as usize;
+                let x_end = span_end as usize;
+
+                if x_start > 0 {
+                    chunk_output[out_row..out_row + x_start].fill(0);
+                }
+                if x_end < SCREEN_W {
+                    chunk_output[out_row + x_end..out_row + SCREEN_W].fill(0);
+                }
+                if x_start >= x_end {
+                    continue;
+                }
+
+                let mask_row_offset = if USE_MASK {
+                    if full_mask {
+                        dst_row
+                    } else {
+                        (dst_y % MASK_TILE_ROWS) * SCREEN_W
+                    }
+                } else {
+                    0
+                };
+
+                for dst_x in x_start..x_end {
+                    let table_idx = dst_row + dst_x;
+                    let coord = unsafe { *packed_dt.coords.get_unchecked(table_idx) };
+                    if has_interior_gaps && coord.src_offset == u16::MAX {
+                        unsafe {
+                            *chunk_output.get_unchecked_mut(out_row + dst_x) = 0;
+                        }
+                        continue;
+                    }
+
+                    let fy_raw = coord.frac_y;
+                    let fy_s = unsafe { *SCURVE_U8.get_unchecked(fy_raw as usize) } as u32;
+
+                    let (mut r, mut g, mut b) = if USE_ANALOG_512 {
+                        let off =
+                            ((coord.src_offset as usize) << 1) | ((coord.frac_x >> 7) as usize);
+                        let hfx = ((coord.frac_x as u32) << 1) & 0xFF;
+                        let p00 = unsafe { *src_buf.get_unchecked(off) };
+                        let p10 = unsafe { *src_buf.get_unchecked(off + 1) };
+                        let p01 = unsafe { *src_buf.get_unchecked(off + ANALOG_W) };
+                        let p11 = unsafe { *src_buf.get_unchecked(off + ANALOG_W + 1) };
+                        let (mut rr, mut gg, mut bb) =
+                            blend_bilinear_rgb(p00, p10, p01, p11, hfx, fy_s);
+                        if USE_BLUR {
+                            let hx0 = off & 511;
+                            if hx0 > 1 && hx0 < ANALOG_W - 2 {
+                                let left = unsafe { *src_buf.get_unchecked(off - 2) };
+                                let right = unsafe { *src_buf.get_unchecked(off + 2) };
+                                (rr, gg, bb) = apply_blur_3tap(
+                                    rr,
+                                    gg,
+                                    bb,
+                                    left,
+                                    right,
+                                    blur_center,
+                                    blur_side,
+                                );
+                            }
+                        }
+                        (rr, gg, bb)
+                    } else {
+                        let off = coord.src_offset as usize;
+                        let p00 = unsafe { *src_buf.get_unchecked(off) };
+                        let p10 = unsafe { *src_buf.get_unchecked(off + 1) };
+                        let p01 = unsafe { *src_buf.get_unchecked(off + 256) };
+                        let p11 = unsafe { *src_buf.get_unchecked(off + 257) };
+                        let (mut rr, mut gg, mut bb) =
+                            blend_bilinear_rgb(p00, p10, p01, p11, coord.frac_x as u32, fy_s);
+                        if USE_BLUR {
+                            let src_x0 = off & 0xFF;
+                            if src_x0 > 0 && src_x0 < 255 {
+                                let left = unsafe { *src_buf.get_unchecked(off - 1) };
+                                (rr, gg, bb) =
+                                    apply_blur_3tap(rr, gg, bb, left, p10, blur_center, blur_side);
+                            }
+                        }
+                        (rr, gg, bb)
+                    };
+
+                    // True Rec.601 luminance preserves midtone sky scanlines while letting white beam-bloom.
+                    let luma = ((r * 77 + g * 150 + b * 29) >> 8).min(255);
+                    let scan_mul = unsafe {
+                        *scan_lut
+                            .get_unchecked((fy_raw >> 2) as usize)
+                            .get_unchecked((luma >> 2) as usize)
+                    } as u32;
+
+                    let vig = unsafe { *vignette_table.get_unchecked(table_idx) } as u32;
+                    let sv = (scan_mul * vig) >> 8;
+                    let packed_p = unsafe { *packed_phosphor.get_unchecked(luma as usize) };
+                    (r, g, b) = apply_packed_phosphor_sv(r, g, b, packed_p, sv);
+
+                    if USE_MASK {
+                        let (mr_raw, mg_raw, mb_raw) =
+                            unsafe { *mask_tile.get_unchecked(mask_row_offset + dst_x) };
+                        let (mut mr, mut mg, mut mb) =
+                            (mr_raw as u32, mg_raw as u32, mb_raw as u32);
+                        let lift = unsafe { *MASK_LIFT_LUT.get_unchecked(luma as usize) } as u32;
+                        if lift != 0 {
+                            let inv = 256 - lift;
+                            let lift_256 = lift << 8;
+                            mr = (mr * inv + lift_256) >> 8;
+                            mg = (mg * inv + lift_256) >> 8;
+                            mb = (mb * inv + lift_256) >> 8;
+                        }
+                        (r, g, b) = ((r * mr) >> 8, (g * mg) >> 8, (b * mb) >> 8);
+                    }
+
+                    r = unsafe { *gamma_lut.get_unchecked(r.min(255) as usize) } as u32;
+                    g = unsafe { *gamma_lut.get_unchecked(g.min(255) as usize) } as u32;
+                    b = unsafe { *gamma_lut.get_unchecked(b.min(255) as usize) } as u32;
+                    unsafe {
+                        *chunk_output.get_unchecked_mut(out_row + dst_x) =
+                            pack_rgb_unchecked(r, g, b);
+                    }
+                }
+            }
+        });
+}
+
+/// Signal-aware CRT filter with hardware-ratio 512x240 analog NTSC/RF/S-Video
+/// synthesis, curved 240p beam-blooming scanlines, and highlight mask bloom.
+#[allow(clippy::too_many_arguments)]
+pub fn crt_filter_signal_packed(
+    input: &[u32],
+    padded_input_256: &mut Vec<u32>,
+    analog_padded_512: &mut Vec<u32>,
+    output: &mut Vec<u32>,
+    vignette_table: &[u16],
+    packed_dt: &PackedDistortionTable,
+    crt_cfg: &CrtConfig,
+    mask_tile: &[(u16, u16, u16)],
+    frame_phase: u32,
+    is_menu: bool,
+) {
+    output.resize(SCREEN_W * SCREEN_H, 0);
+    if input.len() < 256 * 240
+        || vignette_table.len() < SCREEN_W * SCREEN_H
+        || packed_dt.coords.len() < SCREEN_W * SCREEN_H
+        || packed_dt.row_spans.len() < SCREEN_H
+    {
+        return;
+    }
+
+    let blur_side = (25u32 * crt_cfg.blur_amount as u32) / 40;
+    let blur_center = 256 - blur_side * 2;
+    let use_blur = blur_side > 0;
+    let use_mask =
+        crt_cfg.mask_mode != CrtMaskMode::Off && mask_tile.len() >= SCREEN_W * MASK_TILE_ROWS;
+
+    let gamma_lut = build_analog_gamma_lut(crt_cfg.brightness as i32, crt_cfg.contrast as i32);
+    let warmth_bonus = match crt_cfg.signal_mode {
+        CrtSignalMode::RfChannel3 => 10,
+        CrtSignalMode::NtscComposite => 4,
+        CrtSignalMode::SVideo | CrtSignalMode::RgbPvm => 0,
+    };
+    let packed_phosphor =
+        build_analog_phosphor_lut_packed((crt_cfg.phosphor_warmth as u32 + warmth_bonus).min(100));
+    let si = (crt_cfg.scanline_intensity as u32).min(100);
+    let effective_si = if is_menu { (si * 68) / 100 } else { si };
+    let scan_lut = build_scanline_bloom_lut(effective_si);
+
+    if crt_cfg.signal_mode == CrtSignalMode::RgbPvm {
+        fill_padded_crt_input(input, padded_input_256);
+        match (use_mask, use_blur) {
+            (true, true) => crt_filter_signal_inner::<false, true, true>(
+                padded_input_256,
+                output,
+                vignette_table,
+                packed_dt,
+                &packed_phosphor,
+                &scan_lut,
+                blur_center,
+                blur_side,
+                mask_tile,
+                &gamma_lut,
+            ),
+            (true, false) => crt_filter_signal_inner::<false, true, false>(
+                padded_input_256,
+                output,
+                vignette_table,
+                packed_dt,
+                &packed_phosphor,
+                &scan_lut,
+                blur_center,
+                blur_side,
+                mask_tile,
+                &gamma_lut,
+            ),
+            (false, true) => crt_filter_signal_inner::<false, false, true>(
+                padded_input_256,
+                output,
+                vignette_table,
+                packed_dt,
+                &packed_phosphor,
+                &scan_lut,
+                blur_center,
+                blur_side,
+                mask_tile,
+                &gamma_lut,
+            ),
+            (false, false) => crt_filter_signal_inner::<false, false, false>(
+                padded_input_256,
+                output,
+                vignette_table,
+                packed_dt,
+                &packed_phosphor,
+                &scan_lut,
+                blur_center,
+                blur_side,
+                mask_tile,
+                &gamma_lut,
+            ),
+        }
+    } else {
+        synthesize_analog_ntsc_512x240(
+            input,
+            analog_padded_512,
+            crt_cfg.signal_mode,
+            frame_phase,
+            is_menu,
+        );
+        match (use_mask, use_blur) {
+            (true, true) => crt_filter_signal_inner::<true, true, true>(
+                analog_padded_512,
+                output,
+                vignette_table,
+                packed_dt,
+                &packed_phosphor,
+                &scan_lut,
+                blur_center,
+                blur_side,
+                mask_tile,
+                &gamma_lut,
+            ),
+            (true, false) => crt_filter_signal_inner::<true, true, false>(
+                analog_padded_512,
+                output,
+                vignette_table,
+                packed_dt,
+                &packed_phosphor,
+                &scan_lut,
+                blur_center,
+                blur_side,
+                mask_tile,
+                &gamma_lut,
+            ),
+            (false, true) => crt_filter_signal_inner::<true, false, true>(
+                analog_padded_512,
+                output,
+                vignette_table,
+                packed_dt,
+                &packed_phosphor,
+                &scan_lut,
+                blur_center,
+                blur_side,
+                mask_tile,
+                &gamma_lut,
+            ),
+            (false, false) => crt_filter_signal_inner::<true, false, false>(
+                analog_padded_512,
+                output,
+                vignette_table,
+                packed_dt,
+                &packed_phosphor,
+                &scan_lut,
+                blur_center,
+                blur_side,
+                mask_tile,
+                &gamma_lut,
+            ),
+        }
+    }
+}
+
 // ── Combined gamma + brightness + contrast pass ──────────────────────────────
 
 #[allow(dead_code)]
@@ -2210,6 +3060,7 @@ mod tests {
                         brightness: 5,
                         contrast: -5,
                         glow_intensity: 45,
+                        signal_mode: CrtSignalMode::RgbPvm,
                     };
                     crt_filter(
                         &input,
@@ -2397,6 +3248,246 @@ mod tests {
         assert!(
             dense_halo_b <= sparse_halo_b,
             "expected dense bright fill halo ({dense_halo_b}) to be normalized <= sparse scene halo ({sparse_halo_b})"
+        );
+    }
+
+    #[test]
+    fn crt_signal_mode_cycles_and_round_trips_serde() {
+        let mut mode = CrtSignalMode::NtscComposite;
+        for expected in CrtSignalMode::ALL {
+            assert_eq!(mode, expected);
+            assert!(expected.crt_settings_label().len() <= 14);
+            let json = serde_json::to_string(&expected).expect("serialize mode");
+            let decoded: CrtSignalMode = serde_json::from_str(&json).expect("deserialize mode");
+            assert_eq!(decoded, expected);
+            mode = mode.next();
+        }
+        assert_eq!(mode, CrtSignalMode::NtscComposite);
+        for expected in CrtSignalMode::ALL.into_iter().rev() {
+            mode = mode.prev();
+            assert_eq!(mode, expected);
+        }
+    }
+
+    #[test]
+    fn synthesize_analog_ntsc_preserves_flat_color_and_models_mode_differences() {
+        // Flat mid-sky blue should stay uniform in S-Video and NtscComposite.
+        let sky = 0x0064_94ECu32;
+        let flat = vec![sky; 256 * 240];
+        let mut out_sv = Vec::new();
+        let mut out_comp = Vec::new();
+        let mut out_rf = Vec::new();
+        synthesize_analog_ntsc_512x240(&flat, &mut out_sv, CrtSignalMode::SVideo, 0, false);
+        synthesize_analog_ntsc_512x240(
+            &flat,
+            &mut out_comp,
+            CrtSignalMode::NtscComposite,
+            0,
+            false,
+        );
+        synthesize_analog_ntsc_512x240(&flat, &mut out_rf, CrtSignalMode::RfChannel3, 0, false);
+
+        assert_eq!(out_sv.len(), ANALOG_PADDED_LEN);
+        assert_eq!(out_comp.len(), ANALOG_PADDED_LEN);
+        assert_eq!(out_rf.len(), ANALOG_PADDED_LEN);
+
+        let center_sv = out_sv[120 * ANALOG_W + 256];
+        let center_comp = out_comp[120 * ANALOG_W + 256];
+        let ch_diff = |a: u32, b: u32| -> i32 {
+            let dr = (((a >> 16) & 0xFF) as i32 - ((b >> 16) & 0xFF) as i32).abs();
+            let dg = (((a >> 8) & 0xFF) as i32 - ((b >> 8) & 0xFF) as i32).abs();
+            let db = ((a & 0xFF) as i32 - (b & 0xFF) as i32).abs();
+            dr.max(dg).max(db)
+        };
+        assert!(
+            ch_diff(center_sv, sky) <= 4,
+            "S-Video flat sky drifted: {center_sv:#08x} vs {sky:#08x}"
+        );
+        assert!(
+            ch_diff(center_comp, sky) <= 18,
+            "Composite flat sky drifted too far: {center_comp:#08x} vs {sky:#08x}"
+        );
+
+        // Outer rows 0 and 239 fall back to 1D notch so duplicated boundary rows never leak carrier into luma.
+        let red_frame = vec![0x00FF_0000u32; 256 * 240];
+        let mut red_p0 = Vec::new();
+        let mut red_p1 = Vec::new();
+        synthesize_analog_ntsc_512x240(
+            &red_frame,
+            &mut red_p0,
+            CrtSignalMode::NtscComposite,
+            0,
+            false,
+        );
+        synthesize_analog_ntsc_512x240(
+            &red_frame,
+            &mut red_p1,
+            CrtSignalMode::NtscComposite,
+            1,
+            false,
+        );
+        for row in [0usize, 239usize] {
+            let p0 = red_p0[row * ANALOG_W + 256];
+            let p1 = red_p1[row * ANALOG_W + 256];
+            let mid = red_p0[120 * ANALOG_W + 256];
+            assert!(
+                ch_diff(p0, mid) <= 2 && ch_diff(p1, mid) <= 2,
+                "boundary row {row} leaked carrier: p0={p0:#08x}, p1={p1:#08x}, mid={mid:#08x}"
+            );
+        }
+
+        // Checkerboard / high-contrast vertical stripes produce distinct cross-color in Composite/RF.
+        let mut stripes = vec![0u32; 256 * 240];
+        for y in 0..240 {
+            for x in 0..256 {
+                stripes[y * 256 + x] = if ((x + y) & 1) == 0 {
+                    0x00E0_E0E0
+                } else {
+                    0x0010_1010
+                };
+            }
+        }
+        synthesize_analog_ntsc_512x240(&stripes, &mut out_sv, CrtSignalMode::SVideo, 0, false);
+        synthesize_analog_ntsc_512x240(
+            &stripes,
+            &mut out_comp,
+            CrtSignalMode::NtscComposite,
+            0,
+            false,
+        );
+        synthesize_analog_ntsc_512x240(&stripes, &mut out_rf, CrtSignalMode::RfChannel3, 0, false);
+
+        let chroma_spread = |px: u32| -> i32 {
+            let r = ((px >> 16) & 0xFF) as i32;
+            let g = ((px >> 8) & 0xFF) as i32;
+            let b = (px & 0xFF) as i32;
+            r.max(g).max(b) - r.min(g).min(b)
+        };
+        let sv_max_chroma = (100..220)
+            .map(|hx| chroma_spread(out_sv[120 * ANALOG_W + hx]))
+            .max()
+            .unwrap_or(0);
+        let comp_max_chroma = (100..220)
+            .map(|hx| chroma_spread(out_comp[120 * ANALOG_W + hx]))
+            .max()
+            .unwrap_or(0);
+        let rf_max_chroma = (100..220)
+            .map(|hx| chroma_spread(out_rf[120 * ANALOG_W + hx]))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            sv_max_chroma <= 2,
+            "S-Video must stay free of cross-color artifacts (got {sv_max_chroma})"
+        );
+        assert!(
+            comp_max_chroma > 15,
+            "NtscComposite must show subcarrier cross-color on 1px checkerboard (got {comp_max_chroma})"
+        );
+        assert!(
+            rf_max_chroma > 15,
+            "RfChannel3 must show subcarrier cross-color on 1px checkerboard (got {rf_max_chroma})"
+        );
+        assert_ne!(
+            &out_comp[120 * ANALOG_W + 100..120 * ANALOG_W + 180],
+            &out_rf[120 * ANALOG_W + 100..120 * ANALOG_W + 180],
+            "RfChannel3 and NtscComposite must differ visibly"
+        );
+    }
+
+    #[test]
+    fn crt_filter_signal_packed_blooms_bright_scanlines_and_respects_zero_scanlines() {
+        let mut mid = vec![0x0050_5050u32; 256 * 240];
+        let white = vec![0x00FF_FFFFu32; 256 * 240];
+        let mut padded_256 = Vec::new();
+        let mut padded_512 = Vec::new();
+        let mut out_mid = Vec::new();
+        let mut out_white = Vec::new();
+        let mut out_zero = Vec::new();
+        let vignette = vec![256u16; SCREEN_W * SCREEN_H];
+        let dt = build_test_distortion_table(false);
+        let packed_dt = PackedDistortionTable::from_distortion_table(&dt);
+        let mask_tile = vec![(256u16, 256u16, 256u16); SCREEN_W * MASK_TILE_ROWS];
+
+        let cfg = CrtConfig {
+            scanline_intensity: 75,
+            phosphor_warmth: 0,
+            vignette_strength: 0,
+            blur_amount: 0,
+            curvature_strength: 0,
+            mask_mode: CrtMaskMode::Off,
+            mask_intensity: 0,
+            brightness: 0,
+            contrast: 0,
+            glow_intensity: 0,
+            signal_mode: CrtSignalMode::RgbPvm,
+        };
+        crt_filter_signal_packed(
+            &mid,
+            &mut padded_256,
+            &mut padded_512,
+            &mut out_mid,
+            &vignette,
+            &packed_dt,
+            &cfg,
+            &mask_tile,
+            0,
+            false,
+        );
+        crt_filter_signal_packed(
+            &white,
+            &mut padded_256,
+            &mut padded_512,
+            &mut out_white,
+            &vignette,
+            &packed_dt,
+            &cfg,
+            &mask_tile,
+            0,
+            false,
+        );
+
+        let row_range = |buf: &[u32]| -> (f64, f64) {
+            let mut min_l = f64::MAX;
+            let mut max_l = 0.0f64;
+            for y in 200..220 {
+                let l = (buf[y * SCREEN_W + 450] & 0xFF) as f64;
+                min_l = min_l.min(l);
+                max_l = max_l.max(l);
+            }
+            (min_l, max_l)
+        };
+        let (mid_min, mid_max) = row_range(&out_mid);
+        let (white_min, white_max) = row_range(&out_white);
+        let mid_ratio = mid_min / mid_max.max(1.0);
+        let white_ratio = white_min / white_max.max(1.0);
+        assert!(
+            mid_ratio < 0.85,
+            "midtone scanlines must have distinct dark gaps (ratio={mid_ratio:.3})"
+        );
+        assert!(
+            white_ratio > mid_ratio + 0.08,
+            "bright white beams must bloom vertically to close scanline gaps (white={white_ratio:.3}, mid={mid_ratio:.3})"
+        );
+
+        let mut cfg_zero = cfg;
+        cfg_zero.scanline_intensity = 0;
+        mid.fill(0x0080_8080);
+        crt_filter_signal_packed(
+            &mid,
+            &mut padded_256,
+            &mut padded_512,
+            &mut out_zero,
+            &vignette,
+            &packed_dt,
+            &cfg_zero,
+            &mask_tile,
+            0,
+            false,
+        );
+        let (z_min, z_max) = row_range(&out_zero);
+        assert!(
+            (z_max - z_min).abs() < 1.0,
+            "scanline_intensity=0 must leave uniform rows ({z_min}..{z_max})"
         );
     }
 }

@@ -59,6 +59,7 @@ pub enum HeadlessMenuEvent {
     ToggleVkb,
     PanelPower,
     PanelAv,
+    CycleFilter,
     TypeText(String),
 }
 
@@ -262,6 +263,7 @@ fn parse_actions(actions_raw: &str) -> Result<HeadlessFrameInput, String> {
                 "vkb" | "x" | "keyboard" => HeadlessMenuEvent::ToggleVkb,
                 "pwr" | "power" | "panel_pwr" => HeadlessMenuEvent::PanelPower,
                 "av" | "panel_av" => HeadlessMenuEvent::PanelAv,
+                "filter" | "f1" => HeadlessMenuEvent::CycleFilter,
                 other => return Err(format!("unknown menu action 'menu:{other}'")),
             };
             input.menu_events.push(ev);
@@ -634,5 +636,19 @@ mod tests {
         assert_eq!(audio.non_zero_samples, 2);
         assert!((audio.peak_abs - 0.5).abs() < 1e-6);
         assert!(audio.rms > 0.3);
+    }
+
+    #[test]
+    fn parses_filter_cycle_aliases() {
+        let script = HeadlessInputScript::parse("tap:menu:filter; tap:menu:f1")
+            .expect("parse filter aliases");
+        assert_eq!(
+            script.frame_input(0).menu_events,
+            vec![HeadlessMenuEvent::CycleFilter]
+        );
+        assert_eq!(
+            script.frame_input(2).menu_events,
+            vec![HeadlessMenuEvent::CycleFilter]
+        );
     }
 }
