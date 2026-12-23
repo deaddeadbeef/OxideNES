@@ -233,7 +233,7 @@ Cycle live with **`Alt + F1`**, **CRT Settings > PRESET**, headless `menu:preset
 | **PPU** | Cycle-accurate 2C02 renderer, NTSC & PAL timing, automatic left-8-pixel overscan blanking detection (`PPUMASK` clip framing) |
 | **Audio (APU)** | 5 hardware channels (`Pulse 1`, `Pulse 2`, `Triangle`, `Noise`, `DMC`), high-precision resampling, mute restore, `±5%` step hotkeys |
 | **CRT Pipeline** | 6 photorealistic `1092x880` 3D TV cabinets, Q10 `512x240` analog YIQ/comb/RF/VHS shader, 10 presets, 5 masks, universal halation, 3D convex glass LUT, 32-zone Fresnel bezel reflections |
-| **Mapper Support** | iNES 1.0 / NES 2.0 (20 mappers): `0` (NROM), `1` (MMC1), `2` (UxROM), `3` (CNROM), `4` (MMC3 IRQ), `5` (MMC5), `7` (AxROM), `9` (MMC2), `10` (MMC4), `11` (Color Dreams), `19` (Namco 163), `24`/`26` (VRC6), `34` (BNROM/NINA), `66` (GxROM), `69` (FME-7), `71` (Camerica), `79` (NINA-03/06), `85` (VRC7), `206` (Namco 108/DxROM); banked 8 KB CHR-RAM on mappers `1` and `4` (unbanked on `0` and `2`) |
+| **Mapper Support** | iNES 1.0 / NES 2.0 (20 mappers): `0` (NROM), `1` (MMC1), `2` (UxROM), `3` (CNROM), `4` (MMC3 IRQ), `5` (MMC5), `7` (AxROM), `9` (MMC2), `10` (MMC4), `11` (Color Dreams), `19` (Namco 163), `24`/`26` (VRC6), `34` (BNROM), `66` (GxROM), `69` (FME-7), `71` (Camerica), `79` (NINA-03/06), `85` (VRC7), `206` (Namco 108/DxROM); banked 8 KB CHR-RAM on mappers `1` and `4` (unbanked on `0` and `2`) |
 | **Extras & Tooling** | 30 fps (`~16s`, 480 snapshots) VCR Rewind with reversed audio, TCP Peer-to-Peer Netplay, Embedded Lua 5.4 (`mlua`), Hardware Diagnostic ROM, Headless CI Runner (`--headless`) |
 
 ### Headless & Scripting CLI
