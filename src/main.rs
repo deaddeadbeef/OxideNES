@@ -10309,8 +10309,8 @@ fn capture_headless_screenshot_target(
     is_menu: bool,
     crop_left_8: bool,
     render_mode: HeadlessRenderMode,
-    target_path: &Path,
-    is_dir_target: bool,
+    dir_target: Option<&Path>,
+    file_target: Option<&Path>,
     compositor: &mut CabinetCompositor,
     config: &EmulatorConfig,
     crt_enabled: bool,
@@ -10318,6 +10318,9 @@ fn capture_headless_screenshot_target(
     glass_intensity: u8,
     standby: Option<&TvStandbyState>,
 ) -> Result<(), String> {
+    if dir_target.is_none() && file_target.is_none() {
+        return Ok(());
+    }
     let mut emit_kind =
         |kind: &str, pixels: &[u32], w: usize, h: usize, out_path: PathBuf| -> Result<(), String> {
             write_png_rgb(&out_path, pixels, w, h)?;
@@ -10335,12 +10338,18 @@ fn capture_headless_screenshot_target(
 
     match render_mode {
         HeadlessRenderMode::Raw => {
-            let out_path = if is_dir_target {
-                target_path.join(format!("frame_{frame:05}.png"))
-            } else {
-                target_path.to_path_buf()
-            };
-            emit_kind("raw", raw_256x240, 256, 240, out_path)?;
+            if let Some(dir) = dir_target {
+                emit_kind(
+                    "raw",
+                    raw_256x240,
+                    256,
+                    240,
+                    dir.join(format!("frame_{frame:05}.png")),
+                )?;
+            }
+            if let Some(file) = file_target {
+                emit_kind("raw", raw_256x240, 256, 240, file.to_path_buf())?;
+            }
         }
         HeadlessRenderMode::Crt => {
             if let Some(s) = standby.filter(|s| s.active) {
@@ -10356,12 +10365,24 @@ fn capture_headless_screenshot_target(
                     crop_left_8,
                 );
             }
-            let out_path = if is_dir_target {
-                target_path.join(format!("frame_{frame:05}.png"))
-            } else {
-                target_path.to_path_buf()
-            };
-            emit_kind("crt", &compositor.crt_buffer, SCREEN_W, SCREEN_H, out_path)?;
+            if let Some(dir) = dir_target {
+                emit_kind(
+                    "crt",
+                    &compositor.crt_buffer,
+                    SCREEN_W,
+                    SCREEN_H,
+                    dir.join(format!("frame_{frame:05}.png")),
+                )?;
+            }
+            if let Some(file) = file_target {
+                emit_kind(
+                    "crt",
+                    &compositor.crt_buffer,
+                    SCREEN_W,
+                    SCREEN_H,
+                    file.to_path_buf(),
+                )?;
+            }
         }
         HeadlessRenderMode::Cabinet => {
             if let Some(s) = standby.filter(|s| s.active) {
@@ -10383,26 +10404,44 @@ fn capture_headless_screenshot_target(
                     standby,
                 );
             }
-            let out_path = if is_dir_target {
-                target_path.join(format!("frame_{frame:05}.png"))
-            } else {
-                target_path.to_path_buf()
-            };
-            emit_kind(
-                "cabinet",
-                &compositor.composite_buffer,
-                WINDOW_WIDTH,
-                WINDOW_HEIGHT,
-                out_path,
-            )?;
+            if let Some(dir) = dir_target {
+                emit_kind(
+                    "cabinet",
+                    &compositor.composite_buffer,
+                    WINDOW_WIDTH,
+                    WINDOW_HEIGHT,
+                    dir.join(format!("frame_{frame:05}.png")),
+                )?;
+            }
+            if let Some(file) = file_target {
+                emit_kind(
+                    "cabinet",
+                    &compositor.composite_buffer,
+                    WINDOW_WIDTH,
+                    WINDOW_HEIGHT,
+                    file.to_path_buf(),
+                )?;
+            }
         }
         HeadlessRenderMode::Both => {
-            let raw_path = if is_dir_target {
-                target_path.join(format!("frame_{frame:05}_raw.png"))
-            } else {
-                derive_suffixed_png_path(target_path, "raw")
-            };
-            emit_kind("raw", raw_256x240, 256, 240, raw_path)?;
+            if let Some(dir) = dir_target {
+                emit_kind(
+                    "raw",
+                    raw_256x240,
+                    256,
+                    240,
+                    dir.join(format!("frame_{frame:05}_raw.png")),
+                )?;
+            }
+            if let Some(file) = file_target {
+                emit_kind(
+                    "raw",
+                    raw_256x240,
+                    256,
+                    240,
+                    derive_suffixed_png_path(file, "raw"),
+                )?;
+            }
 
             if let Some(s) = standby.filter(|s| s.active) {
                 compositor.render_cabinet_standby(
@@ -10423,18 +10462,24 @@ fn capture_headless_screenshot_target(
                     standby,
                 );
             }
-            let cabinet_path = if is_dir_target {
-                target_path.join(format!("frame_{frame:05}_cabinet.png"))
-            } else {
-                derive_suffixed_png_path(target_path, "cabinet")
-            };
-            emit_kind(
-                "cabinet",
-                &compositor.composite_buffer,
-                WINDOW_WIDTH,
-                WINDOW_HEIGHT,
-                cabinet_path,
-            )?;
+            if let Some(dir) = dir_target {
+                emit_kind(
+                    "cabinet",
+                    &compositor.composite_buffer,
+                    WINDOW_WIDTH,
+                    WINDOW_HEIGHT,
+                    dir.join(format!("frame_{frame:05}_cabinet.png")),
+                )?;
+            }
+            if let Some(file) = file_target {
+                emit_kind(
+                    "cabinet",
+                    &compositor.composite_buffer,
+                    WINDOW_WIDTH,
+                    WINDOW_HEIGHT,
+                    derive_suffixed_png_path(file, "cabinet"),
+                )?;
+            }
         }
     }
 
@@ -13826,50 +13871,40 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
             let crop_left_8 = !tv_standby.active
                 && !is_menu
                 && game_bus.as_ref().is_some_and(|b| b.ppu.left_column_blanked);
-            if want_dir_capture {
+            let dir_target = if want_dir_capture {
                 if let Some(ref dir_str) = opts.screenshot_dir {
                     let dir = Path::new(dir_str);
                     fs::create_dir_all(dir).map_err(|e| {
                         format!("failed to create --screenshot-dir '{dir_str}': {e}")
                     })?;
-                    capture_headless_screenshot_target(
-                        &mut screenshots,
-                        frame_num,
-                        raw_pixels,
-                        is_menu,
-                        crop_left_8,
-                        opts.render_mode,
-                        dir,
-                        true,
-                        &mut compositor,
-                        &config,
-                        crt_enabled,
-                        barrel_distortion,
-                        glass_intensity,
-                        Some(&tv_standby),
-                    )?;
+                    Some(dir)
+                } else {
+                    None
                 }
-            }
-            if want_final_capture {
-                if let Some(ref file_str) = opts.screenshot {
-                    capture_headless_screenshot_target(
-                        &mut screenshots,
-                        frame_num,
-                        raw_pixels,
-                        is_menu,
-                        crop_left_8,
-                        opts.render_mode,
-                        Path::new(file_str),
-                        false,
-                        &mut compositor,
-                        &config,
-                        crt_enabled,
-                        barrel_distortion,
-                        glass_intensity,
-                        Some(&tv_standby),
-                    )?;
-                }
-            }
+            } else {
+                None
+            };
+            let file_target = if want_final_capture {
+                opts.screenshot.as_deref().map(Path::new)
+            } else {
+                None
+            };
+            capture_headless_screenshot_target(
+                &mut screenshots,
+                frame_num,
+                raw_pixels,
+                is_menu,
+                crop_left_8,
+                opts.render_mode,
+                dir_target,
+                file_target,
+                &mut compositor,
+                &config,
+                crt_enabled,
+                barrel_distortion,
+                glass_intensity,
+                Some(&tv_standby),
+            )?;
         } else if tv_standby.active {
             compositor.crt_glow_scratch.reset_afterglow();
         } else if crt_enabled && config.crt_config.afterglow > 0 {
@@ -15635,6 +15670,7 @@ fn main() {
                         if shift_held {
                             config.crt_config.brightness =
                                 (config.crt_config.brightness as i16 - 5).clamp(-50, 50) as i8;
+                            config.unsaved_crt_preset_persisted = None;
                             osd_type = OsdType::Brightness;
                             osd_value = config.crt_config.brightness as i32;
                         } else {
@@ -15657,6 +15693,7 @@ fn main() {
                         if shift_held {
                             config.crt_config.brightness =
                                 (config.crt_config.brightness as i16 + 5).clamp(-50, 50) as i8;
+                            config.unsaved_crt_preset_persisted = None;
                             osd_type = OsdType::Brightness;
                             osd_value = config.crt_config.brightness as i32;
                         } else {
@@ -17834,6 +17871,7 @@ fn main() {
                                                 (config.crt_config.brightness as i16 - 5)
                                                     .clamp(-50, 50)
                                                     as i8;
+                                            config.unsaved_crt_preset_persisted = None;
                                             osd_type = OsdType::Brightness;
                                             osd_value = config.crt_config.brightness as i32;
                                         } else {
@@ -17861,6 +17899,7 @@ fn main() {
                                                 (config.crt_config.brightness as i16 + 5)
                                                     .clamp(-50, 50)
                                                     as i8;
+                                            config.unsaved_crt_preset_persisted = None;
                                             osd_type = OsdType::Brightness;
                                             osd_value = config.crt_config.brightness as i32;
                                         } else {
@@ -18182,7 +18221,9 @@ fn main() {
                                 if rewinding {
                                     // Rewind: pop snapshots and render them
                                     // Pop 2 frames for visible speed (since we only save every 2nd frame)
-                                    let _rewound = rewind_buffer.pop_frame(bus, cpu);
+                                    if rewind_buffer.pop_frame(bus, cpu) {
+                                        crt_glow_scratch.reset_afterglow();
+                                    }
                                 } else {
                                     let fast_forward = window.is_key_down(Key::Tab);
                                     let frame_count = if fast_forward { 4 } else { 1 };
@@ -18627,6 +18668,7 @@ fn main() {
                                             - 5)
                                         .clamp(-50, 50)
                                             as i8;
+                                        config.unsaved_crt_preset_persisted = None;
                                         osd_type = OsdType::Brightness;
                                         osd_value = config.crt_config.brightness as i32;
                                     } else {
@@ -18655,6 +18697,7 @@ fn main() {
                                             + 5)
                                         .clamp(-50, 50)
                                             as i8;
+                                        config.unsaved_crt_preset_persisted = None;
                                         osd_type = OsdType::Brightness;
                                         osd_value = config.crt_config.brightness as i32;
                                     } else {
@@ -18671,6 +18714,7 @@ fn main() {
                             if window.is_key_pressed(Key::LeftBracket, KeyRepeat::Yes) {
                                 config.crt_config.contrast =
                                     (config.crt_config.contrast as i16 - 5).clamp(-50, 50) as i8;
+                                config.unsaved_crt_preset_persisted = None;
                                 config_save_debounce = 30;
                                 osd_type = OsdType::Contrast;
                                 osd_value = config.crt_config.contrast as i32;
@@ -18679,6 +18723,7 @@ fn main() {
                             if window.is_key_pressed(Key::RightBracket, KeyRepeat::Yes) {
                                 config.crt_config.contrast =
                                     (config.crt_config.contrast as i16 + 5).clamp(-50, 50) as i8;
+                                config.unsaved_crt_preset_persisted = None;
                                 config_save_debounce = 30;
                                 osd_type = OsdType::Contrast;
                                 osd_value = config.crt_config.contrast as i32;

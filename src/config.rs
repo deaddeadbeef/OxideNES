@@ -811,7 +811,11 @@ impl EmulatorConfig {
 
     pub fn apply_cli_filter_override(&mut self, preset: VideoFilterPreset) {
         if self.unsaved_filter_persisted.is_none() {
-            self.unsaved_filter_persisted = Some((self.crt_enabled, self.crt_config.signal_mode));
+            let persisted = match self.unsaved_crt_preset_persisted {
+                Some((crt_enabled, _, _, ref crt_cfg, _)) => (crt_enabled, crt_cfg.signal_mode),
+                None => (self.crt_enabled, self.crt_config.signal_mode),
+            };
+            self.unsaved_filter_persisted = Some(persisted);
         }
         self.apply_video_filter_fields(preset);
     }
@@ -1844,6 +1848,19 @@ mod tests {
         assert_eq!(
             after_unrelated.last_crt_screen_preset,
             CrtScreenPreset::BasementWood82
+        );
+
+        // Editing a non-filter CRT control under dual overrides clears only the preset snapshot
+        // and must preserve the original on-disk filter (not the transient preset or --no-crt).
+        disk.glass_intensity = 80;
+        disk.unsaved_crt_preset_persisted = None;
+        save_config_to_path(&disk, &path);
+        let after_glass_edit = load_config_from_path(&path);
+        assert_eq!(after_glass_edit.glass_intensity, 80);
+        assert!(after_glass_edit.crt_enabled);
+        assert_eq!(
+            after_glass_edit.crt_config.signal_mode,
+            CrtSignalMode::NtscComposite
         );
 
         // Explicit UI reset clears overrides and persists LivingRoom89.
