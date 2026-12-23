@@ -1361,9 +1361,10 @@ fn dumb_kid_six_year_old_intuitive_navigation_and_tv_buttons_suite() {
         serde_json::from_str(&fs::read_to_string(&r_tap_pause).unwrap()).unwrap();
     assert_eq!(rep_e.final_ui_state, "menu:home");
 
-    // F1. Physical TV AV button in-game toggles pause on and off (never ejects!)
-    let r_av_toggle = root.join("av_toggle.json");
-    let out_f1 = Command::new(oxidenes_binary())
+    // F1. Physical TV AV button cycles VideoFilterPreset everywhere without pausing game or hijacking Menu
+    write_test_config(&cfg_path, Some(&roms_dir));
+    let r_av_game = root.join("av_game.json");
+    let out_f1_game = Command::new(oxidenes_binary())
         .env("OXIDENES_SAVES_DIR", &saves_dir)
         .env("OXIDENES_LIBRARY_DIR", &vault)
         .env("OXIDENES_DISCOVERY_ROOTS", &empty_roots)
@@ -1371,18 +1372,46 @@ fn dumb_kid_six_year_old_intuitive_navigation_and_tv_buttons_suite() {
         .arg(&cfg_path)
         .args([
             "--frames",
-            "16",
+            "10",
             "--input-script",
-            "wait:4; tap:menu:av; wait:2; tap:menu:av; wait:2",
+            "wait:4; tap:menu:av; wait:2",
             "--report-json",
         ])
-        .arg(&r_av_toggle)
+        .arg(&r_av_game)
         .output()
-        .expect("run TV AV toggle pause test");
-    assert!(out_f1.status.success());
-    let rep_f1: HeadlessRunReport =
-        serde_json::from_str(&fs::read_to_string(&r_av_toggle).unwrap()).unwrap();
-    assert_eq!(rep_f1.final_ui_state, "game");
+        .expect("run TV AV filter cycle game test");
+    assert!(out_f1_game.status.success());
+    let rep_f1_game: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&r_av_game).unwrap()).unwrap();
+    assert_eq!(rep_f1_game.final_ui_state, "game");
+    let cfg_after_game: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(cfg_after_game["crt_config"]["signal_mode"], "rf_channel3");
+
+    let r_av_menu = root.join("av_menu.json");
+    let out_f1_menu = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .env("OXIDENES_LIBRARY_DIR", &vault)
+        .env("OXIDENES_DISCOVERY_ROOTS", &empty_roots)
+        .args(["--headless", "--headless-menu", "--config"])
+        .arg(&cfg_path)
+        .args([
+            "--frames",
+            "8",
+            "--input-script",
+            "wait:2; tap:menu:av; wait:2",
+            "--report-json",
+        ])
+        .arg(&r_av_menu)
+        .output()
+        .expect("run TV AV filter cycle menu test");
+    assert!(out_f1_menu.status.success());
+    let rep_f1_menu: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&r_av_menu).unwrap()).unwrap();
+    assert_eq!(rep_f1_menu.final_ui_state, "menu:home");
+    let cfg_after_menu: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(cfg_after_menu["crt_config"]["signal_mode"], "s_video");
 
     // F2. Physical TV PWR on Home enters CRT Standby (smoked glass + 3D upper-left softbox + ruby-red LED),
     //     and non-Power inputs (menu:a / A) do NOT wake the TV.

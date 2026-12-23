@@ -341,10 +341,10 @@ fn direct_ab_and_alt_by_presets_map_face_and_turbo_buttons() {
 
 #[test]
 fn controller_button_labels_format_readable_face_names() {
-    assert_eq!(format_controller_button_label("East"), "A (EAST)");
-    assert_eq!(format_controller_button_label("South"), "B (SOUTH)");
-    assert_eq!(format_controller_button_label("North"), "X (NORTH)");
-    assert_eq!(format_controller_button_label("West"), "Y (WEST)");
+    assert_eq!(format_controller_button_label("East"), "EAST (B/A)");
+    assert_eq!(format_controller_button_label("South"), "SOUTH (A/B)");
+    assert_eq!(format_controller_button_label("North"), "NORTH (Y/X)");
+    assert_eq!(format_controller_button_label("West"), "WEST (X/Y)");
     assert_eq!(format_controller_button_label("LeftTrigger"), "L1 / LB");
 }
 

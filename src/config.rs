@@ -16,7 +16,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct KeyBindings {
     pub up: String,
     pub down: String,
@@ -30,7 +30,7 @@ pub struct KeyBindings {
     pub turbo_b: String,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct KeyboardBindings {
     pub up: String,
     pub down: String,
@@ -51,7 +51,25 @@ pub enum ControllerLayoutPreset {
     Custom,
 }
 
-#[derive(Serialize, Deserialize, Clone, PartialEq)]
+impl ControllerLayoutPreset {
+    pub fn badge_label(self) -> &'static str {
+        match self {
+            Self::DirectAb => "[NINTENDO B/A]",
+            Self::AltBy => "[MODERN A/X]",
+            Self::Custom => "[CUSTOM]",
+        }
+    }
+
+    pub fn settings_row_label(self) -> &'static str {
+        match self {
+            Self::DirectAb => "CONTROLS [NINTENDO] >",
+            Self::AltBy => "CONTROLS [MODERN] >",
+            Self::Custom => "CONTROLS [CUSTOM] >",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ControllerBindings {
     pub a: String,
     pub b: String,
@@ -119,12 +137,24 @@ impl ControllerBindings {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct InputBindings {
     pub keyboard_p1: KeyboardBindings,
     pub keyboard_p2: KeyboardBindings,
     pub controller_p1: ControllerBindings,
     pub controller_p2: ControllerBindings,
+}
+
+impl InputBindings {
+    pub fn reset_tab_defaults(&mut self, tab: u8) {
+        match tab {
+            0 => self.keyboard_p1 = KeyboardBindings::default(),
+            1 => self.keyboard_p2 = InputBindings::default().keyboard_p2,
+            2 => self.controller_p1 = ControllerBindings::direct_ab(),
+            3 => self.controller_p2 = ControllerBindings::direct_ab(),
+            _ => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -418,6 +448,14 @@ impl EmulatorConfig {
     pub fn set_signal_mode_persisted(&mut self, mode: CrtSignalMode) {
         self.crt_enabled = true;
         self.crt_config.signal_mode = mode;
+        self.unsaved_filter_persisted = None;
+    }
+
+    pub fn reset_crt_defaults(&mut self) {
+        self.crt_enabled = true;
+        self.barrel_distortion = true;
+        self.glass_intensity = 60;
+        self.crt_config = CrtConfig::default();
         self.unsaved_filter_persisted = None;
     }
 }

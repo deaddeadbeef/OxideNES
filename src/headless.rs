@@ -59,6 +59,11 @@ pub enum HeadlessMenuEvent {
     ToggleVkb,
     PanelPower,
     PanelAv,
+    PanelVolUp,
+    PanelVolDown,
+    PanelChUp,
+    PanelChDown,
+    SelectSlot(u8),
     CycleFilter,
     TypeText(String),
 }
@@ -211,6 +216,38 @@ fn strip_prefix_ignore_ascii_case<'a>(value: &'a str, prefix: &str) -> Option<&'
     }
 }
 
+fn split_action_tokens(trimmed: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut start = 0usize;
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b',' || b == b'+' {
+            if b == b'+' {
+                let candidate = trimmed[start..i].trim();
+                if candidate.eq_ignore_ascii_case("menu:vol")
+                    || candidate.eq_ignore_ascii_case("menu:ch")
+                {
+                    tokens.push(trimmed[start..=i].trim());
+                    i += 1;
+                    start = i;
+                    continue;
+                }
+            }
+            tokens.push(trimmed[start..i].trim());
+            i += 1;
+            start = i;
+            continue;
+        }
+        i += 1;
+    }
+    if start < trimmed.len() {
+        tokens.push(trimmed[start..].trim());
+    }
+    tokens
+}
+
 fn parse_actions(actions_raw: &str) -> Result<HeadlessFrameInput, String> {
     let mut input = HeadlessFrameInput::default();
     let trimmed = actions_raw.trim();
@@ -218,8 +255,7 @@ fn parse_actions(actions_raw: &str) -> Result<HeadlessFrameInput, String> {
         return Err("empty action list".to_string());
     }
 
-    for token_raw in trimmed.split(['+', ',']) {
-        let token_trimmed = token_raw.trim();
+    for token_trimmed in split_action_tokens(trimmed) {
         if token_trimmed.is_empty() {
             continue;
         }
@@ -263,6 +299,15 @@ fn parse_actions(actions_raw: &str) -> Result<HeadlessFrameInput, String> {
                 "vkb" | "x" | "keyboard" => HeadlessMenuEvent::ToggleVkb,
                 "pwr" | "power" | "panel_pwr" => HeadlessMenuEvent::PanelPower,
                 "av" | "panel_av" => HeadlessMenuEvent::PanelAv,
+                "vol+" | "volup" | "vol_up" => HeadlessMenuEvent::PanelVolUp,
+                "vol-" | "voldown" | "vol_down" => HeadlessMenuEvent::PanelVolDown,
+                "ch+" | "chup" | "ch_up" => HeadlessMenuEvent::PanelChUp,
+                "ch-" | "chdown" | "ch_down" => HeadlessMenuEvent::PanelChDown,
+                "slot1" => HeadlessMenuEvent::SelectSlot(1),
+                "slot2" => HeadlessMenuEvent::SelectSlot(2),
+                "slot3" => HeadlessMenuEvent::SelectSlot(3),
+                "slot4" => HeadlessMenuEvent::SelectSlot(4),
+                "slot5" => HeadlessMenuEvent::SelectSlot(5),
                 "filter" | "f1" => HeadlessMenuEvent::CycleFilter,
                 other => return Err(format!("unknown menu action 'menu:{other}'")),
             };
@@ -649,6 +694,38 @@ mod tests {
         assert_eq!(
             script.frame_input(2).menu_events,
             vec![HeadlessMenuEvent::CycleFilter]
+        );
+    }
+
+    #[test]
+    fn parses_panel_vol_ch_and_slot_events() {
+        let script = HeadlessInputScript::parse(
+            "0:menu:vol+; 1:menu:vol-; 2:menu:ch+; 3:menu:ch-; 4:menu:slot1; 5:menu:slot5",
+        )
+        .expect("parse panel and slot events");
+        assert_eq!(
+            script.frame_input(0).menu_events,
+            vec![HeadlessMenuEvent::PanelVolUp]
+        );
+        assert_eq!(
+            script.frame_input(1).menu_events,
+            vec![HeadlessMenuEvent::PanelVolDown]
+        );
+        assert_eq!(
+            script.frame_input(2).menu_events,
+            vec![HeadlessMenuEvent::PanelChUp]
+        );
+        assert_eq!(
+            script.frame_input(3).menu_events,
+            vec![HeadlessMenuEvent::PanelChDown]
+        );
+        assert_eq!(
+            script.frame_input(4).menu_events,
+            vec![HeadlessMenuEvent::SelectSlot(1)]
+        );
+        assert_eq!(
+            script.frame_input(5).menu_events,
+            vec![HeadlessMenuEvent::SelectSlot(5)]
         );
     }
 }
