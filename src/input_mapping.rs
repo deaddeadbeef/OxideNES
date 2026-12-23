@@ -635,12 +635,88 @@ pub fn host_input_pair_from_os_snapshot(
     pair
 }
 
+pub fn is_p1_bound_key(kb_p1: &KeyboardBindings, target: MinifbKey) -> bool {
+    [
+        kb_p1.up.as_str(),
+        kb_p1.down.as_str(),
+        kb_p1.left.as_str(),
+        kb_p1.right.as_str(),
+        kb_p1.a.as_str(),
+        kb_p1.b.as_str(),
+        kb_p1.start.as_str(),
+        kb_p1.select.as_str(),
+        kb_p1.turbo_a.as_str(),
+        kb_p1.turbo_b.as_str(),
+    ]
+    .iter()
+    .any(|name| minifb_key_from_binding_name(name) == Some(target))
+}
+
+pub fn has_p2_action_pressed(p2: &JoypadInputState) -> bool {
+    p2.a || p2.b || p2.start || p2.select
+}
+
+pub fn apply_single_player_arrow_fallback(
+    pair: &mut JoypadInputPair,
+    bindings: &InputBindings,
+    arrows: DirectionalInput,
+    p2_keyboard_active: &mut bool,
+    netplay_connected: bool,
+) {
+    if has_p2_action_pressed(&pair.p2) {
+        *p2_keyboard_active = true;
+    }
+    if *p2_keyboard_active || netplay_connected {
+        return;
+    }
+
+    let dirs = [
+        (
+            arrows.up,
+            MinifbKey::Up,
+            &mut pair.p1.up,
+            &mut pair.p2.up,
+            bindings.keyboard_p2.up.as_str(),
+        ),
+        (
+            arrows.down,
+            MinifbKey::Down,
+            &mut pair.p1.down,
+            &mut pair.p2.down,
+            bindings.keyboard_p2.down.as_str(),
+        ),
+        (
+            arrows.left,
+            MinifbKey::Left,
+            &mut pair.p1.left,
+            &mut pair.p2.left,
+            bindings.keyboard_p2.left.as_str(),
+        ),
+        (
+            arrows.right,
+            MinifbKey::Right,
+            &mut pair.p1.right,
+            &mut pair.p2.right,
+            bindings.keyboard_p2.right.as_str(),
+        ),
+    ];
+
+    for (pressed, key, p1_field, p2_field, p2_bind) in dirs {
+        if pressed && !is_p1_bound_key(&bindings.keyboard_p1, key) {
+            *p1_field = true;
+            if minifb_key_from_binding_name(p2_bind) == Some(key) {
+                *p2_field = false;
+            }
+        }
+    }
+}
+
 pub fn format_controller_button_label(name: &str) -> &str {
     match name {
-        "East" => "A (EAST)",
-        "South" => "B (SOUTH)",
-        "North" => "X (NORTH)",
-        "West" => "Y (WEST)",
+        "South" => "SOUTH (A/B)",
+        "East" => "EAST (B/A)",
+        "West" => "WEST (X/Y)",
+        "North" => "NORTH (Y/X)",
         "Start" => "START",
         "Select" => "SELECT",
         "Mode" => "HOME",
@@ -655,5 +731,110 @@ pub fn format_controller_button_label(name: &str) -> &str {
         "DPadLeft" => "D-LEFT",
         "DPadRight" => "D-RIGHT",
         _ => name,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_player_arrow_fallback_drives_p1_without_ghosting_p2() {
+        let bindings = InputBindings::default();
+        let mut p2_active = false;
+        let mut pair = JoypadInputPair {
+            p1: JoypadInputState::default(),
+            p2: JoypadInputState {
+                left: true,
+                right: false,
+                ..Default::default()
+            },
+        };
+        let arrows = DirectionalInput {
+            left: true,
+            ..Default::default()
+        };
+        apply_single_player_arrow_fallback(&mut pair, &bindings, arrows, &mut p2_active, false);
+        assert!(pair.p1.left);
+        assert!(!pair.p2.left);
+        assert!(!p2_active);
+    }
+
+    #[test]
+    fn single_player_arrow_fallback_respects_custom_p1_binding() {
+        let mut bindings = InputBindings::default();
+        bindings.keyboard_p1.a = "Up".to_string();
+        let mut p2_active = false;
+        let mut pair = JoypadInputPair::default();
+        let arrows = DirectionalInput {
+            up: true,
+            down: true,
+            ..Default::default()
+        };
+        apply_single_player_arrow_fallback(&mut pair, &bindings, arrows, &mut p2_active, false);
+        assert!(!pair.p1.up);
+        assert!(pair.p1.down);
+
+        // Remapping a P1 d-pad binding (down = Up) also prevents Arrow Up from setting p1.up.
+        let mut remap_dpad = InputBindings::default();
+        remap_dpad.keyboard_p1.down = "Up".to_string();
+        let mut pair_dpad = JoypadInputPair::default();
+        apply_single_player_arrow_fallback(
+            &mut pair_dpad,
+            &remap_dpad,
+            DirectionalInput {
+                up: true,
+                ..Default::default()
+            },
+            &mut p2_active,
+            false,
+        );
+        assert!(!pair_dpad.p1.up);
+    }
+
+    #[test]
+    fn single_player_arrow_fallback_hands_arrows_to_p2_after_p2_action() {
+        let bindings = InputBindings::default();
+        let mut p2_active = false;
+        let mut pair = JoypadInputPair {
+            p1: JoypadInputState::default(),
+            p2: JoypadInputState {
+                a: true,
+                right: true,
+                ..Default::default()
+            },
+        };
+        let arrows = DirectionalInput {
+            right: true,
+            ..Default::default()
+        };
+        apply_single_player_arrow_fallback(&mut pair, &bindings, arrows, &mut p2_active, false);
+        assert!(p2_active);
+        assert!(!pair.p1.right);
+        assert!(pair.p2.right);
+
+        // Next frame: latched P2 stays owner of Arrow keys.
+        let mut pair2 = JoypadInputPair {
+            p1: JoypadInputState::default(),
+            p2: JoypadInputState {
+                left: true,
+                ..Default::default()
+            },
+        };
+        let arrows2 = DirectionalInput {
+            left: true,
+            ..Default::default()
+        };
+        apply_single_player_arrow_fallback(&mut pair2, &bindings, arrows2, &mut p2_active, false);
+        assert!(!pair2.p1.left);
+        assert!(pair2.p2.left);
+    }
+
+    #[test]
+    fn format_controller_button_label_shows_dual_face_legends() {
+        assert_eq!(format_controller_button_label("South"), "SOUTH (A/B)");
+        assert_eq!(format_controller_button_label("East"), "EAST (B/A)");
+        assert_eq!(format_controller_button_label("West"), "WEST (X/Y)");
+        assert_eq!(format_controller_button_label("North"), "NORTH (Y/X)");
     }
 }
