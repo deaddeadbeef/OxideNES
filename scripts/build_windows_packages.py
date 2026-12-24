@@ -76,10 +76,12 @@ def build_portable_zip(binary: Path, zip_path: Path, version: str) -> None:
         "Launch oxidenes.exe directly, or drag-and-drop a legally owned .nes or .zip\r\n"
         "cartridge onto the window.\r\n\r\n"
         "Quick Controls:\r\n"
-        "  Pause / System Menu : Esc or Ctrl+P  (Controller: L+R or Start+Select tap)\r\n"
-        "  Quick Save / Load   : Ctrl+S / Ctrl+Shift+S  (Controller: R+Select / L+Select)\r\n"
+        "  Pause / System Menu : Esc, Ctrl+P, or Right-Click  (Controller: Start+Select tap)\r\n"
+        "  Quick Save / Load   : R / L, F5 / F9, or Ctrl+S / Ctrl+Shift+S  (Controller: Tap R / L)\r\n"
+        "  VCR Rewind (hold)   : Backspace  (Controller: Hold L + R)\r\n"
         "  Eject to MetaOS     : Ctrl+E or hold Start+Select\r\n"
-        "  Volume (-1 / +1)    : Shift+- / Shift+=\r\n"
+        "  Volume (-5 / +5)    : - / =  (TV Panel: VOL- / VOL+)\r\n"
+        "  CRT Filter / Preset : F1 / Alt+F1  (TV Theme: Shift+F1)\r\n"
     ).encode("utf-8")
 
     files = [

@@ -10,14 +10,15 @@
   </developer>
   <description>
     <p>
-      OxideNES is a clean-room NES-compatible console and 1990s curved-glass CRT television
-      cabinet built in Rust. It is designed for couch-first gamepad play, intuitive MetaOS
-      navigation, precision audio tuning, and instant save-state resume using legally owned
-      cartridge backups or homebrew .nes and .zip files.
+      OxideNES is a clean-room NES-compatible console and photorealistic late-80s and
+      early-90s curved-glass CRT television cabinet built in Rust. It is designed for
+      couch-first gamepad play, multi-speed VCR rewind (Hold L and R or Backspace),
+      instant L and R state switching, and zero-hassle .nes and .zip vault management.
     </p>
     <p>
-      Includes the built-in original OXIDE RUNNER platformer and hardware verification suite
-      alongside full controller, virtual keyboard, and CRT shader customization.
+      Includes the built-in original OXIDE RUNNER platformer and OXIDE 3D software 3D
+      engine alongside six 3D TV cabinets, ten nostalgic analog NTSC, RF, VHS, and
+      monochrome CRT presets, and a gamepad-driven 1980s virtual keyboard.
     </p>
   </description>
   <launchable type="desktop-id">io.github.deaddeadbeef.OxideNES.desktop</launchable>
@@ -30,19 +31,19 @@
   <content_rating type="oars-1.1" />
   <screenshots>
     <screenshot type="default">
-      <caption>Channel 03 Trinitron-class CRT gameplay and automatic overscan framing</caption>
+      <caption>1990 Charcoal XBR CRT gameplay with NTSC bloom and curved glass</caption>
       <image>https://raw.githubusercontent.com/deaddeadbeef/OxideNES/main/docs/screenshots/01_crt_gameplay.png</image>
     </screenshot>
     <screenshot>
-      <caption>MetaOS All Games shelf with 1980s virtual keyboard</caption>
+      <caption>1987 Walnut and Silver MetaOS shelf with 1980s virtual keyboard</caption>
       <image>https://raw.githubusercontent.com/deaddeadbeef/OxideNES/main/docs/screenshots/02_metaos_vkb.png</image>
     </screenshot>
     <screenshot>
-      <caption>In-game pause menu with quick actions and slot preview</caption>
+      <caption>1988 Rosewood and Brass unified pause menu and save-slot preview</caption>
       <image>https://raw.githubusercontent.com/deaddeadbeef/OxideNES/main/docs/screenshots/03_pause_quick_actions.png</image>
     </screenshot>
     <screenshot>
-      <caption>1990s lime-green TV OSD volume and CRT controls</caption>
+      <caption>1991 Stereo 91 Wings OXIDE 3D Vector Flight with live VCR rewind</caption>
       <image>https://raw.githubusercontent.com/deaddeadbeef/OxideNES/main/docs/screenshots/04_90s_tv_osd.png</image>
     </screenshot>
   </screenshots>
