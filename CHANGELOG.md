@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.3.73] - 2026-12-23
+
+### Changed
+- **README Showroom, Packaged Quick-Controls & AppStream Metadata Refresh**: Regenerated all four allowlisted `1092x880` showroom captures in `docs/screenshots/` across four photorealistic 3D TV cabinets (`1a` Charcoal XBR, `2a` Walnut & Silver, `2b` Rosewood & Brass, `3a` Stereo '91 Wings with `OXIDE 3D` VCR rewind), updated [README.md](README.md) across all 20 mappers, 13 CRT sliders, 10 CRT presets, 10 signal filters, 6 TV cabinets, unified 13-item Pause controls, and `Hold L + R` VCR rewind, and synchronized packaged Windows portable `README.txt` ([scripts/build_windows_packages.py](scripts/build_windows_packages.py)) and Linux AppStream metadata ([linux/io.github.deaddeadbeef.OxideNES.metainfo.xml.in](linux/io.github.deaddeadbeef.OxideNES.metainfo.xml.in)).
+
 ## [0.3.72] - 2026-12-23
 
 ### Added
