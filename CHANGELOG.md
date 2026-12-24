@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.3.74] - 2026-12-24
+
+### Changed
+- **Keyboard Repeat Stall Elimination & Bit-Exact Full-Frame Pipeline Acceleration**: Eliminated macOS keyboard repeat and event-loop stalls (`ApplePressAndHoldEnabled` disable, fast `OSXWindow` repeat short-circuit skipping redundant Carbon TSM character lookups, atomic native event drain gating, and wrapper view `setNeedsDisplay:NO` cleanup), added compiled `[u64; 4]` bitset input bindings and 64-slot rewind buffer recycling, and accelerated the full-frame CRT, NTSC/RF, phosphor bloom, halation, curved glass, sparse in-place chromatic aberration, and theme-baked bezel glow pipeline by 1.82x to 2.00x with runtime `x86_64` AVX2+BMI2 dispatch and strictly bit-exact visual output.
+
 ## [0.3.73] - 2026-12-23
 
 ### Changed
