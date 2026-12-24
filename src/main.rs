@@ -31,14 +31,13 @@ use oxidenes::headless::{
     HeadlessRenderMode, HeadlessRunReport, HeadlessScreenshotRecord,
 };
 use oxidenes::input_mapping::{
-    analog_stick_to_dpad, apply_single_player_arrow_fallback, controller_state_from_gilrs_poll,
-    format_controller_button_label, gilrs_button_from_binding_name, keyboard_pair_from_minifb_keys,
-    minifb_key_from_binding_name, AnalogStickState, DirectionalInput,
+    analog_stick_to_dpad, format_controller_button_label, gilrs_button_from_binding_name,
+    minifb_key_from_binding_name, AnalogStickState, CompiledInputBindings, DirectionalInput,
 };
 use oxidenes::joypad::JoypadButton;
 use oxidenes::macos_app::{
     attach_window_file_drop, configure_window_presenter, init_platform_app, open_external_url,
-    poll_platform_events, present_platform_frame, primary_screen_size, reveal_local_folder,
+    poll_platform_events_into, present_platform_frame, primary_screen_size, reveal_local_folder,
     DesktopMenuAction,
 };
 use oxidenes::metaos::{
@@ -579,14 +578,18 @@ impl RewindBuffer {
 
     #[inline]
     fn recycle_buf(&mut self, buf: Vec<u8>) {
-        if self.recycle_pool.len() < 8 {
+        if self.recycle_pool.len() < 64
+            && self.snapshots.len() + self.recycle_pool.len() <= self.max_snapshots
+        {
             self.recycle_pool.push(buf);
         }
     }
 
     #[inline]
     fn recycle_audio_buf(&mut self, mut buf: Vec<f32>) {
-        if self.audio_recycle.len() < 16 {
+        if self.audio_recycle.len() < 64
+            && self.audio_chunks.len() + self.audio_recycle.len() <= self.max_snapshots
+        {
             buf.clear();
             self.audio_recycle.push(buf);
         }
@@ -2019,9 +2022,42 @@ struct BezelZoneSample {
     weight: u8,
 }
 
+#[derive(Clone, Copy)]
+struct BakedBezelBg {
+    base_rgb: u32,
+    grain_mod: u16,
+    _pad: u16,
+}
+
 struct BezelGlowTable {
     cells: Vec<BezelGlowCell>,
     zone_samples: Vec<BezelZoneSample>,
+    baked_bg: Vec<BakedBezelBg>,
+}
+
+impl BezelGlowTable {
+    fn bake_for_tv_frame(&mut self, tv_frame_bg: &[u32]) {
+        if tv_frame_bg.len() < WINDOW_WIDTH * WINDOW_HEIGHT {
+            self.baked_bg.clear();
+            return;
+        }
+        self.baked_bg.clear();
+        self.baked_bg.reserve(self.cells.len());
+        for cell in &self.cells {
+            let base = tv_frame_bg[cell.dst_idx as usize];
+            let br = (base >> 16) & 0xFF;
+            let bg = (base >> 8) & 0xFF;
+            let bb = base & 0xFF;
+            let base_luma = (br * 77 + bg * 150 + bb * 29) >> 8;
+            // Satin grain sheen modulation lets micro-textured bezel walls catch vivid specular color.
+            let grain_mod = (248 + ((base_luma * 128) >> 8)).min(368) as u16;
+            self.baked_bg.push(BakedBezelBg {
+                base_rgb: base,
+                grain_mod,
+                _pad: 0,
+            });
+        }
+    }
 }
 
 fn bezel_zone_and_lerp(win_x: f32, win_y: f32) -> (u8, u8, u8) {
@@ -2132,22 +2168,169 @@ fn build_bezel_glow_table() -> BezelGlowTable {
     BezelGlowTable {
         cells,
         zone_samples,
+        baked_bg: Vec::new(),
     }
 }
 
 fn rebuild_tv_frame_bg(
     tv_frame_bg: &mut Vec<u32>,
     composite_buffer: &mut Vec<u32>,
+    bezel_glow_table: &mut BezelGlowTable,
     bezel_glow_state: &mut [[u16; 3]; BEZEL_GLOW_ZONES],
     theme: TvCabinetTheme,
 ) {
     build_tv_frame_for_theme(tv_frame_bg, theme);
     composite_buffer.resize(tv_frame_bg.len(), 0);
     composite_buffer.copy_from_slice(tv_frame_bg);
+    bezel_glow_table.bake_for_tv_frame(tv_frame_bg);
     *bezel_glow_state = [[0u16; 3]; BEZEL_GLOW_ZONES];
 }
 
+#[inline(always)]
+fn composite_bezel_glow_cell(
+    cell: &BezelGlowCell,
+    base: u32,
+    grain_mod: u32,
+    crt_buffer: &[u32],
+    state: &[[u16; 3]; BEZEL_GLOW_ZONES],
+    eff_i: u32,
+) -> u32 {
+    let s0 = unsafe { *state.get_unchecked(cell.zone0 as usize) };
+    let s1 = unsafe { *state.get_unchecked(cell.zone1 as usize) };
+    let t = cell.lerp as u32;
+    let inv_t = 255 - t;
+    let zr = (s0[0] as u32 * inv_t + s1[0] as u32 * t) >> 8;
+    let zg = (s0[1] as u32 * inv_t + s1[1] as u32 * t) >> 8;
+    let zb = (s0[2] as u32 * inv_t + s1[2] as u32 * t) >> 8;
+
+    // Safe 3-tap horizontal/vertical cross sample around mirror_src_idx (clamped to 2..dim-3).
+    let m = cell.mirror_src_idx as usize;
+    let pc = unsafe { *crt_buffer.get_unchecked(m) };
+    let pl = unsafe { *crt_buffer.get_unchecked(m - 2) };
+    let pr = unsafe { *crt_buffer.get_unchecked(m + 2) };
+    let pu = unsafe { *crt_buffer.get_unchecked(m - SCREEN_W * 2) };
+    let pd = unsafe { *crt_buffer.get_unchecked(m + SCREEN_W * 2) };
+    // SWAR R+B sum fits in 11 bits per lane (max 1530 = 0x05FA); *10923 >> 16 is exact /6 on 0..=1530.
+    let rb_sum = (pc & 0x00FF_00FF) * 2
+        + (pl & 0x00FF_00FF)
+        + (pr & 0x00FF_00FF)
+        + (pu & 0x00FF_00FF)
+        + (pd & 0x00FF_00FF);
+    let g_sum = ((pc >> 8) & 0xFF) * 2
+        + ((pl >> 8) & 0xFF)
+        + ((pr >> 8) & 0xFF)
+        + ((pu >> 8) & 0xFF)
+        + ((pd >> 8) & 0xFF);
+    let lr = (((rb_sum >> 16) & 0xFFFF) * 10_923) >> 16;
+    let lg = (g_sum * 10_923) >> 16;
+    let lb = ((rb_sum & 0xFFFF) * 10_923) >> 16;
+
+    let rr = (zr * 166 + lr * 90) >> 8;
+    let rg = (zg * 166 + lg * 90) >> 8;
+    let rb = (zb * 166 + lb * 90) >> 8;
+
+    let br = (base >> 16) & 0xFF;
+    let bg = (base >> 8) & 0xFF;
+    let bb = base & 0xFF;
+
+    let bw = (cell.base_weight as u32 * eff_i) >> 8;
+    let rw = (cell.refl_weight as u32 * eff_i) >> 8;
+
+    let base_r = (UNIVERSAL_BEZEL_RASTER_RGB[0] as u32 * bw) >> 11;
+    let base_g = (UNIVERSAL_BEZEL_RASTER_RGB[1] as u32 * bw) >> 11;
+    let base_b = (UNIVERSAL_BEZEL_RASTER_RGB[2] as u32 * bw) >> 11;
+
+    let refl_r = (((rr * rw) >> 9) * grain_mod) >> 8;
+    let refl_g = (((rg * rw) >> 9) * grain_mod) >> 8;
+    let refl_b = (((rb * rw) >> 9) * grain_mod) >> 8;
+
+    let ar = (base_r + refl_r).min(255);
+    let ag = (base_g + refl_g).min(255);
+    let ab = (base_b + refl_b).min(255);
+
+    let nr = (br + ((ar * (255 - br)) >> 8)).min(255);
+    let ng = (bg + ((ag * (255 - bg)) >> 8)).min(255);
+    let nb = (bb + ((ab * (255 - bb)) >> 8)).min(255);
+
+    (nr << 16) | (ng << 8) | nb
+}
+
+fn apply_bezel_ambient_glow_scalar(
+    composite_buffer: &mut [u32],
+    tv_frame_bg: &[u32],
+    crt_buffer: &[u32],
+    table: &BezelGlowTable,
+    state: &mut [[u16; 3]; BEZEL_GLOW_ZONES],
+    glow_intensity: u8,
+) {
+    apply_bezel_ambient_glow_body(
+        composite_buffer,
+        tv_frame_bg,
+        crt_buffer,
+        table,
+        state,
+        glow_intensity,
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi2")]
+unsafe fn apply_bezel_ambient_glow_avx2(
+    composite_buffer: &mut [u32],
+    tv_frame_bg: &[u32],
+    crt_buffer: &[u32],
+    table: &BezelGlowTable,
+    state: &mut [[u16; 3]; BEZEL_GLOW_ZONES],
+    glow_intensity: u8,
+) {
+    apply_bezel_ambient_glow_body(
+        composite_buffer,
+        tv_frame_bg,
+        crt_buffer,
+        table,
+        state,
+        glow_intensity,
+    );
+}
+
 fn apply_bezel_ambient_glow(
+    composite_buffer: &mut [u32],
+    tv_frame_bg: &[u32],
+    crt_buffer: &[u32],
+    table: &BezelGlowTable,
+    state: &mut [[u16; 3]; BEZEL_GLOW_ZONES],
+    glow_intensity: u8,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("bmi2")
+        {
+            unsafe {
+                apply_bezel_ambient_glow_avx2(
+                    composite_buffer,
+                    tv_frame_bg,
+                    crt_buffer,
+                    table,
+                    state,
+                    glow_intensity,
+                );
+            }
+            return;
+        }
+    }
+    apply_bezel_ambient_glow_scalar(
+        composite_buffer,
+        tv_frame_bg,
+        crt_buffer,
+        table,
+        state,
+        glow_intensity,
+    );
+}
+
+#[inline(always)]
+fn apply_bezel_ambient_glow_body(
     composite_buffer: &mut [u32],
     tv_frame_bg: &[u32],
     crt_buffer: &[u32],
@@ -2166,9 +2349,15 @@ fn apply_bezel_ambient_glow(
     let had_prior = state.iter().any(|rgb| (rgb[0] | rgb[1] | rgb[2]) != 0);
     if glow_intensity == 0 {
         if had_prior {
-            for cell in &table.cells {
-                let idx = cell.dst_idx as usize;
-                composite_buffer[idx] = tv_frame_bg[idx];
+            if table.baked_bg.len() == table.cells.len() {
+                for (cell, baked) in table.cells.iter().zip(table.baked_bg.iter()) {
+                    composite_buffer[cell.dst_idx as usize] = baked.base_rgb;
+                }
+            } else {
+                for cell in &table.cells {
+                    let idx = cell.dst_idx as usize;
+                    composite_buffer[idx] = tv_frame_bg[idx];
+                }
             }
             *state = [[0u16; 3]; BEZEL_GLOW_ZONES];
         }
@@ -2247,70 +2436,33 @@ fn apply_bezel_ambient_glow(
 
     // 4. Composite 65% zone + 35% local mirrored cross + universal raster aura with Fresnel boost.
     let eff_i = ((glow_intensity.min(100) as u32) * 255) / 100;
-    let screen_w = SCREEN_W;
-    for cell in &table.cells {
-        let s0 = state[cell.zone0 as usize];
-        let s1 = state[cell.zone1 as usize];
-        let t = cell.lerp as u32;
-        let inv_t = 255 - t;
-        let zr = (s0[0] as u32 * inv_t + s1[0] as u32 * t) >> 8;
-        let zg = (s0[1] as u32 * inv_t + s1[1] as u32 * t) >> 8;
-        let zb = (s0[2] as u32 * inv_t + s1[2] as u32 * t) >> 8;
-
-        // Safe 3-tap horizontal/vertical cross sample around mirror_src_idx (clamped to 2..dim-3).
-        let m = cell.mirror_src_idx as usize;
-        let pc = crt_buffer[m];
-        let pl = crt_buffer[m - 2];
-        let pr = crt_buffer[m + 2];
-        let pu = crt_buffer[m - screen_w * 2];
-        let pd = crt_buffer[m + screen_w * 2];
-        let lr = (((pc >> 16) & 0xFF) * 2
-            + ((pl >> 16) & 0xFF)
-            + ((pr >> 16) & 0xFF)
-            + ((pu >> 16) & 0xFF)
-            + ((pd >> 16) & 0xFF))
-            / 6;
-        let lg = (((pc >> 8) & 0xFF) * 2
-            + ((pl >> 8) & 0xFF)
-            + ((pr >> 8) & 0xFF)
-            + ((pu >> 8) & 0xFF)
-            + ((pd >> 8) & 0xFF))
-            / 6;
-        let lb = ((pc & 0xFF) * 2 + (pl & 0xFF) + (pr & 0xFF) + (pu & 0xFF) + (pd & 0xFF)) / 6;
-
-        let rr = (zr * 166 + lr * 90) >> 8;
-        let rg = (zg * 166 + lg * 90) >> 8;
-        let rb = (zb * 166 + lb * 90) >> 8;
-
-        let idx = cell.dst_idx as usize;
-        let base = tv_frame_bg[idx];
-        let br = (base >> 16) & 0xFF;
-        let bg = (base >> 8) & 0xFF;
-        let bb = base & 0xFF;
-        let base_luma = (br * 77 + bg * 150 + bb * 29) >> 8;
-        // Satin grain sheen modulation lets micro-textured bezel walls catch vivid specular color.
-        let grain_mod = (248 + ((base_luma * 128) >> 8)).min(368);
-
-        let bw = (cell.base_weight as u32 * eff_i) >> 8;
-        let rw = (cell.refl_weight as u32 * eff_i) >> 8;
-
-        let base_r = (UNIVERSAL_BEZEL_RASTER_RGB[0] as u32 * bw) >> 11;
-        let base_g = (UNIVERSAL_BEZEL_RASTER_RGB[1] as u32 * bw) >> 11;
-        let base_b = (UNIVERSAL_BEZEL_RASTER_RGB[2] as u32 * bw) >> 11;
-
-        let refl_r = (((rr * rw) >> 9) * grain_mod) >> 8;
-        let refl_g = (((rg * rw) >> 9) * grain_mod) >> 8;
-        let refl_b = (((rb * rw) >> 9) * grain_mod) >> 8;
-
-        let ar = (base_r + refl_r).min(255);
-        let ag = (base_g + refl_g).min(255);
-        let ab = (base_b + refl_b).min(255);
-
-        let nr = (br + ((ar * (255 - br)) >> 8)).min(255);
-        let ng = (bg + ((ag * (255 - bg)) >> 8)).min(255);
-        let nb = (bb + ((ab * (255 - bb)) >> 8)).min(255);
-
-        composite_buffer[idx] = (nr << 16) | (ng << 8) | nb;
+    if table.baked_bg.len() == table.cells.len() {
+        for (cell, baked) in table.cells.iter().zip(table.baked_bg.iter()) {
+            let idx = cell.dst_idx as usize;
+            let px = composite_bezel_glow_cell(
+                cell,
+                baked.base_rgb,
+                baked.grain_mod as u32,
+                crt_buffer,
+                state,
+                eff_i,
+            );
+            unsafe {
+                *composite_buffer.get_unchecked_mut(idx) = px;
+            }
+        }
+    } else {
+        for cell in &table.cells {
+            let idx = cell.dst_idx as usize;
+            let base = tv_frame_bg[idx];
+            let br = (base >> 16) & 0xFF;
+            let bg = (base >> 8) & 0xFF;
+            let bb = base & 0xFF;
+            let base_luma = (br * 77 + bg * 150 + bb * 29) >> 8;
+            let grain_mod = (248 + ((base_luma * 128) >> 8)).min(368);
+            composite_buffer[idx] =
+                composite_bezel_glow_cell(cell, base, grain_mod, crt_buffer, state, eff_i);
+        }
     }
 }
 
@@ -3212,7 +3364,8 @@ impl CabinetCompositor {
         let mut tv_frame_bg = Vec::new();
         build_tv_frame_for_theme(&mut tv_frame_bg, config.tv_cabinet_theme);
         let composite_buffer = tv_frame_bg.clone();
-        let bezel_glow_table = build_bezel_glow_table();
+        let mut bezel_glow_table = build_bezel_glow_table();
+        bezel_glow_table.bake_for_tv_frame(&tv_frame_bg);
         let vignette_table =
             build_vignette_table_with_strength(config.crt_config.vignette_strength);
         let sv_table = build_sv_table(&vignette_table, config.crt_config.scanline_intensity);
@@ -3292,6 +3445,7 @@ impl CabinetCompositor {
         rebuild_tv_frame_bg(
             &mut self.tv_frame_bg,
             &mut self.composite_buffer,
+            &mut self.bezel_glow_table,
             &mut self.bezel_glow_state,
             theme,
         );
@@ -15352,7 +15506,8 @@ fn main() {
     let mut tv_frame_bg = Vec::new();
     build_tv_frame_for_theme(&mut tv_frame_bg, config.tv_cabinet_theme);
     let mut composite_buffer = tv_frame_bg.clone();
-    let bezel_glow_table = build_bezel_glow_table();
+    let mut bezel_glow_table = build_bezel_glow_table();
+    bezel_glow_table.bake_for_tv_frame(&tv_frame_bg);
     let mut bezel_glow_state = [[0u16; 3]; BEZEL_GLOW_ZONES];
 
     // Pre-compute vignette lookup table (configurable strength)
@@ -15662,9 +15817,18 @@ fn main() {
         discovery_worker.trigger_scan(&config);
     }
 
+    let mut cached_input_bindings_src = config.input_bindings.clone();
+    let mut compiled_bindings = CompiledInputBindings::from_bindings(&config.input_bindings);
+    let mut frame_actions: Vec<DesktopMenuAction> = Vec::with_capacity(8);
+
     while window.is_open() {
         let mut next_state: Option<EmulatorState> = None;
         let mut should_quit = false;
+
+        if cached_input_bindings_src != config.input_bindings {
+            cached_input_bindings_src = config.input_bindings.clone();
+            compiled_bindings = CompiledInputBindings::from_bindings(&config.input_bindings);
+        }
 
         if config_save_debounce > 0 {
             config_save_debounce -= 1;
@@ -15686,7 +15850,7 @@ fn main() {
         let shift_held = window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift);
         let mod_held = ctrl_held || super_held;
 
-        let mut frame_actions = poll_platform_events();
+        poll_platform_events_into(&mut frame_actions);
         let mut push_unique_action = |act: DesktopMenuAction| {
             if !frame_actions.contains(&act) {
                 frame_actions.push(act);
@@ -15730,6 +15894,7 @@ fn main() {
             rebuild_tv_frame_bg(
                 &mut tv_frame_bg,
                 &mut composite_buffer,
+                &mut bezel_glow_table,
                 &mut bezel_glow_state,
                 config.tv_cabinet_theme,
             );
@@ -15876,7 +16041,7 @@ fn main() {
                 (Key::Key5, 5u8),
             ] {
                 if window.is_key_pressed(key, KeyRepeat::No)
-                    && (mod_held || !is_key_bound_to_any_joypad(&config.input_bindings, key))
+                    && (mod_held || !compiled_bindings.is_key_bound_any(key))
                 {
                     chosen_slot = Some(slot);
                 }
@@ -15889,7 +16054,7 @@ fn main() {
                     (Key::F6, 4u8),
                 ] {
                     if window.is_key_pressed(key, KeyRepeat::No)
-                        && !is_key_bound_to_any_joypad(&config.input_bindings, key)
+                        && !compiled_bindings.is_key_bound_any(key)
                     {
                         chosen_slot = Some(slot);
                     }
@@ -15910,10 +16075,13 @@ fn main() {
         }
 
         f7_reset_arm_timer = f7_reset_arm_timer.saturating_sub(1);
-        if !window.get_keys().is_empty() {
-            prompt_mode = InputPromptMode::Keyboard;
+        if prompt_mode == InputPromptMode::Gamepad {
+            if any_window_key_down(&window) {
+                prompt_mode = InputPromptMode::Keyboard;
+            }
         } else if let Some(ref g) = gilrs {
-            if g.gamepads()
+            let gamepad_active = g
+                .gamepads()
                 .filter(|(_, gp)| gp.is_connected())
                 .any(|(_, gp)| {
                     [
@@ -15932,8 +16100,8 @@ fn main() {
                     .any(|&b| gp.is_pressed(b))
                         || gp.value(Axis::LeftStickX).abs() > 0.5
                         || gp.value(Axis::LeftStickY).abs() > 0.5
-                })
-            {
+                });
+            if gamepad_active && !any_window_key_down(&window) {
                 prompt_mode = InputPromptMode::Gamepad;
             }
         }
@@ -17036,6 +17204,7 @@ fn main() {
                             rebuild_tv_frame_bg(
                                 &mut tv_frame_bg,
                                 &mut composite_buffer,
+                                &mut bezel_glow_table,
                                 &mut bezel_glow_state,
                                 config.tv_cabinet_theme,
                             );
@@ -19047,6 +19216,7 @@ fn main() {
                                         rebuild_tv_frame_bg(
                                             &mut tv_frame_bg,
                                             &mut composite_buffer,
+                                            &mut bezel_glow_table,
                                             &mut bezel_glow_state,
                                             theme,
                                         );
@@ -19213,7 +19383,7 @@ fn main() {
                                 bus,
                                 &mut gilrs,
                                 frame_counter,
-                                &config.input_bindings,
+                                &compiled_bindings,
                                 &mut stick_state_p1,
                                 &mut stick_state_p2,
                                 &mut game_ui.p2_keyboard_active,
@@ -19231,10 +19401,7 @@ fn main() {
                                 && !mod_held
                                 && !alt_held
                                 && window.is_key_down(Key::Backspace)
-                                && !is_key_bound_to_any_joypad(
-                                    &config.input_bindings,
-                                    Key::Backspace,
-                                );
+                                && !compiled_bindings.is_key_bound_any(Key::Backspace);
                             let want_rewind = pad_rewinding || kb_rewinding;
                             let rewinding = if want_rewind && netplay.is_connected() {
                                 if !vcr_rewind.is_rewinding {
@@ -19696,10 +19863,7 @@ fn main() {
                             // Volume (-/= by +/-5) & Brightness (Shift + -/= by +/-5) / Contrast ([/]) OSD hotkeys
                             if !mod_held && !alt_held {
                                 if window.is_key_pressed(Key::Minus, KeyRepeat::Yes)
-                                    && !is_key_bound_to_any_joypad(
-                                        &config.input_bindings,
-                                        Key::Minus,
-                                    )
+                                    && !compiled_bindings.is_key_bound_any(Key::Minus)
                                 {
                                     if shift_held {
                                         config.crt_config.brightness = (config.crt_config.brightness
@@ -19725,10 +19889,7 @@ fn main() {
                                     osd_timer = 120;
                                 }
                                 if window.is_key_pressed(Key::Equal, KeyRepeat::Yes)
-                                    && !is_key_bound_to_any_joypad(
-                                        &config.input_bindings,
-                                        Key::Equal,
-                                    )
+                                    && !compiled_bindings.is_key_bound_any(Key::Equal)
                                 {
                                     if shift_held {
                                         config.crt_config.brightness = (config.crt_config.brightness
@@ -19812,19 +19973,18 @@ fn main() {
                             // - Unbound keyboard R/L remain instant save/load triggers
                             // - Guide/Home: Open Pause & Quick Actions Menu
                             {
-                                let kb_lr_action = resolve_in_game_lr_state_action(
-                                    false,
-                                    false,
-                                    false,
-                                    false,
-                                    window.is_key_pressed(Key::L, KeyRepeat::No),
-                                    window.is_key_pressed(Key::R, KeyRepeat::No),
-                                    mod_held,
-                                    shift_held,
-                                    alt_held,
-                                    false,
-                                    &config.input_bindings,
-                                );
+                                let allow_kb_lr = !mod_held && !shift_held && !alt_held;
+                                let kb_load = allow_kb_lr
+                                    && window.is_key_pressed(Key::L, KeyRepeat::No)
+                                    && !compiled_bindings.is_key_bound_any(Key::L);
+                                let kb_save = allow_kb_lr
+                                    && window.is_key_pressed(Key::R, KeyRepeat::No)
+                                    && !compiled_bindings.is_key_bound_any(Key::R);
+                                let kb_lr_action = match (kb_load, kb_save) {
+                                    (true, false) => Some(InGameStateHotkey::LoadState),
+                                    (false, true) => Some(InGameStateHotkey::SaveState),
+                                    _ => None,
+                                };
                                 let lr_action = pad_lr_action.or(kb_lr_action);
                                 let pad_pause_combo = pad.guide_held;
                                 let prev_pause_combo = game_ui.prev_pad_pause_combo;
@@ -20555,13 +20715,127 @@ struct InGamePadSignals {
     guide_held: bool,
 }
 
+const ALL_TRACKED_KEYS: [Key; 106] = [
+    Key::Key0,
+    Key::Key1,
+    Key::Key2,
+    Key::Key3,
+    Key::Key4,
+    Key::Key5,
+    Key::Key6,
+    Key::Key7,
+    Key::Key8,
+    Key::Key9,
+    Key::A,
+    Key::B,
+    Key::C,
+    Key::D,
+    Key::E,
+    Key::F,
+    Key::G,
+    Key::H,
+    Key::I,
+    Key::J,
+    Key::K,
+    Key::L,
+    Key::M,
+    Key::N,
+    Key::O,
+    Key::P,
+    Key::Q,
+    Key::R,
+    Key::S,
+    Key::T,
+    Key::U,
+    Key::V,
+    Key::W,
+    Key::X,
+    Key::Y,
+    Key::Z,
+    Key::F1,
+    Key::F2,
+    Key::F3,
+    Key::F4,
+    Key::F5,
+    Key::F6,
+    Key::F7,
+    Key::F8,
+    Key::F9,
+    Key::F10,
+    Key::F11,
+    Key::F12,
+    Key::F13,
+    Key::F14,
+    Key::F15,
+    Key::Down,
+    Key::Left,
+    Key::Right,
+    Key::Up,
+    Key::Apostrophe,
+    Key::Backquote,
+    Key::Backslash,
+    Key::Comma,
+    Key::Equal,
+    Key::LeftBracket,
+    Key::Minus,
+    Key::Period,
+    Key::RightBracket,
+    Key::Semicolon,
+    Key::Slash,
+    Key::Backspace,
+    Key::Delete,
+    Key::End,
+    Key::Enter,
+    Key::Escape,
+    Key::Home,
+    Key::Insert,
+    Key::Menu,
+    Key::PageDown,
+    Key::PageUp,
+    Key::Pause,
+    Key::Space,
+    Key::Tab,
+    Key::NumLock,
+    Key::CapsLock,
+    Key::ScrollLock,
+    Key::LeftShift,
+    Key::RightShift,
+    Key::LeftCtrl,
+    Key::RightCtrl,
+    Key::NumPad0,
+    Key::NumPad1,
+    Key::NumPad2,
+    Key::NumPad3,
+    Key::NumPad4,
+    Key::NumPad5,
+    Key::NumPad6,
+    Key::NumPad7,
+    Key::NumPad8,
+    Key::NumPad9,
+    Key::NumPadDot,
+    Key::NumPadSlash,
+    Key::NumPadAsterisk,
+    Key::NumPadMinus,
+    Key::NumPadPlus,
+    Key::NumPadEnter,
+    Key::LeftAlt,
+    Key::RightAlt,
+    Key::LeftSuper,
+    Key::RightSuper,
+];
+
+#[inline]
+fn any_window_key_down(window: &Window) -> bool {
+    ALL_TRACKED_KEYS.iter().any(|&key| window.is_key_down(key))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_input(
     window: &Window,
     bus: &mut Bus,
     gilrs: &mut Option<Gilrs>,
     frame_counter: u32,
-    input_bindings: &InputBindings,
+    input_bindings: &CompiledInputBindings,
     stick_state_p1: &mut AnalogStickState,
     stick_state_p2: &mut AnalogStickState,
     p2_keyboard_active: &mut bool,
@@ -20569,14 +20843,15 @@ fn handle_input(
 ) -> InGamePadSignals {
     let turbo_active = (frame_counter / 2).is_multiple_of(2); // ~15Hz: ON 2 frames, OFF 2 frames
 
-    let mut input_pair =
-        keyboard_pair_from_minifb_keys(input_bindings, |key| window.is_key_down(key), turbo_active);
-    let p2_turbo_down = [
-        input_bindings.keyboard_p2.turbo_a.as_str(),
-        input_bindings.keyboard_p2.turbo_b.as_str(),
-    ]
-    .iter()
-    .any(|name| minifb_key_from_binding_name(name).is_some_and(|k| window.is_key_down(k)));
+    let mut input_pair = input_bindings.keyboard_pair(|key| window.is_key_down(key), turbo_active);
+    let p2_turbo_down = input_bindings
+        .keyboard_p2
+        .turbo_a
+        .is_some_and(|k| window.is_key_down(k))
+        || input_bindings
+            .keyboard_p2
+            .turbo_b
+            .is_some_and(|k| window.is_key_down(k));
     if p2_turbo_down {
         *p2_keyboard_active = true;
     }
@@ -20586,9 +20861,8 @@ fn handle_input(
         left: window.is_key_down(Key::Left),
         right: window.is_key_down(Key::Right),
     };
-    apply_single_player_arrow_fallback(
+    input_bindings.apply_arrow_fallback(
         &mut input_pair,
-        input_bindings,
         raw_arrows,
         p2_keyboard_active,
         netplay_connected,
@@ -20607,10 +20881,8 @@ fn handle_input(
 
         // Player 1 controller
         if let Some((_, gamepad)) = gp_iter.next() {
-            let ctrl1 = &input_bindings.controller_p1;
-
-            let polled = controller_state_from_gilrs_poll(
-                ctrl1,
+            let polled = input_bindings.poll_controller(
+                false,
                 |button| gamepad.is_pressed(button),
                 gamepad.value(Axis::LeftStickX),
                 gamepad.value(Axis::LeftStickY),
@@ -20625,10 +20897,8 @@ fn handle_input(
 
         // Player 2 controller
         if let Some((_, gamepad)) = gp_iter.next() {
-            let ctrl2 = &input_bindings.controller_p2;
-
-            let polled = controller_state_from_gilrs_poll(
-                ctrl2,
+            let polled = input_bindings.poll_controller(
+                true,
                 |button| gamepad.is_pressed(button),
                 gamepad.value(Axis::LeftStickX),
                 gamepad.value(Axis::LeftStickY),
@@ -20725,7 +20995,8 @@ struct ScreenCompositeCell {
 
 struct ScreenCompositeTable {
     cells: Vec<ScreenCompositeCell>,
-    row_spans: Vec<(u16, u16)>,
+    interior_glass: Vec<u32>,
+    row_bands: Vec<(u16, u16, u16, u16)>,
 }
 
 fn build_screen_composite_table(
@@ -20739,13 +21010,17 @@ fn build_screen_composite_table(
     let corner_y_max = SCREEN_H - CORNER_R;
     let total = SCREEN_W * SCREEN_H;
     let mut cells = Vec::with_capacity(total);
-    let mut row_spans = Vec::with_capacity(SCREEN_H);
+    let mut interior_glass = Vec::with_capacity(total);
+    let mut row_bands = Vec::with_capacity(SCREEN_H);
 
     for y in 0..SCREEN_H {
         let in_top = y < CORNER_R;
         let in_bottom = y >= corner_y_max;
         let mut first_active = usize::MAX;
         let mut last_active = 0usize;
+        let mut run_start = usize::MAX;
+        let mut best_int_start = 0usize;
+        let mut best_int_end = 0usize;
 
         for x in 0..SCREEN_W {
             let idx = y * SCREEN_W + x;
@@ -20782,23 +21057,196 @@ fn build_screen_composite_table(
                 last_active = x;
             }
 
+            let is_interior = coverage >= 256 && shade == 256 && thickness != u16::MAX;
+            if is_interior {
+                if run_start == usize::MAX {
+                    run_start = x;
+                }
+                let run_len = (x + 1) - run_start;
+                if run_len > best_int_end - best_int_start {
+                    best_int_start = run_start;
+                    best_int_end = x + 1;
+                }
+            } else {
+                run_start = usize::MAX;
+            }
+
+            let glare_base = glare_table[idx];
             cells.push(ScreenCompositeCell {
                 coverage,
                 shade,
                 thickness,
-                glare_base: glare_table[idx],
+                glare_base,
                 _pad: 0,
             });
+            interior_glass.push((thickness as u32) | ((glare_base as u32) << 16));
         }
 
         if first_active == usize::MAX {
-            row_spans.push((0, 0));
+            row_bands.push((0, 0, 0, 0));
         } else {
-            row_spans.push((first_active as u16, (last_active + 1) as u16));
+            let x_start = first_active as u16;
+            let x_end = (last_active + 1) as u16;
+            let (int_start, int_end) = if best_int_end > best_int_start {
+                (best_int_start as u16, best_int_end as u16)
+            } else {
+                (x_start, x_start)
+            };
+            row_bands.push((x_start, int_start, int_end, x_end));
         }
     }
 
-    ScreenCompositeTable { cells, row_spans }
+    ScreenCompositeTable {
+        cells,
+        interior_glass,
+        row_bands,
+    }
+}
+
+#[inline(always)]
+fn apply_glass_tint_and_glare<const APPLY_TINT: bool>(
+    out: u32,
+    thickness_u32: u32,
+    glare_base: u32,
+    intensity_factor: u32,
+    tint_strength: u32,
+) -> u32 {
+    let mut r = (out >> 16) & 0xFF;
+    let mut g = (out >> 8) & 0xFF;
+    let mut b = out & 0xFF;
+
+    let grey = ((r + g + b) * 171) >> 9;
+
+    if APPLY_TINT {
+        let thickness = 256 + thickness_u32;
+        let tint = (tint_strength * thickness) >> 8;
+
+        r += (grey.saturating_sub(r) * tint * 205) >> 13;
+        g += (grey.saturating_sub(g) * tint * 182) >> 13;
+        b = b.saturating_sub((tint * 171) >> 9);
+    }
+
+    let dark_mask = 224_u32.saturating_sub(grey);
+    let glare = (glare_base * intensity_factor * dark_mask * dark_mask) >> 22;
+    r = (r + glare).min(255);
+    g = (g + glare + ((glare * 4) >> 7)).min(255);
+    b = (b + glare + ((glare * 11) >> 7)).min(255);
+
+    (r << 16) | (g << 8) | b
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn composite_edge_pixel(
+    cell: ScreenCompositeCell,
+    bg_pixel: u32,
+    game_pixel: u32,
+    do_glass: bool,
+    apply_tint: bool,
+    intensity_factor: u32,
+    tint_strength: u32,
+) -> u32 {
+    let coverage = cell.coverage as u32;
+    let mut out = if coverage == 0 {
+        bg_pixel
+    } else {
+        let shade = cell.shade as u32;
+        let shaded = if shade == 256 {
+            game_pixel
+        } else {
+            scale_pixel(game_pixel, shade)
+        };
+        if coverage >= 256 {
+            shaded
+        } else {
+            blend_rgb_256(bg_pixel, shaded, coverage)
+        }
+    };
+
+    if do_glass && cell.thickness != u16::MAX {
+        out = if apply_tint {
+            apply_glass_tint_and_glare::<true>(
+                out,
+                cell.thickness as u32,
+                cell.glare_base as u32,
+                intensity_factor,
+                tint_strength,
+            )
+        } else {
+            apply_glass_tint_and_glare::<false>(
+                out,
+                cell.thickness as u32,
+                cell.glare_base as u32,
+                intensity_factor,
+                tint_strength,
+            )
+        };
+    }
+
+    out
+}
+
+#[inline(always)]
+fn composite_glass_interior_span<const APPLY_TINT: bool>(
+    dst: &mut [u32],
+    src: &[u32],
+    glass: &[u32],
+    intensity_factor: u32,
+    tint_strength: u32,
+) {
+    for ((dst_px, &src_px), &packed) in dst.iter_mut().zip(src.iter()).zip(glass.iter()) {
+        *dst_px = apply_glass_tint_and_glare::<APPLY_TINT>(
+            src_px,
+            packed & 0xFFFF,
+            packed >> 16,
+            intensity_factor,
+            tint_strength,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn composite_screen_with_glass_scalar(
+    result: &mut [u32],
+    tv_frame_bg: &[u32],
+    game_output: &[u32],
+    comp_table: &ScreenCompositeTable,
+    window_width: usize,
+    glass_intensity: u8,
+    apply_glass: bool,
+) {
+    composite_screen_with_glass_body(
+        result,
+        tv_frame_bg,
+        game_output,
+        comp_table,
+        window_width,
+        glass_intensity,
+        apply_glass,
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn composite_screen_with_glass_avx2(
+    result: &mut [u32],
+    tv_frame_bg: &[u32],
+    game_output: &[u32],
+    comp_table: &ScreenCompositeTable,
+    window_width: usize,
+    glass_intensity: u8,
+    apply_glass: bool,
+) {
+    composite_screen_with_glass_body(
+        result,
+        tv_frame_bg,
+        game_output,
+        comp_table,
+        window_width,
+        glass_intensity,
+        apply_glass,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -20811,7 +21259,50 @@ fn composite_screen_with_glass(
     glass_intensity: u8,
     apply_glass: bool,
 ) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("bmi2")
+        {
+            unsafe {
+                composite_screen_with_glass_avx2(
+                    result,
+                    tv_frame_bg,
+                    game_output,
+                    comp_table,
+                    window_width,
+                    glass_intensity,
+                    apply_glass,
+                );
+            }
+            return;
+        }
+    }
+    composite_screen_with_glass_scalar(
+        result,
+        tv_frame_bg,
+        game_output,
+        comp_table,
+        window_width,
+        glass_intensity,
+        apply_glass,
+    );
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn composite_screen_with_glass_body(
+    result: &mut [u32],
+    tv_frame_bg: &[u32],
+    game_output: &[u32],
+    comp_table: &ScreenCompositeTable,
+    window_width: usize,
+    glass_intensity: u8,
+    apply_glass: bool,
+) {
     debug_assert!(comp_table.cells.len() >= SCREEN_W * SCREEN_H);
+    debug_assert!(comp_table.interior_glass.len() >= SCREEN_W * SCREEN_H);
+    debug_assert!(comp_table.row_bands.len() >= SCREEN_H);
     debug_assert!(tv_frame_bg.len() >= (SCREEN_Y + SCREEN_H) * window_width);
 
     let intensity_factor = glass_intensity as u32;
@@ -20822,8 +21313,11 @@ fn composite_screen_with_glass(
     for dst_y in 0..SCREEN_H {
         let dst_row_start = (dst_y + SCREEN_Y) * window_width + SCREEN_X;
         let table_row_start = dst_y * SCREEN_W;
-        let (span_start, span_end) = unsafe { *comp_table.row_spans.get_unchecked(dst_y) };
+        let (span_start, int_start, int_end, span_end) =
+            unsafe { *comp_table.row_bands.get_unchecked(dst_y) };
         let x_start = span_start as usize;
+        let interior_start = int_start as usize;
+        let interior_end = int_end as usize;
         let x_end = span_end as usize;
 
         if x_start >= x_end {
@@ -20840,58 +21334,67 @@ fn composite_screen_with_glass(
                 .copy_from_slice(&tv_frame_bg[dst_row_start + x_end..dst_row_start + SCREEN_W]);
         }
 
-        for dst_x in x_start..x_end {
+        for dst_x in x_start..interior_start {
             let src_idx = table_row_start + dst_x;
             let dst_idx = dst_row_start + dst_x;
             let cell = unsafe { *comp_table.cells.get_unchecked(src_idx) };
-            let coverage = cell.coverage as u32;
-
-            let mut out = if coverage == 0 {
-                unsafe { *tv_frame_bg.get_unchecked(dst_idx) }
-            } else {
-                let shade = cell.shade as u32;
-                let pixel = unsafe { *game_output.get_unchecked(src_idx) };
-                let shaded = if shade == 256 {
-                    pixel
-                } else {
-                    scale_pixel(pixel, shade)
-                };
-                if coverage >= 256 {
-                    shaded
-                } else {
-                    let bg = unsafe { *tv_frame_bg.get_unchecked(dst_idx) };
-                    blend_rgb_256(bg, shaded, coverage)
-                }
-            };
-
-            if do_glass && cell.thickness != u16::MAX {
-                let mut r = (out >> 16) & 0xFF;
-                let mut g = (out >> 8) & 0xFF;
-                let mut b = out & 0xFF;
-
-                let grey = ((r + g + b) * 171) >> 9;
-
-                if apply_tint {
-                    let thickness = 256 + cell.thickness as u32;
-                    let tint = (tint_strength * thickness) >> 8;
-
-                    r += (grey.saturating_sub(r) * tint * 205) >> 13;
-                    g += (grey.saturating_sub(g) * tint * 182) >> 13;
-                    b = b.saturating_sub((tint * 171) >> 9);
-                }
-
-                let glare_base = cell.glare_base as u32;
-                let dark_mask = 224_u32.saturating_sub(grey);
-                let glare = (glare_base * intensity_factor * dark_mask * dark_mask) >> 22;
-                r = (r + glare).min(255);
-                g = (g + glare + ((glare * 4) >> 7)).min(255);
-                b = (b + glare + ((glare * 11) >> 7)).min(255);
-
-                out = (r << 16) | (g << 8) | b;
-            }
-
+            let bg = unsafe { *tv_frame_bg.get_unchecked(dst_idx) };
+            let px = unsafe { *game_output.get_unchecked(src_idx) };
             unsafe {
-                *result.get_unchecked_mut(dst_idx) = out;
+                *result.get_unchecked_mut(dst_idx) = composite_edge_pixel(
+                    cell,
+                    bg,
+                    px,
+                    do_glass,
+                    apply_tint,
+                    intensity_factor,
+                    tint_strength,
+                );
+            }
+        }
+
+        if interior_start < interior_end {
+            let src_s = table_row_start + interior_start;
+            let src_e = table_row_start + interior_end;
+            let dst_s = dst_row_start + interior_start;
+            let dst_e = dst_row_start + interior_end;
+            if !do_glass {
+                result[dst_s..dst_e].copy_from_slice(&game_output[src_s..src_e]);
+            } else if apply_tint {
+                composite_glass_interior_span::<true>(
+                    &mut result[dst_s..dst_e],
+                    &game_output[src_s..src_e],
+                    &comp_table.interior_glass[src_s..src_e],
+                    intensity_factor,
+                    tint_strength,
+                );
+            } else {
+                composite_glass_interior_span::<false>(
+                    &mut result[dst_s..dst_e],
+                    &game_output[src_s..src_e],
+                    &comp_table.interior_glass[src_s..src_e],
+                    intensity_factor,
+                    tint_strength,
+                );
+            }
+        }
+
+        for dst_x in interior_end..x_end {
+            let src_idx = table_row_start + dst_x;
+            let dst_idx = dst_row_start + dst_x;
+            let cell = unsafe { *comp_table.cells.get_unchecked(src_idx) };
+            let bg = unsafe { *tv_frame_bg.get_unchecked(dst_idx) };
+            let px = unsafe { *game_output.get_unchecked(src_idx) };
+            unsafe {
+                *result.get_unchecked_mut(dst_idx) = composite_edge_pixel(
+                    cell,
+                    bg,
+                    px,
+                    do_glass,
+                    apply_tint,
+                    intensity_factor,
+                    tint_strength,
+                );
             }
         }
     }
@@ -21139,11 +21642,110 @@ fn apply_glass_effects(
 /// Per-pixel CA shift offsets, precomputed once at startup (or when glass_intensity changes).
 /// Each entry: (shift_x, shift_y) as i16 in sub-pixel units.
 /// Positive shift means red channel shifts outward, blue inward (or vice-versa).
+#[derive(Clone, Copy)]
+struct CaRun {
+    y: u16,
+    x_start: u16,
+    x_end: u16,
+    sample_offset: u32,
+}
+
+#[derive(Clone, Copy)]
+struct CaSample {
+    r_idx: u32,
+    b_idx: u32,
+}
+
 struct CaTable {
+    width: usize,
+    #[cfg(test)]
     /// For each pixel index (y * width + x): (shift_x, shift_y) in pixels (i16).
     shifts: Vec<(i16, i16)>,
+    #[cfg(test)]
     row_spans: Vec<(u16, u16)>,
+    active_runs: Vec<CaRun>,
+    samples: Vec<CaSample>,
+    row_backup_spans: Vec<(u16, u16)>,
     has_shifts: bool,
+}
+
+fn compile_ca_sparse_tables(
+    width: usize,
+    height: usize,
+    shifts: &[(i16, i16)],
+    row_spans: &[(u16, u16)],
+    has_shifts: bool,
+) -> (Vec<CaRun>, Vec<CaSample>, Vec<(u16, u16)>) {
+    if !has_shifts {
+        return (Vec::new(), Vec::new(), vec![(0u16, 0u16); height]);
+    }
+    let w = width as i32;
+    let h = height as i32;
+    let mut active_runs = Vec::new();
+    let mut samples = Vec::new();
+    let mut row_min = vec![u16::MAX; height];
+    let mut row_max = vec![0u16; height];
+
+    for (y, &(span_start, span_end)) in row_spans.iter().enumerate() {
+        let row = y * width;
+        let x_start = span_start as usize;
+        let x_end = span_end as usize;
+        let mut x = x_start;
+        while x < x_end {
+            let (sx, sy) = shifts[row + x];
+            if sx == 0 && sy == 0 {
+                x += 1;
+                continue;
+            }
+            let run_start = x;
+            let sample_offset = samples.len() as u32;
+            while x < x_end {
+                let (csx, csy) = shifts[row + x];
+                if csx == 0 && csy == 0 {
+                    break;
+                }
+                let r_x = ((x as i32) - csx as i32).clamp(0, w - 1) as usize;
+                let r_y = ((y as i32) - csy as i32).clamp(0, h - 1) as usize;
+                let b_x = ((x as i32) + csx as i32).clamp(0, w - 1) as usize;
+                let b_y = ((y as i32) + csy as i32).clamp(0, h - 1) as usize;
+
+                let rx_u16 = r_x as u16;
+                if rx_u16 < row_min[r_y] {
+                    row_min[r_y] = rx_u16;
+                }
+                if rx_u16 + 1 > row_max[r_y] {
+                    row_max[r_y] = rx_u16 + 1;
+                }
+
+                let bx_u16 = b_x as u16;
+                if bx_u16 < row_min[b_y] {
+                    row_min[b_y] = bx_u16;
+                }
+                if bx_u16 + 1 > row_max[b_y] {
+                    row_max[b_y] = bx_u16 + 1;
+                }
+
+                samples.push(CaSample {
+                    r_idx: (r_y * width + r_x) as u32,
+                    b_idx: (b_y * width + b_x) as u32,
+                });
+                x += 1;
+            }
+            active_runs.push(CaRun {
+                y: y as u16,
+                x_start: run_start as u16,
+                x_end: x as u16,
+                sample_offset,
+            });
+        }
+    }
+
+    let row_backup_spans = row_min
+        .into_iter()
+        .zip(row_max)
+        .map(|(lo, hi)| if lo < hi { (lo, hi) } else { (0, 0) })
+        .collect();
+    (active_runs, samples, row_backup_spans)
 }
 
 fn build_ca_table(width: usize, height: usize, glass_intensity: u8) -> CaTable {
@@ -21185,9 +21787,17 @@ fn build_ca_table(width: usize, height: usize, glass_intensity: u8) -> CaTable {
         }
     }
 
+    let (active_runs, samples, row_backup_spans) =
+        compile_ca_sparse_tables(width, height, &shifts, &row_spans, has_shifts);
     CaTable {
+        width,
+        #[cfg(test)]
         shifts,
+        #[cfg(test)]
         row_spans,
+        active_runs,
+        samples,
+        row_backup_spans,
         has_shifts,
     }
 }
@@ -21201,8 +21811,14 @@ fn build_ca_table_for_crt(
 ) -> CaTable {
     if signal_mode.is_monochrome() {
         return CaTable {
+            width,
+            #[cfg(test)]
             shifts: vec![(0i16, 0i16); width * height],
+            #[cfg(test)]
             row_spans: vec![(0u16, 0u16); height],
+            active_runs: Vec::new(),
+            samples: Vec::new(),
+            row_backup_spans: vec![(0u16, 0u16); height],
             has_shifts: false,
         };
     }
@@ -21277,9 +21893,17 @@ fn build_ca_table_for_crt(
         }
     }
 
+    let (active_runs, samples, row_backup_spans) =
+        compile_ca_sparse_tables(width, height, &shifts, &row_spans, has_shifts);
     CaTable {
+        width,
+        #[cfg(test)]
         shifts,
+        #[cfg(test)]
         row_spans,
+        active_runs,
+        samples,
+        row_backup_spans,
         has_shifts,
     }
 }
@@ -21294,13 +21918,90 @@ fn build_ca_table_for_signal(
     build_ca_table_for_crt(width, height, glass_intensity, signal_mode, 0)
 }
 
+fn apply_chromatic_aberration_in_place_scalar(
+    crt_buffer: &mut [u32],
+    ca_temp: &mut [u32],
+    ca_table: &CaTable,
+) {
+    apply_chromatic_aberration_in_place_body(crt_buffer, ca_temp, ca_table);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi2")]
+unsafe fn apply_chromatic_aberration_in_place_avx2(
+    crt_buffer: &mut [u32],
+    ca_temp: &mut [u32],
+    ca_table: &CaTable,
+) {
+    apply_chromatic_aberration_in_place_body(crt_buffer, ca_temp, ca_table);
+}
+
+#[inline]
+fn apply_chromatic_aberration_in_place(
+    crt_buffer: &mut [u32],
+    ca_temp: &mut [u32],
+    ca_table: &CaTable,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("bmi2")
+        {
+            unsafe {
+                apply_chromatic_aberration_in_place_avx2(crt_buffer, ca_temp, ca_table);
+            }
+            return;
+        }
+    }
+    apply_chromatic_aberration_in_place_scalar(crt_buffer, ca_temp, ca_table);
+}
+
+#[inline(always)]
+fn apply_chromatic_aberration_in_place_body(
+    crt_buffer: &mut [u32],
+    ca_temp: &mut [u32],
+    ca_table: &CaTable,
+) {
+    if !ca_table.has_shifts {
+        return;
+    }
+    let width = ca_table.width;
+    let height = ca_table.row_backup_spans.len();
+    debug_assert!(crt_buffer.len() >= width * height);
+    debug_assert!(ca_temp.len() >= width * height);
+
+    for (ry, &(x0, x1)) in ca_table.row_backup_spans.iter().enumerate() {
+        if x0 < x1 {
+            let row = ry * width;
+            let s = row + x0 as usize;
+            let e = row + x1 as usize;
+            ca_temp[s..e].copy_from_slice(&crt_buffer[s..e]);
+        }
+    }
+
+    for run in &ca_table.active_runs {
+        let row = run.y as usize * width;
+        let x_start = run.x_start as usize;
+        let x_end = run.x_end as usize;
+        let len = x_end - x_start;
+        let off = run.sample_offset as usize;
+        let dst = &mut crt_buffer[row + x_start..row + x_end];
+        let samples = &ca_table.samples[off..off + len];
+        for (px, s) in dst.iter_mut().zip(samples.iter()) {
+            let r_src = unsafe { *ca_temp.get_unchecked(s.r_idx as usize) };
+            let b_src = unsafe { *ca_temp.get_unchecked(s.b_idx as usize) };
+            *px = (r_src & 0x00FF_0000) | (*px & 0x0000_FF00) | (b_src & 0x0000_00FF);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_crt_display_pipeline(
     source_256x240: &[u32],
     padded_crt_input: &mut Vec<u32>,
     analog_padded_512: &mut Vec<u32>,
     crt_buffer: &mut Vec<u32>,
-    ca_temp: &mut Vec<u32>,
+    ca_temp: &mut [u32],
     crt_glow_scratch: &mut CrtGlowScratch,
     vignette_table: &[u16],
     pdt: &PackedDistortionTable,
@@ -21365,8 +22066,7 @@ fn execute_crt_display_pipeline(
                 || crt_cfg.rgb_fringe > 0
                 || crt_cfg.signal_mode.has_intrinsic_ca());
         if !is_menu && allow_ca {
-            apply_chromatic_aberration(ca_temp, crt_buffer, ca_table, SCREEN_W, SCREEN_H);
-            std::mem::swap(crt_buffer, ca_temp);
+            apply_chromatic_aberration_in_place(crt_buffer, ca_temp, ca_table);
         }
     }
     if let (Some(t), Some((_, bloom_us))) = (t_bloom, stage_timings) {
@@ -21375,6 +22075,7 @@ fn execute_crt_display_pipeline(
 }
 
 // Optimized: Use unsafe for bounds-checked accesses, inline function
+#[cfg(test)]
 #[inline]
 fn apply_chromatic_aberration(
     buffer: &mut [u32],
@@ -23909,7 +24610,7 @@ mod tests {
             let mut ref_buf = tv_frame_bg.clone();
             let mut fused_buf = tv_frame_bg.clone();
 
-            for intensity in [0u8, 35, 60, 100] {
+            for intensity in [0u8, 10, 35, 60, 100] {
                 composite_screen_fast(
                     &mut ref_buf,
                     &tv_frame_bg,
@@ -24346,6 +25047,224 @@ mod tests {
             );
             assert_eq!(comp_split, tv_bg);
             assert!(state_split.iter().all(|rgb| *rgb == [0, 0, 0]));
+        }
+
+        #[test]
+        fn sparse_in_place_ca_matches_reference_across_all_presets() {
+            let src: Vec<u32> = (0..SCREEN_W * SCREEN_H)
+                .map(|i| {
+                    let r = ((i * 19 + 11) & 0xFF) as u32;
+                    let g = ((i * 37 + 5) & 0xFF) as u32;
+                    let b = ((i * 53 + 23) & 0xFF) as u32;
+                    (r << 16) | (g << 8) | b
+                })
+                .collect();
+            let mut ref_buf = vec![0u32; SCREEN_W * SCREEN_H];
+            let mut in_place_buf = vec![0u32; SCREEN_W * SCREEN_H];
+            let mut ca_temp = vec![0u32; SCREEN_W * SCREEN_H];
+
+            let mut tables = Vec::with_capacity(CrtScreenPreset::ALL.len() + 1);
+            for preset in CrtScreenPreset::ALL {
+                let mut cfg = EmulatorConfig::default();
+                cfg.set_crt_screen_preset_persisted(preset);
+                let table = build_ca_table_for_crt(
+                    SCREEN_W,
+                    SCREEN_H,
+                    cfg.glass_intensity,
+                    cfg.crt_config.signal_mode,
+                    cfg.crt_config.rgb_fringe,
+                );
+                tables.push((format!("{preset:?}"), table));
+            }
+            tables.push((
+                "build_ca_table(85)".to_string(),
+                build_ca_table(SCREEN_W, SCREEN_H, 85),
+            ));
+
+            for (label, table) in tables {
+                apply_chromatic_aberration(&mut ref_buf, &src, &table, SCREEN_W, SCREEN_H);
+                in_place_buf.copy_from_slice(&src);
+                ca_temp.fill(0x00AA_55FF);
+                apply_chromatic_aberration_in_place(&mut in_place_buf, &mut ca_temp, &table);
+                assert_eq!(
+                    in_place_buf, ref_buf,
+                    "sparse in-place CA mismatch for {label}"
+                );
+            }
+        }
+
+        #[test]
+        fn baked_bezel_glow_table_matches_unbaked_reference() {
+            let mut tv_bg = Vec::new();
+            build_tv_frame_for_theme(&mut tv_bg, TvCabinetTheme::CharcoalXbr1990);
+            let unbaked = build_bezel_glow_table();
+            let mut baked = build_bezel_glow_table();
+            baked.bake_for_tv_frame(&tv_bg);
+            assert!(unbaked.baked_bg.is_empty());
+            assert_eq!(baked.baked_bg.len(), baked.cells.len());
+
+            let frame1: Vec<u32> = (0..SCREEN_W * SCREEN_H)
+                .map(|i| {
+                    (((i * 13) & 0xFF) << 16 | ((i * 29) & 0xFF) << 8 | ((i * 43) & 0xFF)) as u32
+                })
+                .collect();
+            let frame2: Vec<u32> = (0..SCREEN_W * SCREEN_H)
+                .map(|i| {
+                    (((i * 31 + 40) & 0xFF) << 16
+                        | ((i * 7 + 90) & 0xFF) << 8
+                        | ((i * 17 + 15) & 0xFF)) as u32
+                })
+                .collect();
+
+            let mut comp_unbaked = tv_bg.clone();
+            let mut comp_baked = tv_bg.clone();
+            let mut state_unbaked = [[0u16; 3]; BEZEL_GLOW_ZONES];
+            let mut state_baked = [[0u16; 3]; BEZEL_GLOW_ZONES];
+
+            // Frame 1: initial snap.
+            apply_bezel_ambient_glow(
+                &mut comp_unbaked,
+                &tv_bg,
+                &frame1,
+                &unbaked,
+                &mut state_unbaked,
+                80,
+            );
+            apply_bezel_ambient_glow(
+                &mut comp_baked,
+                &tv_bg,
+                &frame1,
+                &baked,
+                &mut state_baked,
+                80,
+            );
+            assert_eq!(comp_baked, comp_unbaked, "frame 1 baked bezel mismatch");
+            assert_eq!(state_baked, state_unbaked, "frame 1 bezel state mismatch");
+
+            // Frame 2: temporal smoothing.
+            apply_bezel_ambient_glow(
+                &mut comp_unbaked,
+                &tv_bg,
+                &frame2,
+                &unbaked,
+                &mut state_unbaked,
+                80,
+            );
+            apply_bezel_ambient_glow(
+                &mut comp_baked,
+                &tv_bg,
+                &frame2,
+                &baked,
+                &mut state_baked,
+                80,
+            );
+            assert_eq!(comp_baked, comp_unbaked, "frame 2 baked bezel mismatch");
+            assert_eq!(state_baked, state_unbaked, "frame 2 bezel state mismatch");
+
+            // Frame 3: glow_intensity=0 reset.
+            apply_bezel_ambient_glow(
+                &mut comp_unbaked,
+                &tv_bg,
+                &frame2,
+                &unbaked,
+                &mut state_unbaked,
+                0,
+            );
+            apply_bezel_ambient_glow(
+                &mut comp_baked,
+                &tv_bg,
+                &frame2,
+                &baked,
+                &mut state_baked,
+                0,
+            );
+            assert_eq!(comp_baked, comp_unbaked, "reset baked bezel mismatch");
+            assert_eq!(comp_baked, tv_bg);
+            assert_eq!(state_baked, state_unbaked);
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[test]
+        fn avx2_compositor_ca_bezel_match_scalar_bit_exact() {
+            if !(std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("bmi2"))
+            {
+                return;
+            }
+            let mut tv_bg = Vec::new();
+            build_tv_frame_for_theme(&mut tv_bg, TvCabinetTheme::CharcoalXbr1990);
+            let curve = build_screen_curve_table();
+            let glare = build_glare_table();
+            let thickness = build_glass_thickness_table();
+            let comp_table = build_screen_composite_table(&curve, &thickness, &glare);
+            let mut bezel_table = build_bezel_glow_table();
+            bezel_table.bake_for_tv_frame(&tv_bg);
+            let ca_table =
+                build_ca_table_for_crt(SCREEN_W, SCREEN_H, 70, CrtSignalMode::RfChannel3, 35);
+            let src: Vec<u32> = (0..SCREEN_W * SCREEN_H)
+                .map(|i| {
+                    (((i * 17 + 3) & 0xFF) << 16
+                        | ((i * 29 + 7) & 0xFF) << 8
+                        | ((i * 41 + 11) & 0xFF)) as u32
+                })
+                .collect();
+
+            // Glass composite (tint off and tint on)
+            for intensity in [0u8, 10, 60, 100] {
+                let mut buf_s = tv_bg.clone();
+                let mut buf_a = tv_bg.clone();
+                composite_screen_with_glass_scalar(
+                    &mut buf_s,
+                    &tv_bg,
+                    &src,
+                    &comp_table,
+                    WINDOW_WIDTH,
+                    intensity,
+                    intensity > 0,
+                );
+                unsafe {
+                    composite_screen_with_glass_avx2(
+                        &mut buf_a,
+                        &tv_bg,
+                        &src,
+                        &comp_table,
+                        WINDOW_WIDTH,
+                        intensity,
+                        intensity > 0,
+                    );
+                }
+                assert_eq!(buf_a, buf_s, "glass AVX2 mismatch intensity={intensity}");
+            }
+
+            // Sparse in-place CA
+            let mut ca_s = src.clone();
+            let mut ca_a = src.clone();
+            let mut tmp_s = vec![0u32; SCREEN_W * SCREEN_H];
+            let mut tmp_a = vec![0u32; SCREEN_W * SCREEN_H];
+            apply_chromatic_aberration_in_place_scalar(&mut ca_s, &mut tmp_s, &ca_table);
+            unsafe {
+                apply_chromatic_aberration_in_place_avx2(&mut ca_a, &mut tmp_a, &ca_table);
+            }
+            assert_eq!(ca_a, ca_s, "CA AVX2 mismatch");
+
+            // Bezel ambient glow
+            let mut bez_s = tv_bg.clone();
+            let mut bez_a = tv_bg.clone();
+            let mut st_s = [[0u16; 3]; BEZEL_GLOW_ZONES];
+            let mut st_a = [[0u16; 3]; BEZEL_GLOW_ZONES];
+            apply_bezel_ambient_glow_scalar(&mut bez_s, &tv_bg, &src, &bezel_table, &mut st_s, 80);
+            unsafe {
+                apply_bezel_ambient_glow_avx2(
+                    &mut bez_a,
+                    &tv_bg,
+                    &src,
+                    &bezel_table,
+                    &mut st_a,
+                    80,
+                );
+            }
+            assert_eq!(bez_a, bez_s, "bezel glow AVX2 mismatch");
+            assert_eq!(st_a, st_s, "bezel glow state AVX2 mismatch");
         }
 
         #[test]
@@ -25971,6 +26890,174 @@ mod tests {
                 assert!(
                     crt_ms <= 16.67,
                     "{preset:?} crt_ms exceeded 16.67 ms budget: {crt_ms:.2} ms"
+                );
+            }
+        }
+
+        #[test]
+        #[ignore]
+        fn measure_full_frame_pipeline_release_timings() {
+            let rom = oxidenes::test_game::build_test_game_rom();
+            let cart = Cartridge::new(&rom).expect("valid OXIDE RUNNER ROM");
+            let mut bus = Bus::new(cart);
+            let mut cpu = Cpu::new();
+            cpu.reset(&mut bus);
+            let mut rewind = RewindBuffer::new();
+            for frame in 0..120u32 {
+                let mut mask = 0u8;
+                if (15..20).contains(&frame) {
+                    mask |= 0x08;
+                }
+                if (50..120).contains(&frame) {
+                    mask |= 0x80;
+                }
+                apply_joypad_mask(&mut bus.joypad1, mask);
+                step_nes_frame(&mut bus, &mut cpu);
+                let audio = bus.apu.drain_samples();
+                rewind.record_frame_audio(&audio);
+                rewind.push_frame(&bus, &cpu);
+            }
+            let presets = [
+                CrtScreenPreset::LivingRoom89,
+                CrtScreenPreset::Bedroom13Rf86,
+                CrtScreenPreset::Trinitron90,
+                CrtScreenPreset::VhsVcrDeck91,
+                CrtScreenPreset::SonyPvm20M2,
+                CrtScreenPreset::GreenTerminal84,
+            ];
+            let frames = 30usize;
+            for preset in presets {
+                let mut cfg = EmulatorConfig::default();
+                cfg.set_crt_screen_preset_persisted(preset);
+                let mut compositor = CabinetCompositor::new(&cfg);
+                let pdt = if cfg.barrel_distortion {
+                    &compositor.packed_distortion_table
+                } else {
+                    &compositor.flat_packed_distortion_table
+                };
+                for _ in 0..4 {
+                    compositor.frame_phase = compositor.frame_phase.wrapping_add(1);
+                    execute_crt_display_pipeline(
+                        &bus.ppu.frame_data,
+                        &mut compositor.padded_crt_input,
+                        &mut compositor.analog_padded_512,
+                        &mut compositor.crt_buffer,
+                        &mut compositor.ca_temp,
+                        &mut compositor.crt_glow_scratch,
+                        &compositor.vignette_table,
+                        pdt,
+                        &cfg.crt_config,
+                        &compositor.mask_tile,
+                        &compositor.ca_table,
+                        cfg.glass_intensity,
+                        cfg.crt_enabled,
+                        false,
+                        false,
+                        compositor.frame_phase,
+                        None,
+                    );
+                    composite_screen_with_glass(
+                        &mut compositor.composite_buffer,
+                        &compositor.tv_frame_bg,
+                        &compositor.crt_buffer,
+                        &compositor.composite_table,
+                        WINDOW_WIDTH,
+                        cfg.glass_intensity,
+                        cfg.crt_enabled && cfg.glass_intensity > 0,
+                    );
+                    apply_bezel_ambient_glow(
+                        &mut compositor.composite_buffer,
+                        &compositor.tv_frame_bg,
+                        &compositor.crt_buffer,
+                        &compositor.bezel_glow_table,
+                        &mut compositor.bezel_glow_state,
+                        if cfg.crt_enabled {
+                            cfg.crt_config.glow_intensity
+                        } else {
+                            0
+                        },
+                    );
+                }
+                let mut nes_us = 0u64;
+                let mut rewind_us = 0u64;
+                let mut crt_us_sum = 0u64;
+                let mut bloom_us_sum = 0u64;
+                let mut glass_us_sum = 0u64;
+                let mut bezel_us_sum = 0u64;
+                for _ in 0..frames {
+                    let t_nes = std::time::Instant::now();
+                    step_nes_frame(&mut bus, &mut cpu);
+                    let audio = bus.apu.drain_samples();
+                    nes_us += t_nes.elapsed().as_micros() as u64;
+
+                    let t_rew = std::time::Instant::now();
+                    rewind.record_frame_audio(&audio);
+                    rewind.push_frame(&bus, &cpu);
+                    rewind_us += t_rew.elapsed().as_micros() as u64;
+
+                    let mut crt_us = 0u32;
+                    let mut bloom_us = 0u32;
+                    compositor.frame_phase = compositor.frame_phase.wrapping_add(1);
+                    execute_crt_display_pipeline(
+                        &bus.ppu.frame_data,
+                        &mut compositor.padded_crt_input,
+                        &mut compositor.analog_padded_512,
+                        &mut compositor.crt_buffer,
+                        &mut compositor.ca_temp,
+                        &mut compositor.crt_glow_scratch,
+                        &compositor.vignette_table,
+                        pdt,
+                        &cfg.crt_config,
+                        &compositor.mask_tile,
+                        &compositor.ca_table,
+                        cfg.glass_intensity,
+                        cfg.crt_enabled,
+                        false,
+                        false,
+                        compositor.frame_phase,
+                        Some((&mut crt_us, &mut bloom_us)),
+                    );
+                    crt_us_sum += crt_us as u64;
+                    bloom_us_sum += bloom_us as u64;
+
+                    let t_glass = std::time::Instant::now();
+                    composite_screen_with_glass(
+                        &mut compositor.composite_buffer,
+                        &compositor.tv_frame_bg,
+                        &compositor.crt_buffer,
+                        &compositor.composite_table,
+                        WINDOW_WIDTH,
+                        cfg.glass_intensity,
+                        cfg.crt_enabled && cfg.glass_intensity > 0,
+                    );
+                    glass_us_sum += t_glass.elapsed().as_micros() as u64;
+
+                    let t_bezel = std::time::Instant::now();
+                    apply_bezel_ambient_glow(
+                        &mut compositor.composite_buffer,
+                        &compositor.tv_frame_bg,
+                        &compositor.crt_buffer,
+                        &compositor.bezel_glow_table,
+                        &mut compositor.bezel_glow_state,
+                        if cfg.crt_enabled {
+                            cfg.crt_config.glow_intensity
+                        } else {
+                            0
+                        },
+                    );
+                    bezel_us_sum += t_bezel.elapsed().as_micros() as u64;
+                }
+                let div = frames as f64 * 1000.0;
+                let nes_ms = nes_us as f64 / div;
+                let rew_ms = rewind_us as f64 / div;
+                let crt_ms = crt_us_sum as f64 / div;
+                let bloom_ms = bloom_us_sum as f64 / div;
+                let glass_ms = glass_us_sum as f64 / div;
+                let bezel_ms = bezel_us_sum as f64 / div;
+                let total_ms = nes_ms + rew_ms + crt_ms + bloom_ms + glass_ms + bezel_ms;
+                println!(
+                    "FULL_FRAME {:?}: nes={:.2} rew={:.2} crt={:.2} bloom_ca={:.2} glass={:.2} bezel={:.2} total={:.2} ms",
+                    preset, nes_ms, rew_ms, crt_ms, bloom_ms, glass_ms, bezel_ms, total_ms
                 );
             }
         }

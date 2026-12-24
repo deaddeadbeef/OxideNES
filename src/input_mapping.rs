@@ -734,6 +734,317 @@ pub fn format_controller_button_label(name: &str) -> &str {
     }
 }
 
+#[inline]
+fn set_key_bit(bits: &mut [u64; 4], key: MinifbKey) {
+    let idx = key as usize;
+    if idx < 256 {
+        bits[idx >> 6] |= 1u64 << (idx & 63);
+    }
+}
+
+#[inline]
+fn has_key_bit(bits: &[u64; 4], key: MinifbKey) -> bool {
+    let idx = key as usize;
+    idx < 256 && (bits[idx >> 6] & (1u64 << (idx & 63))) != 0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompiledKeyboardBindings {
+    pub a: Option<MinifbKey>,
+    pub b: Option<MinifbKey>,
+    pub select: Option<MinifbKey>,
+    pub start: Option<MinifbKey>,
+    pub up: Option<MinifbKey>,
+    pub down: Option<MinifbKey>,
+    pub left: Option<MinifbKey>,
+    pub right: Option<MinifbKey>,
+    pub turbo_a: Option<MinifbKey>,
+    pub turbo_b: Option<MinifbKey>,
+    pub bound_bits: [u64; 4],
+}
+
+impl CompiledKeyboardBindings {
+    pub fn from_bindings(bindings: &KeyboardBindings) -> Self {
+        let a = minifb_key_from_binding_name(&bindings.a);
+        let b = minifb_key_from_binding_name(&bindings.b);
+        let select = minifb_key_from_binding_name(&bindings.select);
+        let start = minifb_key_from_binding_name(&bindings.start);
+        let up = minifb_key_from_binding_name(&bindings.up);
+        let down = minifb_key_from_binding_name(&bindings.down);
+        let left = minifb_key_from_binding_name(&bindings.left);
+        let right = minifb_key_from_binding_name(&bindings.right);
+        let turbo_a = minifb_key_from_binding_name(&bindings.turbo_a);
+        let turbo_b = minifb_key_from_binding_name(&bindings.turbo_b);
+        let mut bound_bits = [0u64; 4];
+        for key in [a, b, select, start, up, down, left, right, turbo_a, turbo_b]
+            .into_iter()
+            .flatten()
+        {
+            set_key_bit(&mut bound_bits, key);
+        }
+        Self {
+            a,
+            b,
+            select,
+            start,
+            up,
+            down,
+            left,
+            right,
+            turbo_a,
+            turbo_b,
+            bound_bits,
+        }
+    }
+
+    #[inline]
+    pub fn is_bound(&self, key: MinifbKey) -> bool {
+        has_key_bit(&self.bound_bits, key)
+    }
+
+    #[inline]
+    pub fn state_with<F: FnMut(MinifbKey) -> bool>(
+        &self,
+        mut is_key_pressed: F,
+        turbo_active: bool,
+    ) -> JoypadInputState {
+        let mut state = JoypadInputState {
+            a: self.a.is_some_and(&mut is_key_pressed),
+            b: self.b.is_some_and(&mut is_key_pressed),
+            select: self.select.is_some_and(&mut is_key_pressed),
+            start: self.start.is_some_and(&mut is_key_pressed),
+            up: self.up.is_some_and(&mut is_key_pressed),
+            down: self.down.is_some_and(&mut is_key_pressed),
+            left: self.left.is_some_and(&mut is_key_pressed),
+            right: self.right.is_some_and(&mut is_key_pressed),
+        };
+        if turbo_active && self.turbo_a.is_some_and(&mut is_key_pressed) {
+            state.a = true;
+        }
+        if turbo_active && self.turbo_b.is_some_and(&mut is_key_pressed) {
+            state.b = true;
+        }
+        state
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CompiledControllerBindings {
+    pub a: Option<GilrsButton>,
+    pub b: Option<GilrsButton>,
+    pub select: Option<GilrsButton>,
+    pub start: Option<GilrsButton>,
+    pub turbo_a: Option<GilrsButton>,
+    pub turbo_b: Option<GilrsButton>,
+    pub deadzone: f32,
+    pub unbound_lt: bool,
+    pub unbound_lt2: bool,
+    pub unbound_rt: bool,
+    pub unbound_rt2: bool,
+}
+
+impl CompiledControllerBindings {
+    pub fn from_bindings(bindings: &ControllerBindings) -> Self {
+        let a = gilrs_button_from_binding_name(&bindings.a);
+        let b = gilrs_button_from_binding_name(&bindings.b);
+        let select = gilrs_button_from_binding_name(&bindings.select);
+        let start = gilrs_button_from_binding_name(&bindings.start);
+        let turbo_a = gilrs_button_from_binding_name(&bindings.turbo_a);
+        let turbo_b = gilrs_button_from_binding_name(&bindings.turbo_b);
+        let all = [a, b, select, start, turbo_a, turbo_b];
+        let is_unbound = |target: GilrsButton| !all.contains(&Some(target));
+        Self {
+            a,
+            b,
+            select,
+            start,
+            turbo_a,
+            turbo_b,
+            deadzone: bindings.deadzone,
+            unbound_lt: is_unbound(GilrsButton::LeftTrigger),
+            unbound_lt2: is_unbound(GilrsButton::LeftTrigger2),
+            unbound_rt: is_unbound(GilrsButton::RightTrigger),
+            unbound_rt2: is_unbound(GilrsButton::RightTrigger2),
+        }
+    }
+
+    #[inline]
+    pub fn poll<F: FnMut(GilrsButton) -> bool>(
+        &self,
+        mut is_button_pressed: F,
+        left_stick_x: f32,
+        left_stick_y: f32,
+        prev_left_stick: &mut AnalogStickState,
+        turbo_active: bool,
+    ) -> PolledControllerInput {
+        let dpad = DirectionalInput {
+            up: is_button_pressed(GilrsButton::DPadUp),
+            down: is_button_pressed(GilrsButton::DPadDown),
+            left: is_button_pressed(GilrsButton::DPadLeft),
+            right: is_button_pressed(GilrsButton::DPadRight),
+        };
+        let left_stick =
+            analog_stick_to_dpad(left_stick_x, left_stick_y, self.deadzone, prev_left_stick);
+        let mut state = JoypadInputState {
+            a: self.a.is_some_and(&mut is_button_pressed),
+            b: self.b.is_some_and(&mut is_button_pressed),
+            select: self.select.is_some_and(&mut is_button_pressed),
+            start: self.start.is_some_and(&mut is_button_pressed),
+            up: dpad.up || left_stick.up,
+            down: dpad.down || left_stick.down,
+            left: dpad.left || left_stick.left,
+            right: dpad.right || left_stick.right,
+        };
+        if turbo_active && self.turbo_a.is_some_and(&mut is_button_pressed) {
+            state.a = true;
+        }
+        if turbo_active && self.turbo_b.is_some_and(&mut is_button_pressed) {
+            state.b = true;
+        }
+        let left_trigger = (self.unbound_lt && is_button_pressed(GilrsButton::LeftTrigger))
+            || (self.unbound_lt2 && is_button_pressed(GilrsButton::LeftTrigger2));
+        let right_trigger = (self.unbound_rt && is_button_pressed(GilrsButton::RightTrigger))
+            || (self.unbound_rt2 && is_button_pressed(GilrsButton::RightTrigger2));
+        PolledControllerInput {
+            state,
+            left_trigger,
+            right_trigger,
+            dpad,
+            left_stick,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CompiledInputBindings {
+    pub keyboard_p1: CompiledKeyboardBindings,
+    pub keyboard_p2: CompiledKeyboardBindings,
+    pub any_keyboard_bits: [u64; 4],
+    pub controller_p1: CompiledControllerBindings,
+    pub controller_p2: CompiledControllerBindings,
+}
+
+impl CompiledInputBindings {
+    pub fn from_bindings(bindings: &InputBindings) -> Self {
+        let keyboard_p1 = CompiledKeyboardBindings::from_bindings(&bindings.keyboard_p1);
+        let keyboard_p2 = CompiledKeyboardBindings::from_bindings(&bindings.keyboard_p2);
+        let any_keyboard_bits = [
+            keyboard_p1.bound_bits[0] | keyboard_p2.bound_bits[0],
+            keyboard_p1.bound_bits[1] | keyboard_p2.bound_bits[1],
+            keyboard_p1.bound_bits[2] | keyboard_p2.bound_bits[2],
+            keyboard_p1.bound_bits[3] | keyboard_p2.bound_bits[3],
+        ];
+        Self {
+            keyboard_p1,
+            keyboard_p2,
+            any_keyboard_bits,
+            controller_p1: CompiledControllerBindings::from_bindings(&bindings.controller_p1),
+            controller_p2: CompiledControllerBindings::from_bindings(&bindings.controller_p2),
+        }
+    }
+
+    #[inline]
+    pub fn is_key_bound_any(&self, key: MinifbKey) -> bool {
+        has_key_bit(&self.any_keyboard_bits, key)
+    }
+
+    #[inline]
+    pub fn keyboard_pair<F: FnMut(MinifbKey) -> bool>(
+        &self,
+        mut is_key_pressed: F,
+        turbo_active: bool,
+    ) -> JoypadInputPair {
+        JoypadInputPair {
+            p1: self
+                .keyboard_p1
+                .state_with(&mut is_key_pressed, turbo_active),
+            p2: self
+                .keyboard_p2
+                .state_with(&mut is_key_pressed, turbo_active),
+        }
+    }
+
+    #[inline]
+    pub fn apply_arrow_fallback(
+        &self,
+        pair: &mut JoypadInputPair,
+        arrows: DirectionalInput,
+        p2_keyboard_active: &mut bool,
+        netplay_connected: bool,
+    ) {
+        if has_p2_action_pressed(&pair.p2) {
+            *p2_keyboard_active = true;
+        }
+        if *p2_keyboard_active || netplay_connected {
+            return;
+        }
+
+        let dirs = [
+            (
+                arrows.up,
+                MinifbKey::Up,
+                &mut pair.p1.up,
+                &mut pair.p2.up,
+                self.keyboard_p2.up,
+            ),
+            (
+                arrows.down,
+                MinifbKey::Down,
+                &mut pair.p1.down,
+                &mut pair.p2.down,
+                self.keyboard_p2.down,
+            ),
+            (
+                arrows.left,
+                MinifbKey::Left,
+                &mut pair.p1.left,
+                &mut pair.p2.left,
+                self.keyboard_p2.left,
+            ),
+            (
+                arrows.right,
+                MinifbKey::Right,
+                &mut pair.p1.right,
+                &mut pair.p2.right,
+                self.keyboard_p2.right,
+            ),
+        ];
+
+        for (pressed, key, p1_field, p2_field, p2_bind) in dirs {
+            if pressed && !self.keyboard_p1.is_bound(key) {
+                *p1_field = true;
+                if p2_bind == Some(key) {
+                    *p2_field = false;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn poll_controller<F: FnMut(GilrsButton) -> bool>(
+        &self,
+        player_two: bool,
+        is_button_pressed: F,
+        left_stick_x: f32,
+        left_stick_y: f32,
+        prev_left_stick: &mut AnalogStickState,
+        turbo_active: bool,
+    ) -> PolledControllerInput {
+        let ctrl = if player_two {
+            &self.controller_p2
+        } else {
+            &self.controller_p1
+        };
+        ctrl.poll(
+            is_button_pressed,
+            left_stick_x,
+            left_stick_y,
+            prev_left_stick,
+            turbo_active,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -836,5 +1147,96 @@ mod tests {
         assert_eq!(format_controller_button_label("East"), "EAST (B/A)");
         assert_eq!(format_controller_button_label("West"), "WEST (X/Y)");
         assert_eq!(format_controller_button_label("North"), "NORTH (Y/X)");
+    }
+
+    #[test]
+    fn compiled_input_bindings_matches_string_helpers() {
+        let mut bindings = InputBindings::default();
+        bindings.keyboard_p1.a = "L".to_string();
+        bindings.keyboard_p1.down = "Up".to_string();
+        bindings.keyboard_p2.turbo_a = "R".to_string();
+        bindings.controller_p1.a = "LeftTrigger".to_string();
+        let compiled = CompiledInputBindings::from_bindings(&bindings);
+
+        for key in [
+            MinifbKey::L,
+            MinifbKey::R,
+            MinifbKey::Up,
+            MinifbKey::Down,
+            MinifbKey::Backspace,
+            MinifbKey::Minus,
+            MinifbKey::Equal,
+            MinifbKey::F2,
+            MinifbKey::Key1,
+        ] {
+            let expected = [
+                bindings.keyboard_p1.up.as_str(),
+                bindings.keyboard_p1.down.as_str(),
+                bindings.keyboard_p1.left.as_str(),
+                bindings.keyboard_p1.right.as_str(),
+                bindings.keyboard_p1.a.as_str(),
+                bindings.keyboard_p1.b.as_str(),
+                bindings.keyboard_p1.start.as_str(),
+                bindings.keyboard_p1.select.as_str(),
+                bindings.keyboard_p1.turbo_a.as_str(),
+                bindings.keyboard_p1.turbo_b.as_str(),
+                bindings.keyboard_p2.up.as_str(),
+                bindings.keyboard_p2.down.as_str(),
+                bindings.keyboard_p2.left.as_str(),
+                bindings.keyboard_p2.right.as_str(),
+                bindings.keyboard_p2.a.as_str(),
+                bindings.keyboard_p2.b.as_str(),
+                bindings.keyboard_p2.start.as_str(),
+                bindings.keyboard_p2.select.as_str(),
+                bindings.keyboard_p2.turbo_a.as_str(),
+                bindings.keyboard_p2.turbo_b.as_str(),
+            ]
+            .iter()
+            .any(|name| minifb_key_from_binding_name(name) == Some(key));
+            assert_eq!(compiled.is_key_bound_any(key), expected);
+        }
+
+        let is_down = |k: MinifbKey| matches!(k, MinifbKey::L | MinifbKey::R | MinifbKey::Left);
+        for turbo in [false, true] {
+            assert_eq!(
+                compiled.keyboard_pair(is_down, turbo),
+                keyboard_pair_from_minifb_keys(&bindings, is_down, turbo)
+            );
+        }
+
+        let arrows = DirectionalInput {
+            up: true,
+            down: true,
+            left: true,
+            right: false,
+        };
+        let mut pair_ref = keyboard_pair_from_minifb_keys(&bindings, is_down, false);
+        let mut pair_fast = pair_ref;
+        let mut p2_ref = false;
+        let mut p2_fast = false;
+        apply_single_player_arrow_fallback(&mut pair_ref, &bindings, arrows, &mut p2_ref, false);
+        compiled.apply_arrow_fallback(&mut pair_fast, arrows, &mut p2_fast, false);
+        assert_eq!(pair_fast, pair_ref);
+        assert_eq!(p2_fast, p2_ref);
+
+        let is_btn = |b: GilrsButton| {
+            matches!(
+                b,
+                GilrsButton::LeftTrigger | GilrsButton::RightTrigger | GilrsButton::DPadLeft
+            )
+        };
+        let mut s_ref = AnalogStickState::default();
+        let mut s_fast = AnalogStickState::default();
+        let ref_poll = controller_state_from_gilrs_poll(
+            &bindings.controller_p1,
+            is_btn,
+            0.0,
+            0.0,
+            &mut s_ref,
+            true,
+        );
+        let fast_poll = compiled.poll_controller(false, is_btn, 0.0, 0.0, &mut s_fast, true);
+        assert_eq!(fast_poll, ref_poll);
+        assert_eq!(s_fast, s_ref);
     }
 }
