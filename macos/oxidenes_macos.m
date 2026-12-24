@@ -54,6 +54,7 @@ static size_t g_path_count = 0;
 static bool g_initialized = false;
 static id g_activity_token = nil;
 static id g_menu_target = nil;
+static int g_pending_native_events = 0;
 
 static void push_menu_action(int action) {
     if (action <= 0) {
@@ -64,6 +65,7 @@ static void push_menu_action(int action) {
         g_action_queue[g_action_tail] = action;
         g_action_tail = (g_action_tail + 1) % OXIDE_QUEUE_CAP;
         g_action_count += 1;
+        __atomic_fetch_add(&g_pending_native_events, 1, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&g_queue_mutex);
 }
@@ -81,6 +83,7 @@ static void push_open_path(const char *utf8_path) {
         g_path_queue[g_path_tail] = copy;
         g_path_tail = (g_path_tail + 1) % OXIDE_QUEUE_CAP;
         g_path_count += 1;
+        __atomic_fetch_add(&g_pending_native_events, 1, __ATOMIC_RELEASE);
     } else {
         free(copy);
     }
@@ -256,6 +259,10 @@ void oxidenes_macos_init_after_window(const char *version_utf8) {
                 beginActivityWithOptions:opts
                                   reason:@"OxideNES 60Hz Emulation"] retain];
         }
+
+        // Disable Press-and-Hold accent popup XPC stalls while holding gameplay keys.
+        [[NSUserDefaults standardUserDefaults]
+            registerDefaults:@{ @"ApplePressAndHoldEnabled" : @NO }];
 
         NSString *iconPath = [[NSBundle mainBundle] pathForResource:@"OxideNES" ofType:@"icns"];
         if (!iconPath || ![[NSFileManager defaultManager] fileExistsAtPath:iconPath]) {
@@ -457,6 +464,10 @@ void oxidenes_macos_attach_window_drop(void *ns_window_ptr) {
     }
 }
 
+bool oxidenes_macos_has_pending_events(void) {
+    return __atomic_load_n(&g_pending_native_events, __ATOMIC_ACQUIRE) > 0;
+}
+
 int oxidenes_macos_pop_menu_action(void) {
     int action = 0;
     pthread_mutex_lock(&g_queue_mutex);
@@ -464,6 +475,7 @@ int oxidenes_macos_pop_menu_action(void) {
         action = g_action_queue[g_action_head];
         g_action_head = (g_action_head + 1) % OXIDE_QUEUE_CAP;
         g_action_count -= 1;
+        __atomic_fetch_sub(&g_pending_native_events, 1, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&g_queue_mutex);
     return action;
@@ -480,6 +492,7 @@ bool oxidenes_macos_pop_open_path(char *buf, size_t cap) {
         g_path_queue[g_path_head] = NULL;
         g_path_head = (g_path_head + 1) % OXIDE_QUEUE_CAP;
         g_path_count -= 1;
+        __atomic_fetch_sub(&g_pending_native_events, 1, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&g_queue_mutex);
     if (!queued) {
@@ -650,12 +663,80 @@ static MTKView *find_mtk_view(NSWindow *win) {
     return nil;
 }
 
+static bool g_key_swizzled = false;
+static uint64_t g_keydown_bits[4] = { 0, 0, 0, 0 };
+static void (*g_orig_key_down)(id, SEL, NSEvent *) = NULL;
+static void (*g_orig_key_up)(id, SEL, NSEvent *) = NULL;
+static void (*g_orig_resign_key_window)(id, SEL) = NULL;
+
+static void oxidenes_fast_key_down(id self, SEL _cmd, NSEvent *event) {
+    if (event) {
+        unsigned short kc = [event keyCode];
+        if (kc < 256) {
+            uint64_t mask = 1ULL << (kc & 63);
+            if ([event isARepeat] && (g_keydown_bits[kc >> 6] & mask) != 0) {
+                return;
+            }
+            g_keydown_bits[kc >> 6] |= mask;
+        }
+    }
+    if (g_orig_key_down) {
+        g_orig_key_down(self, _cmd, event);
+    }
+}
+
+static void oxidenes_fast_key_up(id self, SEL _cmd, NSEvent *event) {
+    if (event) {
+        unsigned short kc = [event keyCode];
+        if (kc < 256) {
+            g_keydown_bits[kc >> 6] &= ~(1ULL << (kc & 63));
+        }
+    }
+    if (g_orig_key_up) {
+        g_orig_key_up(self, _cmd, event);
+    }
+}
+
+static void oxidenes_fast_resign_key_window(id self, SEL _cmd) {
+    memset(g_keydown_bits, 0, sizeof(g_keydown_bits));
+    if (g_orig_resign_key_window) {
+        g_orig_resign_key_window(self, _cmd);
+    }
+}
+
+static void install_fast_key_handlers(NSWindow *win) {
+    if (g_key_swizzled || !win) {
+        return;
+    }
+    Class cls = [win class];
+    if (!cls) {
+        return;
+    }
+    g_key_swizzled = true;
+
+    SEL keyDownSel = @selector(keyDown:);
+    g_orig_key_down =
+        (void (*)(id, SEL, NSEvent *))class_getMethodImplementation(cls, keyDownSel);
+    class_replaceMethod(cls, keyDownSel, (IMP)oxidenes_fast_key_down, "v@:@");
+
+    SEL keyUpSel = @selector(keyUp:);
+    g_orig_key_up =
+        (void (*)(id, SEL, NSEvent *))class_getMethodImplementation(cls, keyUpSel);
+    class_replaceMethod(cls, keyUpSel, (IMP)oxidenes_fast_key_up, "v@:@");
+
+    SEL resignSel = @selector(resignKeyWindow);
+    g_orig_resign_key_window = (void (*)(id, SEL))class_getMethodImplementation(cls, resignSel);
+    class_replaceMethod(cls, resignSel, (IMP)oxidenes_fast_resign_key_window, "v@:");
+}
+
 void oxidenes_macos_configure_window_presenter(void *ns_window_ptr) {
     if (!ns_window_ptr) {
         return;
     }
     @autoreleasepool {
-        MTKView *mtk = find_mtk_view((NSWindow *)ns_window_ptr);
+        NSWindow *win = (NSWindow *)ns_window_ptr;
+        install_fast_key_handlers(win);
+        MTKView *mtk = find_mtk_view(win);
         if (!mtk) {
             return;
         }
@@ -686,6 +767,15 @@ void oxidenes_macos_present_window_frame(void *ns_window_ptr) {
         }
         MTKView *mtk = find_mtk_view(win);
         if (mtk) {
+            // Clear minifb's redundant dirty mark on the non-Metal wrapper view.
+            NSView *content = [win contentView];
+            if (content && content != mtk) {
+                [content setNeedsDisplay:NO];
+                NSView *superView = [content superview];
+                if (superView && superView != mtk) {
+                    [superView setNeedsDisplay:NO];
+                }
+            }
             [mtk draw];
         }
     }

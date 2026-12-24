@@ -260,13 +260,15 @@ pub fn blend_bilinear_rgb(
     let rb_bot = ((rb01 * inv_fx + rb11 * frac_x) >> 8) & 0x00FF00FF;
     let rb = ((rb_top * inv_fy + rb_bot * frac_y) >> 8) & 0x00FF00FF;
 
-    let g00 = (p00 >> 8) & 0xFF;
-    let g10 = (p10 >> 8) & 0xFF;
-    let g01 = (p01 >> 8) & 0xFF;
-    let g11 = (p11 >> 8) & 0xFF;
-    let g_top = g00 * inv_fx + g10 * frac_x;
-    let g_bot = g01 * inv_fx + g11 * frac_x;
-    let g = ((g_top * inv_fy + g_bot * frac_y) >> 16) & 0xFF;
+    let fx_i = frac_x as i32;
+    let fy_i = frac_y as i32;
+    let g00 = ((p00 >> 8) & 0xFF) as i32;
+    let g10 = ((p10 >> 8) & 0xFF) as i32;
+    let g01 = ((p01 >> 8) & 0xFF) as i32;
+    let g11 = ((p11 >> 8) & 0xFF) as i32;
+    let g_top = (g00 << 8) + (g10 - g00) * fx_i;
+    let g_bot = (g01 << 8) + (g11 - g01) * fx_i;
+    let g = (((g_top << 8) + (g_bot - g_top) * fy_i) >> 16) as u32;
 
     ((rb >> 16) & 0xFF, g, rb & 0xFF)
 }
@@ -409,9 +411,30 @@ impl PackedCrtCoord {
     };
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BakedSignalCoord {
+    pub off512: u32,
+    pub hfx: u8,
+    pub fy_s: u8,
+    pub scan_y: u8,
+    pub fx256: u8,
+}
+
+impl BakedSignalCoord {
+    pub const INVALID: Self = Self {
+        off512: u32::MAX,
+        hfx: 0,
+        fy_s: 0,
+        scan_y: 0,
+        fx256: 0,
+    };
+}
+
 #[derive(Clone)]
 pub struct PackedDistortionTable {
     pub coords: Vec<PackedCrtCoord>,
+    pub baked_signal: Vec<BakedSignalCoord>,
     pub row_spans: Vec<(u16, u16)>,
     pub has_interior_gaps: bool,
     pub is_flat: bool,
@@ -423,6 +446,7 @@ impl PackedDistortionTable {
         if distortion_table.len() < total {
             return Self {
                 coords: vec![PackedCrtCoord::INVALID; total],
+                baked_signal: vec![BakedSignalCoord::INVALID; total],
                 row_spans: vec![(0, 0); SCREEN_H],
                 has_interior_gaps: false,
                 is_flat: false,
@@ -430,6 +454,7 @@ impl PackedDistortionTable {
         }
 
         let mut coords = Vec::with_capacity(total);
+        let mut baked_signal = Vec::with_capacity(total);
         let mut row_spans = Vec::with_capacity(SCREEN_H);
         let mut has_interior_gaps = false;
         let mut looks_flat_exact = true;
@@ -445,6 +470,7 @@ impl PackedDistortionTable {
                 if src_xf == 0xFFFFFFFF {
                     looks_flat_exact = false;
                     coords.push(PackedCrtCoord::INVALID);
+                    baked_signal.push(BakedSignalCoord::INVALID);
                 } else {
                     if looks_flat_exact && (src_xf != first_row[dst_x].0 || src_yf != expected_y) {
                         looks_flat_exact = false;
@@ -465,10 +491,18 @@ impl PackedDistortionTable {
                     } else {
                         (src_yf & 0xFF) as u8
                     };
+                    let src_offset = (src_y0 * 256 + src_x0) as u16;
                     coords.push(PackedCrtCoord {
-                        src_offset: (src_y0 * 256 + src_x0) as u16,
+                        src_offset,
                         frac_x,
                         frac_y,
+                    });
+                    baked_signal.push(BakedSignalCoord {
+                        off512: ((src_offset as u32) << 1) | ((frac_x >> 7) as u32),
+                        hfx: ((frac_x as u32) << 1) as u8,
+                        fy_s: SCURVE_U8[frac_y as usize],
+                        scan_y: frac_y >> 2,
+                        fx256: frac_x,
                     });
                 }
             }
@@ -488,6 +522,7 @@ impl PackedDistortionTable {
 
         Self {
             coords,
+            baked_signal,
             row_spans,
             has_interior_gaps,
             is_flat: !has_interior_gaps && looks_flat_exact,
@@ -588,45 +623,109 @@ fn blend_flat_rows_rgb(
 
 // ── Phosphor bloom ───────────────────────────────────────────────────────────
 
+#[inline(always)]
+fn can_birth_carry(px: u32, bleed_le_8: bool) -> bool {
+    if bleed_le_8 {
+        // bleed <= 8 requires excess >= 33 (r + g + b >= 642 -> all 3 channels >= 132 >= 128).
+        (px & 0x0080_8080) == 0x0080_8080
+    } else {
+        // bleed in 9..=15 requires excess >= 18 (r + g + b >= 597 -> all >= 87 >= 64 and >=2 >= 128).
+        if (((px >> 1) | px) & 0x0040_4040) != 0x0040_4040 {
+            return false;
+        }
+        let m = px & 0x0080_8080;
+        (m & m.wrapping_sub(1)) != 0
+    }
+}
+
+#[cfg(test)]
+fn apply_phosphor_bloom_scalar(
+    buffer: &mut [u32],
+    width: usize,
+    height: usize,
+    bloom_strength: u32,
+) {
+    apply_phosphor_bloom_body(buffer, width, height, bloom_strength);
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn apply_phosphor_bloom_scalar(
+    buffer: &mut [u32],
+    width: usize,
+    height: usize,
+    bloom_strength: u32,
+) {
+    apply_phosphor_bloom_body(buffer, width, height, bloom_strength);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi2")]
+unsafe fn apply_phosphor_bloom_avx2(
+    buffer: &mut [u32],
+    width: usize,
+    height: usize,
+    bloom_strength: u32,
+) {
+    apply_phosphor_bloom_body(buffer, width, height, bloom_strength);
+}
+
 #[inline]
 pub fn apply_phosphor_bloom(buffer: &mut [u32], width: usize, height: usize, bloom_strength: u32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("bmi2")
+        {
+            unsafe {
+                apply_phosphor_bloom_avx2(buffer, width, height, bloom_strength);
+            }
+            return;
+        }
+    }
+    apply_phosphor_bloom_scalar(buffer, width, height, bloom_strength);
+}
+
+#[inline(always)]
+fn apply_phosphor_bloom_body(buffer: &mut [u32], width: usize, height: usize, bloom_strength: u32) {
     if bloom_strength == 0 || width == 0 || height == 0 {
         return;
     }
 
     let threshold: u32 = 180;
     let bleed = (bloom_strength * 16 / 100).min(15);
-    if bleed == 0 {
+    // Max possible numerator is 255 * (254 - 180) * 3 = 56,610 < 65,536, so carry is always 0.
+    if bleed <= 3 {
         return;
     }
+    let bleed_le_8 = bleed <= 8;
 
     for y in 0..height {
         let row_start = y * width;
         let row = &mut buffer[row_start..row_start + width];
 
-        // A pixel can only trigger brightness > 180 (r + g + b >= 546) if at least
-        // two channels have bit 0x80 set. Skip the entire row when none exist.
-        let mut bright_mask = 0u32;
-        for &px in row.iter() {
-            let m = px & 0x0080_8080;
-            bright_mask |= m & m.wrapping_sub(1);
-        }
-        if bright_mask == 0 {
+        // Bound both passes to [x_first..x_last] plus exact carry decay tails
+        // (max carry is 4, dying in <=3 forward / <=2 reverse steps).
+        let Some(x_first) = row.iter().position(|&px| can_birth_carry(px, bleed_le_8)) else {
             continue;
-        }
+        };
+        let x_last = x_first
+            + row[x_first..]
+                .iter()
+                .rposition(|&px| can_birth_carry(px, bleed_le_8))
+                .unwrap_or(0);
+        let fwd_end = (x_last + 8).min(width);
+        let rev_start = x_first.saturating_sub(4);
 
         let mut carry_r: u32 = 0;
         let mut carry_g: u32 = 0;
         let mut carry_b: u32 = 0;
 
-        for x in 0..width {
+        for x in x_first..fwd_end {
             let pixel = unsafe { *row.get_unchecked(x) };
             let carry_any = carry_r | carry_g | carry_b;
-            if carry_any == 0 {
-                let m = pixel & 0x0080_8080;
-                if (m & m.wrapping_sub(1)) == 0 {
-                    continue;
-                }
+            if carry_any == 0 && !can_birth_carry(pixel, bleed_le_8) {
+                continue;
             }
 
             let r = (pixel >> 16) & 0xFF;
@@ -658,14 +757,11 @@ pub fn apply_phosphor_bloom(buffer: &mut [u32], width: usize, height: usize, blo
         carry_g = 0;
         carry_b = 0;
 
-        for x in (0..width).rev() {
+        for x in (rev_start..=x_last).rev() {
             let pixel = unsafe { *row.get_unchecked(x) };
             let carry_any = carry_r | carry_g | carry_b;
-            if carry_any == 0 {
-                let m = pixel & 0x0080_8080;
-                if (m & m.wrapping_sub(1)) == 0 {
-                    continue;
-                }
+            if carry_any == 0 && !can_birth_carry(pixel, bleed_le_8) {
+                continue;
             }
 
             let r = (pixel >> 16) & 0xFF;
@@ -1858,13 +1954,34 @@ fn rf_snow_sample(x: u32, y: u32, frame_phase: u32, amp: i32) -> i32 {
 
 /// Exact Q10 YIQ-to-RGB reconstruction with bit-shifts (zero integer divisions).
 #[inline(always)]
-fn yiq_to_packed_rgb(y: i32, i: i32, q: i32) -> u32 {
+fn yiq_to_packed_rgb_sat<const APPLY_SAT: bool>(y: i32, i: i32, q: i32, sat_q8: i32) -> u32 {
     let i_c = i.clamp(-225_000, 225_000);
     let q_c = q.clamp(-225_000, 225_000);
-    let r = ((y + ((979 * i_c + 636 * q_c) >> 10) + 512) >> 10).clamp(0, 255) as u32;
-    let g = ((y + ((-279 * i_c - 663 * q_c) >> 10) + 512) >> 10).clamp(0, 255) as u32;
-    let b = ((y + ((-1133 * i_c + 1744 * q_c) >> 10) + 512) >> 10).clamp(0, 255) as u32;
-    (r << 16) | (g << 8) | b
+    let mut r = ((y + ((979 * i_c + 636 * q_c) >> 10) + 512) >> 10).clamp(0, 255);
+    let mut g = ((y + ((-279 * i_c - 663 * q_c) >> 10) + 512) >> 10).clamp(0, 255);
+    let mut b = ((y + ((-1133 * i_c + 1744 * q_c) >> 10) + 512) >> 10).clamp(0, 255);
+    if APPLY_SAT {
+        let li = (r * 77 + g * 150 + b * 29) >> 8;
+        r = (li + (((r - li) * sat_q8) >> 8)).clamp(0, 255);
+        g = (li + (((g - li) * sat_q8) >> 8)).clamp(0, 255);
+        b = (li + (((b - li) * sat_q8) >> 8)).clamp(0, 255);
+    }
+    ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+}
+
+#[inline(always)]
+fn apply_sat_packed<const APPLY_SAT: bool>(px: u32, sat_q8: i32) -> u32 {
+    if !APPLY_SAT {
+        return px;
+    }
+    let r = ((px >> 16) & 0xFF) as i32;
+    let g = ((px >> 8) & 0xFF) as i32;
+    let b = (px & 0xFF) as i32;
+    let li = (r * 77 + g * 150 + b * 29) >> 8;
+    let nr = (li + (((r - li) * sat_q8) >> 8)).clamp(0, 255) as u32;
+    let ng = (li + (((g - li) * sat_q8) >> 8)).clamp(0, 255) as u32;
+    let nb = (li + (((b - li) * sat_q8) >> 8)).clamp(0, 255) as u32;
+    (nr << 16) | (ng << 8) | nb
 }
 
 /// Exact Q10 RGB-to-YIQ transform (306 + 601 + 117 = 1024 for exact grayscale unity).
@@ -1886,35 +2003,36 @@ fn box_filter_2pass_512<const RADIUS: usize, const GAIN_Q8: i32>(
     out: &mut [i32; ANALOG_W],
 ) {
     debug_assert!(RADIUS <= 8);
-    let mut pad = [0i32; ANALOG_W + 32];
-    pad[..16].fill(src[0]);
-    pad[16..16 + ANALOG_W].copy_from_slice(src);
-    pad[16 + ANALOG_W..].fill(src[ANALOG_W - 1]);
-
     let w = 2 * RADIUS + 1;
-    let lo = 16 - RADIUS;
-    let hi = 16 + ANALOG_W + RADIUS;
-    let mut tmp = [0i32; ANALOG_W + 32];
+    let tmp_len = ANALOG_W + 2 * RADIUS;
+    let mut tmp = [0i32; ANALOG_W + 16];
+    let s0 = src[0];
+    let s_last = src[ANALOG_W - 1];
 
-    let mut sum: i32 = 0;
-    for &v in &pad[lo - RADIUS..=lo + RADIUS] {
-        sum += v;
+    let mut sum: i32 = s0 * w as i32;
+    tmp[0] = sum;
+    for t in 1..=2 * RADIUS {
+        sum += src[t] - s0;
+        tmp[t] = sum;
     }
-    tmp[lo] = sum;
-    for idx in (lo + 1)..hi {
-        sum += pad[idx + RADIUS] - pad[idx - RADIUS - 1];
-        tmp[idx] = sum;
+    for t in (2 * RADIUS + 1)..ANALOG_W {
+        sum += src[t] - src[t - w];
+        tmp[t] = sum;
+    }
+    for t in ANALOG_W..tmp_len {
+        sum += s_last - src[t - w];
+        tmp[t] = sum;
     }
 
     let w2 = (w * w) as i64;
     let mul_shift_q20 = (GAIN_Q8 as i64 * ((1i64 << 20) / w2) + 128) >> 8;
     let mut sum2: i32 = 0;
-    for &v in &tmp[16 - RADIUS..=16 + RADIUS] {
+    for &v in &tmp[..w] {
         sum2 += v;
     }
     out[0] = ((sum2 as i64 * mul_shift_q20) >> 20) as i32;
     for hx in 1..ANALOG_W {
-        sum2 += tmp[16 + hx + RADIUS] - tmp[16 + hx - RADIUS - 1];
+        sum2 += tmp[hx + 2 * RADIUS] - tmp[hx - 1];
         out[hx] = ((sum2 as i64 * mul_shift_q20) >> 20) as i32;
     }
 }
@@ -1947,15 +2065,16 @@ fn modulate_ntsc_row(
     if mode == CrtSignalMode::RfChannel3 {
         let snow_amp = if is_menu { 1_640 } else { 5_320 };
         let ghost_mul: i32 = if is_menu { 28 } else { 57 };
-        let mut raw_copy = [0i32; ANALOG_W];
-        raw_copy.copy_from_slice(comp_out);
-        for x in 0..256usize {
+        let c0 = comp_out[0];
+        for x in (0..256usize).rev() {
             let hx = x << 1;
             let snow = rf_snow_sample(x as u32, row_y as u32, frame_phase, snow_amp);
-            let g0 = ((raw_copy[hx.saturating_sub(6)] - 65_536) * ghost_mul) >> 10;
-            let g1 = ((raw_copy[(hx + 1).saturating_sub(6)] - 65_536) * ghost_mul) >> 10;
-            comp_out[hx] = raw_copy[hx] + g0 + snow + 4_100;
-            comp_out[hx + 1] = raw_copy[hx + 1] + g1 + (snow >> 1) + 4_100;
+            let src0 = if hx >= 6 { comp_out[hx - 6] } else { c0 };
+            let src1 = if hx + 1 >= 6 { comp_out[hx - 5] } else { c0 };
+            let g0 = ((src0 - 65_536) * ghost_mul) >> 10;
+            let g1 = ((src1 - 65_536) * ghost_mul) >> 10;
+            comp_out[hx + 1] = comp_out[hx + 1] + g1 + (snow >> 1) + 4_100;
+            comp_out[hx] = comp_out[hx] + g0 + snow + 4_100;
         }
     }
 }
@@ -2006,6 +2125,240 @@ pub fn synthesize_analog_ntsc_512x240(
     frame_phase: u32,
     is_menu: bool,
 ) {
+    synthesize_analog_ntsc_512x240_with_sat::<false>(
+        input,
+        padded_512,
+        mode,
+        frame_phase,
+        is_menu,
+        256,
+    );
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn synthesize_composite_or_rf_512<const IS_RF: bool, const IS_MENU: bool, const APPLY_SAT: bool>(
+    input: &[u32],
+    padded_512: &mut [u32],
+    mode: CrtSignalMode,
+    frame_phase: u32,
+    sat_q8: i32,
+) {
+    let mut comp_rows = [[0i32; ANALOG_W]; 3];
+    let mut y_in_rows = [[0i32; ANALOG_W]; 3];
+    let mut y_notch = [0i32; ANALOG_W];
+    let mut y_sep = [0i32; ANALOG_W];
+    let mut y_peaked = [0i32; ANALOG_W];
+    let mut i_demod = [0i32; ANALOG_W];
+    let mut q_demod = [0i32; ANALOG_W];
+    let mut i_filt = [0i32; ANALOG_W];
+    let mut q_filt = [0i32; ANALOG_W];
+    let mut i_lp = [0i32; ANALOG_W];
+    let mut q_lp = [0i32; ANALOG_W];
+
+    let mut ri_prev = 0usize;
+    let mut ri_curr = 1usize;
+    let mut ri_next = 2usize;
+
+    modulate_ntsc_row(
+        input,
+        0,
+        mode,
+        frame_phase,
+        IS_MENU,
+        &mut y_in_rows[ri_curr],
+        &mut comp_rows[ri_curr],
+    );
+    modulate_ntsc_row(
+        input,
+        1,
+        mode,
+        frame_phase,
+        IS_MENU,
+        &mut y_in_rows[ri_next],
+        &mut comp_rows[ri_next],
+    );
+
+    let peak_mul: i32 = if IS_MENU {
+        43
+    } else if IS_RF {
+        85
+    } else {
+        102
+    };
+
+    for row_y in 0..240usize {
+        let phase_idx = (row_y * 2 + (frame_phase as usize) * 2) % 3;
+        let cos2_row = &COS2_PHASE[phase_idx];
+        let sin2_row = &SIN2_PHASE[phase_idx];
+        let prev_c = &comp_rows[ri_prev];
+        let curr_c = &comp_rows[ri_curr];
+        let next_c = &comp_rows[ri_next];
+        let y_prev = &y_in_rows[ri_prev];
+        let y_curr = &y_in_rows[ri_curr];
+        let y_next = &y_in_rows[ri_next];
+
+        let use_comb = !IS_RF && row_y > 0 && row_y < 239;
+
+        // 1. Cycle-canceling 3-sample notch + optional 3-line phase-aligned comb (Composite)
+        y_notch[0] = (curr_c[0] + curr_c[0] + curr_c[1]) / 3;
+        for hx in 1..(ANALOG_W - 1) {
+            let yn = (curr_c[hx - 1] + curr_c[hx] + curr_c[hx + 1]) / 3;
+            y_notch[hx] = yn;
+        }
+        y_notch[ANALOG_W - 1] =
+            (curr_c[ANALOG_W - 2] + curr_c[ANALOG_W - 1] + curr_c[ANALOG_W - 1]) / 3;
+
+        if use_comb {
+            for hx in 0..ANALOG_W {
+                let yn = y_notch[hx];
+                let dp = (y_prev[hx] - y_curr[hx]).abs();
+                let dn = (y_next[hx] - y_curr[hx]).abs();
+                let mut yd = if dp < 22_528 && dn < 22_528 {
+                    let y_comb3 = (prev_c[hx] + curr_c[hx] + next_c[hx]) / 3;
+                    (yn * 184 + y_comb3 * 72) >> 8
+                } else {
+                    yn
+                };
+                if IS_MENU {
+                    yd = (yd * 90 + y_curr[hx] * 166) >> 8;
+                }
+                y_sep[hx] = yd;
+            }
+        } else if IS_MENU {
+            for hx in 0..ANALOG_W {
+                y_sep[hx] = (y_notch[hx] * 90 + y_curr[hx] * 166) >> 8;
+            }
+        } else {
+            y_sep.copy_from_slice(&y_notch);
+        }
+
+        // 2. Mild RF tuner bandwidth rolloff + consumer jungle-IC horizontal sharpness peaking
+        for hx in 0..2usize {
+            let y_base = if IS_RF {
+                (y_sep[hx.saturating_sub(2)]
+                    + 2 * y_sep[hx.saturating_sub(1)]
+                    + 2 * y_sep[hx]
+                    + 2 * y_sep[hx + 1]
+                    + y_sep[hx + 2])
+                    >> 3
+            } else {
+                y_sep[hx]
+            };
+            let yl2 = y_sep[hx.saturating_sub(2)];
+            let yr2 = y_sep[hx + 2];
+            let peaking = ((2 * y_sep[hx] - yl2 - yr2) * peak_mul) >> 10;
+            y_peaked[hx] = (y_base + peaking).clamp(0, 276_480);
+        }
+        for hx in 2..(ANALOG_W - 2) {
+            let y0 = y_sep[hx];
+            let yl2 = y_sep[hx - 2];
+            let yr2 = y_sep[hx + 2];
+            let y_base = if IS_RF {
+                (yl2 + 2 * y_sep[hx - 1] + 2 * y0 + 2 * y_sep[hx + 1] + yr2) >> 3
+            } else {
+                y0
+            };
+            let peaking = ((2 * y0 - yl2 - yr2) * peak_mul) >> 10;
+            y_peaked[hx] = (y_base + peaking).clamp(0, 276_480);
+        }
+        for hx in (ANALOG_W - 2)..ANALOG_W {
+            let y_base = if IS_RF {
+                (y_sep[hx - 2]
+                    + 2 * y_sep[hx - 1]
+                    + 2 * y_sep[hx]
+                    + 2 * y_sep[(hx + 1).min(ANALOG_W - 1)]
+                    + y_sep[(hx + 2).min(ANALOG_W - 1)])
+                    >> 3
+            } else {
+                y_sep[hx]
+            };
+            let yl2 = y_sep[hx - 2];
+            let yr2 = y_sep[(hx + 2).min(ANALOG_W - 1)];
+            let peaking = ((2 * y_sep[hx] - yl2 - yr2) * peak_mul) >> 10;
+            y_peaked[hx] = (y_base + peaking).clamp(0, 276_480);
+        }
+
+        // 3. Quadrature chroma demodulation from notch residual (zero `% 3`)
+        for hx in 0..ANALOG_W {
+            let mut res = curr_c[hx] - y_notch[hx];
+            if IS_MENU {
+                res = (res * 102) >> 8;
+            }
+            i_demod[hx] = (res * cos2_row[hx]) >> 10;
+            q_demod[hx] = (res * sin2_row[hx]) >> 10;
+        }
+
+        // 3-sample cycle-canceling carrier trap (exact unity gain on flat colors)
+        i_filt[0] = (i_demod[0] + i_demod[0] + i_demod[1]) / 3;
+        q_filt[0] = (q_demod[0] + q_demod[0] + q_demod[1]) / 3;
+        for hx in 1..(ANALOG_W - 1) {
+            i_filt[hx] = (i_demod[hx - 1] + i_demod[hx] + i_demod[hx + 1]) / 3;
+            q_filt[hx] = (q_demod[hx - 1] + q_demod[hx] + q_demod[hx + 1]) / 3;
+        }
+        i_filt[ANALOG_W - 1] =
+            (i_demod[ANALOG_W - 2] + i_demod[ANALOG_W - 1] + i_demod[ANALOG_W - 1]) / 3;
+        q_filt[ANALOG_W - 1] =
+            (q_demod[ANALOG_W - 2] + q_demod[ANALOG_W - 1] + q_demod[ANALOG_W - 1]) / 3;
+
+        // 4. Asymmetric I/Q chroma low-pass bleed + Q10 YIQ -> RGB reconstruction
+        let out_base = row_y * ANALOG_W;
+        if IS_RF {
+            box_filter_2pass_512::<2, 269>(&i_filt, &mut i_lp);
+            box_filter_2pass_512::<4, 269>(&q_filt, &mut q_lp);
+            for hx in 0..ANALOG_W {
+                unsafe {
+                    *padded_512.get_unchecked_mut(out_base + hx) = yiq_to_packed_rgb_sat::<APPLY_SAT>(
+                        y_peaked[hx],
+                        i_lp[hx] + 2_250,
+                        q_lp[hx],
+                        sat_q8,
+                    );
+                }
+            }
+        } else {
+            box_filter_2pass_512::<2, 276>(&i_filt, &mut i_lp);
+            box_filter_2pass_512::<3, 276>(&q_filt, &mut q_lp);
+            for hx in 0..ANALOG_W {
+                unsafe {
+                    *padded_512.get_unchecked_mut(out_base + hx) = yiq_to_packed_rgb_sat::<APPLY_SAT>(
+                        y_peaked[hx],
+                        i_lp[hx],
+                        q_lp[hx],
+                        sat_q8,
+                    );
+                }
+            }
+        }
+
+        // Rotate 3-row ring indices instead of copying 512-element arrays.
+        let old_prev = ri_prev;
+        ri_prev = ri_curr;
+        ri_curr = ri_next;
+        ri_next = old_prev;
+        if row_y + 2 < 240 {
+            modulate_ntsc_row(
+                input,
+                row_y + 2,
+                mode,
+                frame_phase,
+                IS_MENU,
+                &mut y_in_rows[ri_next],
+                &mut comp_rows[ri_next],
+            );
+        }
+    }
+}
+
+#[inline(always)]
+fn synthesize_analog_ntsc_512x240_with_sat<const APPLY_SAT: bool>(
+    input: &[u32],
+    padded_512: &mut Vec<u32>,
+    mode: CrtSignalMode,
+    frame_phase: u32,
+    is_menu: bool,
+    sat_q8: i32,
+) {
     if input.len() < 256 * 240 || mode == CrtSignalMode::RgbPvm {
         return;
     }
@@ -2046,7 +2399,7 @@ pub fn synthesize_analog_ntsc_512x240(
                 };
                 unsafe {
                     *padded_512.get_unchecked_mut(out_base + hx) =
-                        yiq_to_packed_rgb(y_f, i_lp[hx], q_lp[hx]);
+                        yiq_to_packed_rgb_sat::<APPLY_SAT>(y_f, i_lp[hx], q_lp[hx], sat_q8);
                 }
             }
         }
@@ -2088,17 +2441,19 @@ pub fn synthesize_analog_ntsc_512x240(
                 };
                 // Coin-op high-voltage RGB drive: vivid primary punch (+14%) and subtle warm red highlight lift.
                 let luma = (rf * 77 + gf * 150 + bf * 29) >> 8;
-                let sat_q8 = 292i32;
-                let mut r_out = luma + (((rf - luma) * sat_q8) >> 8);
-                let g_out = luma + (((gf - luma) * sat_q8) >> 8);
-                let b_out = luma + (((bf - luma) * sat_q8) >> 8);
+                let arcade_sat_q8 = 292i32;
+                let mut r_out = luma + (((rf - luma) * arcade_sat_q8) >> 8);
+                let g_out = luma + (((gf - luma) * arcade_sat_q8) >> 8);
+                let b_out = luma + (((bf - luma) * arcade_sat_q8) >> 8);
                 r_out += (r_out * 8) >> 8;
+                let px = pack_rgb_unchecked(
+                    r_out.clamp(0, 255) as u32,
+                    g_out.clamp(0, 255) as u32,
+                    b_out.clamp(0, 255) as u32,
+                );
                 unsafe {
-                    *padded_512.get_unchecked_mut(out_base + hx) = pack_rgb_unchecked(
-                        r_out.clamp(0, 255) as u32,
-                        g_out.clamp(0, 255) as u32,
-                        b_out.clamp(0, 255) as u32,
-                    );
+                    *padded_512.get_unchecked_mut(out_base + hx) =
+                        apply_sat_packed::<APPLY_SAT>(px, sat_q8);
                 }
             }
         }
@@ -2141,9 +2496,25 @@ pub fn synthesize_analog_ntsc_512x240(
             } else {
                 (&y_buf, &i_buf, &q_buf)
             };
-            for hx in 0..ANALOG_W {
+            for hx in 0..2 {
                 y_lp[hx] = (y_src[hx.saturating_sub(2)]
                     + 2 * y_src[hx.saturating_sub(1)]
+                    + 2 * y_src[hx]
+                    + 2 * y_src[hx + 1]
+                    + y_src[hx + 2])
+                    >> 3;
+            }
+            for hx in 2..(ANALOG_W - 2) {
+                y_lp[hx] = (y_src[hx - 2]
+                    + 2 * y_src[hx - 1]
+                    + 2 * y_src[hx]
+                    + 2 * y_src[hx + 1]
+                    + y_src[hx + 2])
+                    >> 3;
+            }
+            for hx in (ANALOG_W - 2)..ANALOG_W {
+                y_lp[hx] = (y_src[hx - 2]
+                    + 2 * y_src[hx - 1]
                     + 2 * y_src[hx]
                     + 2 * y_src[(hx + 1).min(ANALOG_W - 1)]
                     + y_src[(hx + 2).min(ANALOG_W - 1)])
@@ -2162,7 +2533,7 @@ pub fn synthesize_analog_ntsc_512x240(
                 let chx = hx.saturating_sub(chroma_delay);
                 unsafe {
                     *padded_512.get_unchecked_mut(out_base + hx) =
-                        yiq_to_packed_rgb(y_out, i_lp[chx], q_lp[chx]);
+                        yiq_to_packed_rgb_sat::<APPLY_SAT>(y_out, i_lp[chx], q_lp[chx], sat_q8);
                 }
             }
         }
@@ -2197,7 +2568,8 @@ pub fn synthesize_analog_ntsc_512x240(
                 };
                 let y8 = (y_f >> 10).clamp(0, 255) as usize;
                 unsafe {
-                    *padded_512.get_unchecked_mut(out_base + hx) = lut[y8];
+                    *padded_512.get_unchecked_mut(out_base + hx) =
+                        apply_sat_packed::<APPLY_SAT>(lut[y8], sat_q8);
                 }
             }
         }
@@ -2240,172 +2612,45 @@ pub fn synthesize_analog_ntsc_512x240(
                 let g = (y8 * 251) >> 8;
                 let b = ((y8 * 266) >> 8).min(255);
                 unsafe {
-                    *padded_512.get_unchecked_mut(out_base + hx) = pack_rgb_unchecked(r, g, b);
+                    *padded_512.get_unchecked_mut(out_base + hx) =
+                        apply_sat_packed::<APPLY_SAT>(pack_rgb_unchecked(r, g, b), sat_q8);
                 }
             }
         }
-    } else {
-        // 3-row sliding composite ring enables NES 120-degree 3-line comb separation
-        // in NtscComposite while keeping everything in L1 cache.
-        let mut comp_rows = [[0i32; ANALOG_W]; 3];
-        let mut y_in_row = [0i32; ANALOG_W];
-        let mut y_in_next = [0i32; ANALOG_W];
-        let mut y_notch = [0i32; ANALOG_W];
-        let mut y_sep = [0i32; ANALOG_W];
-        let mut y_peaked = [0i32; ANALOG_W];
-        let mut i_demod = [0i32; ANALOG_W];
-        let mut q_demod = [0i32; ANALOG_W];
-        let mut i_filt = [0i32; ANALOG_W];
-        let mut q_filt = [0i32; ANALOG_W];
-        let mut i_lp = [0i32; ANALOG_W];
-        let mut q_lp = [0i32; ANALOG_W];
-
-        modulate_ntsc_row(
-            input,
-            0,
-            mode,
-            frame_phase,
-            is_menu,
-            &mut y_in_row,
-            &mut comp_rows[1],
-        );
-        comp_rows[0] = comp_rows[1];
-        let mut y_in_prev = y_in_row;
-        modulate_ntsc_row(
-            input,
-            1,
-            mode,
-            frame_phase,
-            is_menu,
-            &mut y_in_next,
-            &mut comp_rows[2],
-        );
-
-        let is_rf = mode == CrtSignalMode::RfChannel3;
-        let peak_mul: i32 = if is_menu {
-            43
-        } else if is_rf {
-            85
+    } else if mode == CrtSignalMode::RfChannel3 {
+        if is_menu {
+            synthesize_composite_or_rf_512::<true, true, APPLY_SAT>(
+                input,
+                padded_512,
+                mode,
+                frame_phase,
+                sat_q8,
+            );
         } else {
-            102
-        };
-
-        for row_y in 0..240usize {
-            let phase_idx = (row_y * 2 + (frame_phase as usize) * 2) % 3;
-            let cos2_row = &COS2_PHASE[phase_idx];
-            let sin2_row = &SIN2_PHASE[phase_idx];
-            let prev_c = &comp_rows[0];
-            let curr_c = &comp_rows[1];
-            let next_c = &comp_rows[2];
-
-            // 1. Cycle-canceling 3-sample notch + optional 3-line phase-aligned comb (Composite)
-            for hx in 0..ANALOG_W {
-                let cm1 = curr_c[hx.saturating_sub(1)];
-                let c0 = curr_c[hx];
-                let cp1 = curr_c[(hx + 1).min(ANALOG_W - 1)];
-                let yn = (cm1 + c0 + cp1) / 3;
-                y_notch[hx] = yn;
-
-                let mut yd = if !is_rf && row_y > 0 && row_y < 239 {
-                    let dp = (y_in_prev[hx] - y_in_row[hx]).abs();
-                    let dn = (y_in_next[hx] - y_in_row[hx]).abs();
-                    if dp < 22_528 && dn < 22_528 {
-                        let y_comb3 = (prev_c[hx] + c0 + next_c[hx]) / 3;
-                        (yn * 184 + y_comb3 * 72) >> 8
-                    } else {
-                        yn
-                    }
-                } else {
-                    yn
-                };
-
-                if is_menu {
-                    yd = (yd * 90 + y_in_row[hx] * 166) >> 8;
-                }
-                y_sep[hx] = yd;
-            }
-
-            // 2. Mild RF tuner bandwidth rolloff + consumer jungle-IC horizontal sharpness peaking
-            for hx in 0..ANALOG_W {
-                let y_base = if is_rf {
-                    (y_sep[hx.saturating_sub(2)]
-                        + 2 * y_sep[hx.saturating_sub(1)]
-                        + 2 * y_sep[hx]
-                        + 2 * y_sep[(hx + 1).min(ANALOG_W - 1)]
-                        + y_sep[(hx + 2).min(ANALOG_W - 1)])
-                        >> 3
-                } else {
-                    y_sep[hx]
-                };
-                let yl2 = y_sep[hx.saturating_sub(2)];
-                let yr2 = y_sep[(hx + 2).min(ANALOG_W - 1)];
-                let peaking = ((2 * y_sep[hx] - yl2 - yr2) * peak_mul) >> 10;
-                y_peaked[hx] = (y_base + peaking).clamp(0, 276_480);
-            }
-
-            // 3. Quadrature chroma demodulation from notch residual (zero `% 3`)
-            for hx in 0..ANALOG_W {
-                let mut res = curr_c[hx] - y_notch[hx];
-                if is_menu {
-                    res = (res * 102) >> 8;
-                }
-                i_demod[hx] = (res * cos2_row[hx]) >> 10;
-                q_demod[hx] = (res * sin2_row[hx]) >> 10;
-            }
-
-            // 3-sample cycle-canceling carrier trap (exact unity gain on flat colors)
-            for hx in 0..ANALOG_W {
-                let hm1 = hx.saturating_sub(1);
-                let hp1 = (hx + 1).min(ANALOG_W - 1);
-                i_filt[hx] = (i_demod[hm1] + i_demod[hx] + i_demod[hp1]) / 3;
-                q_filt[hx] = (q_demod[hm1] + q_demod[hx] + q_demod[hp1]) / 3;
-            }
-
-            // 4. Asymmetric I/Q chroma low-pass bleed + Q10 YIQ -> RGB reconstruction
-            if is_rf {
-                box_filter_2pass_512::<2, 269>(&i_filt, &mut i_lp);
-                box_filter_2pass_512::<4, 269>(&q_filt, &mut q_lp);
-                let out_base = row_y * ANALOG_W;
-                for hx in 0..ANALOG_W {
-                    unsafe {
-                        *padded_512.get_unchecked_mut(out_base + hx) =
-                            yiq_to_packed_rgb(y_peaked[hx], i_lp[hx] + 2_250, q_lp[hx]);
-                    }
-                }
-            } else {
-                box_filter_2pass_512::<2, 276>(&i_filt, &mut i_lp);
-                box_filter_2pass_512::<3, 276>(&q_filt, &mut q_lp);
-                let out_base = row_y * ANALOG_W;
-                for hx in 0..ANALOG_W {
-                    unsafe {
-                        *padded_512.get_unchecked_mut(out_base + hx) =
-                            yiq_to_packed_rgb(y_peaked[hx], i_lp[hx], q_lp[hx]);
-                    }
-                }
-            }
-
-            // Advance 3-row sliding window
-            let (first, rest) = comp_rows.split_at_mut(1);
-            let (second, third) = rest.split_at_mut(1);
-            std::mem::swap(&mut first[0], &mut second[0]);
-            std::mem::swap(&mut second[0], &mut third[0]);
-            std::mem::swap(&mut y_in_prev, &mut y_in_row);
-            std::mem::swap(&mut y_in_row, &mut y_in_next);
-            if row_y + 2 < 240 {
-                modulate_ntsc_row(
-                    input,
-                    row_y + 2,
-                    mode,
-                    frame_phase,
-                    is_menu,
-                    &mut y_in_next,
-                    &mut comp_rows[2],
-                );
-            } else {
-                comp_rows[2] = comp_rows[1];
-                y_in_next = y_in_row;
-            }
+            synthesize_composite_or_rf_512::<true, false, APPLY_SAT>(
+                input,
+                padded_512,
+                mode,
+                frame_phase,
+                sat_q8,
+            );
         }
+    } else if is_menu {
+        synthesize_composite_or_rf_512::<false, true, APPLY_SAT>(
+            input,
+            padded_512,
+            mode,
+            frame_phase,
+            sat_q8,
+        );
+    } else {
+        synthesize_composite_or_rf_512::<false, false, APPLY_SAT>(
+            input,
+            padded_512,
+            mode,
+            frame_phase,
+            sat_q8,
+        );
     }
 
     // Populate bottom duplicate row and trailing corner pixel for branchless bilinear taps.
@@ -2423,15 +2668,7 @@ fn apply_saturation_in_place(buf: &mut [u32], sat_q8: i32) {
         return;
     }
     for px in buf.iter_mut() {
-        let p = *px;
-        let r = ((p >> 16) & 0xFF) as i32;
-        let g = ((p >> 8) & 0xFF) as i32;
-        let b = (p & 0xFF) as i32;
-        let li = (r * 77 + g * 150 + b * 29) >> 8;
-        let nr = (li + (((r - li) * sat_q8) >> 8)).clamp(0, 255) as u32;
-        let ng = (li + (((g - li) * sat_q8) >> 8)).clamp(0, 255) as u32;
-        let nb = (li + (((b - li) * sat_q8) >> 8)).clamp(0, 255) as u32;
-        *px = (nr << 16) | (ng << 8) | nb;
+        *px = apply_sat_packed::<true>(*px, sat_q8);
     }
 }
 
@@ -2469,6 +2706,191 @@ fn apply_blur_3tap_512_in_place(buf: &mut [u32], blur_center: u32, blur_side: u3
 }
 
 #[inline]
+fn build_gamma_lut_1024(gamma_lut: &[u8; 256]) -> [u8; 1024] {
+    let mut lut = [gamma_lut[255]; 1024];
+    lut[..256].copy_from_slice(gamma_lut);
+    lut
+}
+
+const SWAR_LIFT_ONES: u64 = (1u64 << 48) | (1u64 << 28) | (1u64 << 8);
+
+#[inline(always)]
+fn pack_mask_u64(mr: u16, mg: u16, mb: u16) -> u64 {
+    ((mr as u64) << 40) | ((mg as u64) << 20) | (mb as u64)
+}
+
+#[inline(always)]
+fn apply_swar_mask_lift(r: u32, g: u32, b: u32, packed_mask: u64, lift: u32) -> (u32, u32, u32) {
+    let inv = 256 - lift;
+    let lifted = packed_mask * (inv as u64) + (lift as u64) * SWAR_LIFT_ONES;
+    let mr = ((lifted >> 48) & 0x1FF) as u32;
+    let mg = ((lifted >> 28) & 0x1FF) as u32;
+    let mb = ((lifted >> 8) & 0x1FF) as u32;
+    ((r * mr) >> 8, (g * mg) >> 8, (b * mb) >> 8)
+}
+
+#[inline(always)]
+fn scale_flat_source_row_signal_512(
+    src_buf: &[u32],
+    x_coords: &[PackedCrtCoord],
+    src_y: usize,
+    row_rb: &mut [u32; SCREEN_W],
+    row_g: &mut [u32; SCREEN_W],
+) {
+    let base_offset = src_y * ANALOG_W;
+    for dst_x in 0..SCREEN_W {
+        let coord = unsafe { *x_coords.get_unchecked(dst_x) };
+        let hx0 = (((coord.src_offset & 0xFF) as usize) << 1) | ((coord.frac_x >> 7) as usize);
+        let hfx = ((coord.frac_x as u32) << 1) & 0xFF;
+        let p0 = unsafe { *src_buf.get_unchecked(base_offset + hx0) };
+        if hfx == 0 {
+            unsafe {
+                *row_rb.get_unchecked_mut(dst_x) = p0 & 0x00FF00FF;
+                *row_g.get_unchecked_mut(dst_x) = ((p0 >> 8) & 0xFF) << 8;
+            }
+        } else {
+            let p1 = unsafe { *src_buf.get_unchecked(base_offset + hx0 + 1) };
+            let inv_fx = 256 - hfx;
+            let rb = (((p0 & 0x00FF00FF) * inv_fx + (p1 & 0x00FF00FF) * hfx) >> 8) & 0x00FF00FF;
+            let g = ((p0 >> 8) & 0xFF) * inv_fx + ((p1 >> 8) & 0xFF) * hfx;
+            unsafe {
+                *row_rb.get_unchecked_mut(dst_x) = rb;
+                *row_g.get_unchecked_mut(dst_x) = g;
+            }
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn crt_filter_signal_flat<const USE_ANALOG_512: bool, const USE_MASK: bool>(
+    src_buf: &[u32],
+    output: &mut [u32],
+    vignette_table: &[u16],
+    packed_dt: &PackedDistortionTable,
+    packed_phosphor: &[u64; 256],
+    scan_lut: &[[u16; 64]; 64],
+    mask_tile: &[(u16, u16, u16)],
+    gamma_lut_1024: &[u8; 1024],
+) {
+    let x_coords = &packed_dt.coords[..SCREEN_W];
+    let full_mask = mask_tile.len() >= SCREEN_W * SCREEN_H;
+    let mut top_rb = [0u32; SCREEN_W];
+    let mut bottom_rb = [0u32; SCREEN_W];
+    let mut top_g = [0u32; SCREEN_W];
+    let mut bottom_g = [0u32; SCREEN_W];
+    let mut top_src = usize::MAX;
+    let mut bottom_src = usize::MAX;
+
+    for dst_y in 0..SCREEN_H {
+        let dst_row = dst_y * SCREEN_W;
+        let row_coord = unsafe { *packed_dt.coords.get_unchecked(dst_row) };
+        let src_y0 = (row_coord.src_offset >> 8) as usize;
+        let src_y1 = if src_y0 < 239 { src_y0 + 1 } else { 239 };
+        let fy_raw = row_coord.frac_y;
+        let fy_s = unsafe { *SCURVE_U8.get_unchecked(fy_raw as usize) } as u32;
+        let scan_row = unsafe { scan_lut.get_unchecked((fy_raw >> 2) as usize) };
+
+        if top_src != src_y0 {
+            if bottom_src == src_y0 {
+                let old_top_src = top_src;
+                std::mem::swap(&mut top_rb, &mut bottom_rb);
+                std::mem::swap(&mut top_g, &mut bottom_g);
+                top_src = src_y0;
+                bottom_src = old_top_src;
+            } else {
+                if USE_ANALOG_512 {
+                    scale_flat_source_row_signal_512(
+                        src_buf,
+                        x_coords,
+                        src_y0,
+                        &mut top_rb,
+                        &mut top_g,
+                    );
+                } else {
+                    scale_flat_source_row_packed(
+                        src_buf,
+                        x_coords,
+                        src_y0,
+                        &mut top_rb,
+                        &mut top_g,
+                    );
+                }
+                top_src = src_y0;
+            }
+        }
+
+        if bottom_src != src_y1 {
+            if USE_ANALOG_512 {
+                scale_flat_source_row_signal_512(
+                    src_buf,
+                    x_coords,
+                    src_y1,
+                    &mut bottom_rb,
+                    &mut bottom_g,
+                );
+            } else {
+                scale_flat_source_row_packed(
+                    src_buf,
+                    x_coords,
+                    src_y1,
+                    &mut bottom_rb,
+                    &mut bottom_g,
+                );
+            }
+            bottom_src = src_y1;
+        }
+
+        let mask_row_offset = if USE_MASK {
+            if full_mask {
+                dst_row
+            } else {
+                (dst_y % MASK_TILE_ROWS) * SCREEN_W
+            }
+        } else {
+            0
+        };
+
+        let output_row = &mut output[dst_row..dst_row + SCREEN_W];
+        let vig_row = &vignette_table[dst_row..dst_row + SCREEN_W];
+        for dst_x in 0..SCREEN_W {
+            let (mut r, mut g, mut b) = blend_flat_rows_rgb(
+                unsafe { *top_rb.get_unchecked(dst_x) },
+                unsafe { *bottom_rb.get_unchecked(dst_x) },
+                unsafe { *top_g.get_unchecked(dst_x) },
+                unsafe { *bottom_g.get_unchecked(dst_x) },
+                fy_s,
+            );
+            let luma = (r * 77 + g * 150 + b * 29) >> 8;
+            let scan_mul = unsafe { *scan_row.get_unchecked((luma >> 2) as usize) } as u32;
+            let vig = unsafe { *vig_row.get_unchecked(dst_x) } as u32;
+            let sv = (scan_mul * vig) >> 8;
+            let packed_p = unsafe { *packed_phosphor.get_unchecked(luma as usize) };
+            (r, g, b) = apply_packed_phosphor_sv(r, g, b, packed_p, sv);
+
+            if USE_MASK {
+                let (mr_raw, mg_raw, mb_raw) =
+                    unsafe { *mask_tile.get_unchecked(mask_row_offset + dst_x) };
+                if luma <= 184 {
+                    (r, g, b) = apply_mask(r, g, b, mr_raw, mg_raw, mb_raw);
+                } else {
+                    let lift = unsafe { *MASK_LIFT_LUT.get_unchecked(luma as usize) } as u32;
+                    let packed_m = pack_mask_u64(mr_raw, mg_raw, mb_raw);
+                    (r, g, b) = apply_swar_mask_lift(r, g, b, packed_m, lift);
+                }
+            }
+
+            let gr = unsafe { *gamma_lut_1024.get_unchecked((r & 1023) as usize) } as u32;
+            let gg = unsafe { *gamma_lut_1024.get_unchecked((g & 1023) as usize) } as u32;
+            let gb = unsafe { *gamma_lut_1024.get_unchecked((b & 1023) as usize) } as u32;
+            unsafe {
+                *output_row.get_unchecked_mut(dst_x) = pack_rgb_unchecked(gr, gg, gb);
+            }
+        }
+    }
+}
+
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn crt_filter_signal_inner<
     const USE_ANALOG_512: bool,
@@ -2484,7 +2906,7 @@ fn crt_filter_signal_inner<
     blur_center: u32,
     blur_side: u32,
     mask_tile: &[(u16, u16, u16)],
-    gamma_lut: &[u8; 256],
+    gamma_lut_1024: &[u8; 1024],
 ) {
     let has_interior_gaps = packed_dt.has_interior_gaps;
     let full_mask = mask_tile.len() >= SCREEN_W * SCREEN_H;
@@ -2524,104 +2946,285 @@ fn crt_filter_signal_inner<
                     0
                 };
 
-                for dst_x in x_start..x_end {
-                    let table_idx = dst_row + dst_x;
-                    let coord = unsafe { *packed_dt.coords.get_unchecked(table_idx) };
-                    if has_interior_gaps && coord.src_offset == u16::MAX {
+                let out_slice = &mut chunk_output[out_row..out_row + SCREEN_W];
+                if !has_interior_gaps {
+                    for dst_x in x_start..x_end {
+                        let table_idx = dst_row + dst_x;
+                        let bcoord = unsafe { *packed_dt.baked_signal.get_unchecked(table_idx) };
+                        let fy_s = bcoord.fy_s as u32;
+
+                        let (mut r, mut g, mut b) = if USE_ANALOG_512 {
+                            let off = bcoord.off512 as usize;
+                            let p00 = unsafe { *src_buf.get_unchecked(off) };
+                            let p10 = unsafe { *src_buf.get_unchecked(off + 1) };
+                            let p01 = unsafe { *src_buf.get_unchecked(off + ANALOG_W) };
+                            let p11 = unsafe { *src_buf.get_unchecked(off + ANALOG_W + 1) };
+                            let (mut rr, mut gg, mut bb) =
+                                blend_bilinear_rgb(p00, p10, p01, p11, bcoord.hfx as u32, fy_s);
+                            if USE_BLUR {
+                                let hx0 = off & 511;
+                                if hx0 > 1 && hx0 < ANALOG_W - 2 {
+                                    let left = unsafe { *src_buf.get_unchecked(off - 2) };
+                                    let right = unsafe { *src_buf.get_unchecked(off + 2) };
+                                    (rr, gg, bb) = apply_blur_3tap(
+                                        rr,
+                                        gg,
+                                        bb,
+                                        left,
+                                        right,
+                                        blur_center,
+                                        blur_side,
+                                    );
+                                }
+                            }
+                            (rr, gg, bb)
+                        } else {
+                            let off = (bcoord.off512 >> 1) as usize;
+                            let p00 = unsafe { *src_buf.get_unchecked(off) };
+                            let p10 = unsafe { *src_buf.get_unchecked(off + 1) };
+                            let p01 = unsafe { *src_buf.get_unchecked(off + 256) };
+                            let p11 = unsafe { *src_buf.get_unchecked(off + 257) };
+                            let (mut rr, mut gg, mut bb) =
+                                blend_bilinear_rgb(p00, p10, p01, p11, bcoord.fx256 as u32, fy_s);
+                            if USE_BLUR {
+                                let src_x0 = off & 0xFF;
+                                if src_x0 > 0 && src_x0 < 255 {
+                                    let left = unsafe { *src_buf.get_unchecked(off - 1) };
+                                    (rr, gg, bb) = apply_blur_3tap(
+                                        rr,
+                                        gg,
+                                        bb,
+                                        left,
+                                        p10,
+                                        blur_center,
+                                        blur_side,
+                                    );
+                                }
+                            }
+                            (rr, gg, bb)
+                        };
+
+                        let luma = (r * 77 + g * 150 + b * 29) >> 8;
+                        let scan_mul = unsafe {
+                            *scan_lut
+                                .get_unchecked(bcoord.scan_y as usize)
+                                .get_unchecked((luma >> 2) as usize)
+                        } as u32;
+                        let vig = unsafe { *vignette_table.get_unchecked(table_idx) } as u32;
+                        let sv = (scan_mul * vig) >> 8;
+                        let packed_p = unsafe { *packed_phosphor.get_unchecked(luma as usize) };
+                        (r, g, b) = apply_packed_phosphor_sv(r, g, b, packed_p, sv);
+
+                        if USE_MASK {
+                            let (mr_raw, mg_raw, mb_raw) =
+                                unsafe { *mask_tile.get_unchecked(mask_row_offset + dst_x) };
+                            if luma <= 184 {
+                                (r, g, b) = apply_mask(r, g, b, mr_raw, mg_raw, mb_raw);
+                            } else {
+                                let lift =
+                                    unsafe { *MASK_LIFT_LUT.get_unchecked(luma as usize) } as u32;
+                                let packed_m = pack_mask_u64(mr_raw, mg_raw, mb_raw);
+                                (r, g, b) = apply_swar_mask_lift(r, g, b, packed_m, lift);
+                            }
+                        }
+
+                        let gr =
+                            unsafe { *gamma_lut_1024.get_unchecked((r & 1023) as usize) } as u32;
+                        let gg =
+                            unsafe { *gamma_lut_1024.get_unchecked((g & 1023) as usize) } as u32;
+                        let gb =
+                            unsafe { *gamma_lut_1024.get_unchecked((b & 1023) as usize) } as u32;
                         unsafe {
-                            *chunk_output.get_unchecked_mut(out_row + dst_x) = 0;
+                            *out_slice.get_unchecked_mut(dst_x) = pack_rgb_unchecked(gr, gg, gb);
                         }
-                        continue;
                     }
+                } else {
+                    for dst_x in x_start..x_end {
+                        let table_idx = dst_row + dst_x;
+                        let bcoord = unsafe { *packed_dt.baked_signal.get_unchecked(table_idx) };
+                        if bcoord.off512 == u32::MAX {
+                            unsafe {
+                                *out_slice.get_unchecked_mut(dst_x) = 0;
+                            }
+                            continue;
+                        }
 
-                    let fy_raw = coord.frac_y;
-                    let fy_s = unsafe { *SCURVE_U8.get_unchecked(fy_raw as usize) } as u32;
+                        let fy_s = bcoord.fy_s as u32;
 
-                    let (mut r, mut g, mut b) = if USE_ANALOG_512 {
-                        let off =
-                            ((coord.src_offset as usize) << 1) | ((coord.frac_x >> 7) as usize);
-                        let hfx = ((coord.frac_x as u32) << 1) & 0xFF;
-                        let p00 = unsafe { *src_buf.get_unchecked(off) };
-                        let p10 = unsafe { *src_buf.get_unchecked(off + 1) };
-                        let p01 = unsafe { *src_buf.get_unchecked(off + ANALOG_W) };
-                        let p11 = unsafe { *src_buf.get_unchecked(off + ANALOG_W + 1) };
-                        let (mut rr, mut gg, mut bb) =
-                            blend_bilinear_rgb(p00, p10, p01, p11, hfx, fy_s);
-                        if USE_BLUR {
-                            let hx0 = off & 511;
-                            if hx0 > 1 && hx0 < ANALOG_W - 2 {
-                                let left = unsafe { *src_buf.get_unchecked(off - 2) };
-                                let right = unsafe { *src_buf.get_unchecked(off + 2) };
-                                (rr, gg, bb) = apply_blur_3tap(
-                                    rr,
-                                    gg,
-                                    bb,
-                                    left,
-                                    right,
-                                    blur_center,
-                                    blur_side,
-                                );
+                        let (mut r, mut g, mut b) = if USE_ANALOG_512 {
+                            let off = bcoord.off512 as usize;
+                            let p00 = unsafe { *src_buf.get_unchecked(off) };
+                            let p10 = unsafe { *src_buf.get_unchecked(off + 1) };
+                            let p01 = unsafe { *src_buf.get_unchecked(off + ANALOG_W) };
+                            let p11 = unsafe { *src_buf.get_unchecked(off + ANALOG_W + 1) };
+                            let (mut rr, mut gg, mut bb) =
+                                blend_bilinear_rgb(p00, p10, p01, p11, bcoord.hfx as u32, fy_s);
+                            if USE_BLUR {
+                                let hx0 = off & 511;
+                                if hx0 > 1 && hx0 < ANALOG_W - 2 {
+                                    let left = unsafe { *src_buf.get_unchecked(off - 2) };
+                                    let right = unsafe { *src_buf.get_unchecked(off + 2) };
+                                    (rr, gg, bb) = apply_blur_3tap(
+                                        rr,
+                                        gg,
+                                        bb,
+                                        left,
+                                        right,
+                                        blur_center,
+                                        blur_side,
+                                    );
+                                }
+                            }
+                            (rr, gg, bb)
+                        } else {
+                            let off = (bcoord.off512 >> 1) as usize;
+                            let p00 = unsafe { *src_buf.get_unchecked(off) };
+                            let p10 = unsafe { *src_buf.get_unchecked(off + 1) };
+                            let p01 = unsafe { *src_buf.get_unchecked(off + 256) };
+                            let p11 = unsafe { *src_buf.get_unchecked(off + 257) };
+                            let (mut rr, mut gg, mut bb) =
+                                blend_bilinear_rgb(p00, p10, p01, p11, bcoord.fx256 as u32, fy_s);
+                            if USE_BLUR {
+                                let src_x0 = off & 0xFF;
+                                if src_x0 > 0 && src_x0 < 255 {
+                                    let left = unsafe { *src_buf.get_unchecked(off - 1) };
+                                    (rr, gg, bb) = apply_blur_3tap(
+                                        rr,
+                                        gg,
+                                        bb,
+                                        left,
+                                        p10,
+                                        blur_center,
+                                        blur_side,
+                                    );
+                                }
+                            }
+                            (rr, gg, bb)
+                        };
+
+                        let luma = (r * 77 + g * 150 + b * 29) >> 8;
+                        let scan_mul = unsafe {
+                            *scan_lut
+                                .get_unchecked(bcoord.scan_y as usize)
+                                .get_unchecked((luma >> 2) as usize)
+                        } as u32;
+                        let vig = unsafe { *vignette_table.get_unchecked(table_idx) } as u32;
+                        let sv = (scan_mul * vig) >> 8;
+                        let packed_p = unsafe { *packed_phosphor.get_unchecked(luma as usize) };
+                        (r, g, b) = apply_packed_phosphor_sv(r, g, b, packed_p, sv);
+
+                        if USE_MASK {
+                            let (mr_raw, mg_raw, mb_raw) =
+                                unsafe { *mask_tile.get_unchecked(mask_row_offset + dst_x) };
+                            if luma <= 184 {
+                                (r, g, b) = apply_mask(r, g, b, mr_raw, mg_raw, mb_raw);
+                            } else {
+                                let lift =
+                                    unsafe { *MASK_LIFT_LUT.get_unchecked(luma as usize) } as u32;
+                                let packed_m = pack_mask_u64(mr_raw, mg_raw, mb_raw);
+                                (r, g, b) = apply_swar_mask_lift(r, g, b, packed_m, lift);
                             }
                         }
-                        (rr, gg, bb)
-                    } else {
-                        let off = coord.src_offset as usize;
-                        let p00 = unsafe { *src_buf.get_unchecked(off) };
-                        let p10 = unsafe { *src_buf.get_unchecked(off + 1) };
-                        let p01 = unsafe { *src_buf.get_unchecked(off + 256) };
-                        let p11 = unsafe { *src_buf.get_unchecked(off + 257) };
-                        let (mut rr, mut gg, mut bb) =
-                            blend_bilinear_rgb(p00, p10, p01, p11, coord.frac_x as u32, fy_s);
-                        if USE_BLUR {
-                            let src_x0 = off & 0xFF;
-                            if src_x0 > 0 && src_x0 < 255 {
-                                let left = unsafe { *src_buf.get_unchecked(off - 1) };
-                                (rr, gg, bb) =
-                                    apply_blur_3tap(rr, gg, bb, left, p10, blur_center, blur_side);
-                            }
+
+                        let gr =
+                            unsafe { *gamma_lut_1024.get_unchecked((r & 1023) as usize) } as u32;
+                        let gg =
+                            unsafe { *gamma_lut_1024.get_unchecked((g & 1023) as usize) } as u32;
+                        let gb =
+                            unsafe { *gamma_lut_1024.get_unchecked((b & 1023) as usize) } as u32;
+                        unsafe {
+                            *out_slice.get_unchecked_mut(dst_x) = pack_rgb_unchecked(gr, gg, gb);
                         }
-                        (rr, gg, bb)
-                    };
-
-                    // True Rec.601 luminance preserves midtone sky scanlines while letting white beam-bloom.
-                    let luma = ((r * 77 + g * 150 + b * 29) >> 8).min(255);
-                    let scan_mul = unsafe {
-                        *scan_lut
-                            .get_unchecked((fy_raw >> 2) as usize)
-                            .get_unchecked((luma >> 2) as usize)
-                    } as u32;
-
-                    let vig = unsafe { *vignette_table.get_unchecked(table_idx) } as u32;
-                    let sv = (scan_mul * vig) >> 8;
-                    let packed_p = unsafe { *packed_phosphor.get_unchecked(luma as usize) };
-                    (r, g, b) = apply_packed_phosphor_sv(r, g, b, packed_p, sv);
-
-                    if USE_MASK {
-                        let (mr_raw, mg_raw, mb_raw) =
-                            unsafe { *mask_tile.get_unchecked(mask_row_offset + dst_x) };
-                        let (mut mr, mut mg, mut mb) =
-                            (mr_raw as u32, mg_raw as u32, mb_raw as u32);
-                        let lift = unsafe { *MASK_LIFT_LUT.get_unchecked(luma as usize) } as u32;
-                        if lift != 0 {
-                            let inv = 256 - lift;
-                            let lift_256 = lift << 8;
-                            mr = (mr * inv + lift_256) >> 8;
-                            mg = (mg * inv + lift_256) >> 8;
-                            mb = (mb * inv + lift_256) >> 8;
-                        }
-                        (r, g, b) = ((r * mr) >> 8, (g * mg) >> 8, (b * mb) >> 8);
-                    }
-
-                    r = unsafe { *gamma_lut.get_unchecked(r.min(255) as usize) } as u32;
-                    g = unsafe { *gamma_lut.get_unchecked(g.min(255) as usize) } as u32;
-                    b = unsafe { *gamma_lut.get_unchecked(b.min(255) as usize) } as u32;
-                    unsafe {
-                        *chunk_output.get_unchecked_mut(out_row + dst_x) =
-                            pack_rgb_unchecked(r, g, b);
                     }
                 }
             }
         });
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
+fn crt_filter_signal_packed_scalar(
+    input: &[u32],
+    padded_input_256: &mut Vec<u32>,
+    analog_padded_512: &mut Vec<u32>,
+    output: &mut Vec<u32>,
+    vignette_table: &[u16],
+    packed_dt: &PackedDistortionTable,
+    crt_cfg: &CrtConfig,
+    mask_tile: &[(u16, u16, u16)],
+    frame_phase: u32,
+    is_menu: bool,
+) {
+    crt_filter_signal_packed_body(
+        input,
+        padded_input_256,
+        analog_padded_512,
+        output,
+        vignette_table,
+        packed_dt,
+        crt_cfg,
+        mask_tile,
+        frame_phase,
+        is_menu,
+    );
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn crt_filter_signal_packed_scalar(
+    input: &[u32],
+    padded_input_256: &mut Vec<u32>,
+    analog_padded_512: &mut Vec<u32>,
+    output: &mut Vec<u32>,
+    vignette_table: &[u16],
+    packed_dt: &PackedDistortionTable,
+    crt_cfg: &CrtConfig,
+    mask_tile: &[(u16, u16, u16)],
+    frame_phase: u32,
+    is_menu: bool,
+) {
+    crt_filter_signal_packed_body(
+        input,
+        padded_input_256,
+        analog_padded_512,
+        output,
+        vignette_table,
+        packed_dt,
+        crt_cfg,
+        mask_tile,
+        frame_phase,
+        is_menu,
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn crt_filter_signal_packed_avx2(
+    input: &[u32],
+    padded_input_256: &mut Vec<u32>,
+    analog_padded_512: &mut Vec<u32>,
+    output: &mut Vec<u32>,
+    vignette_table: &[u16],
+    packed_dt: &PackedDistortionTable,
+    crt_cfg: &CrtConfig,
+    mask_tile: &[(u16, u16, u16)],
+    frame_phase: u32,
+    is_menu: bool,
+) {
+    crt_filter_signal_packed_body(
+        input,
+        padded_input_256,
+        analog_padded_512,
+        output,
+        vignette_table,
+        packed_dt,
+        crt_cfg,
+        mask_tile,
+        frame_phase,
+        is_menu,
+    );
 }
 
 /// Signal-aware CRT filter with hardware-ratio 512x240 analog NTSC/RF/S-Video/VHS/
@@ -2639,10 +3242,61 @@ pub fn crt_filter_signal_packed(
     frame_phase: u32,
     is_menu: bool,
 ) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("bmi2")
+        {
+            unsafe {
+                crt_filter_signal_packed_avx2(
+                    input,
+                    padded_input_256,
+                    analog_padded_512,
+                    output,
+                    vignette_table,
+                    packed_dt,
+                    crt_cfg,
+                    mask_tile,
+                    frame_phase,
+                    is_menu,
+                );
+            }
+            return;
+        }
+    }
+    crt_filter_signal_packed_scalar(
+        input,
+        padded_input_256,
+        analog_padded_512,
+        output,
+        vignette_table,
+        packed_dt,
+        crt_cfg,
+        mask_tile,
+        frame_phase,
+        is_menu,
+    );
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn crt_filter_signal_packed_body(
+    input: &[u32],
+    padded_input_256: &mut Vec<u32>,
+    analog_padded_512: &mut Vec<u32>,
+    output: &mut Vec<u32>,
+    vignette_table: &[u16],
+    packed_dt: &PackedDistortionTable,
+    crt_cfg: &CrtConfig,
+    mask_tile: &[(u16, u16, u16)],
+    frame_phase: u32,
+    is_menu: bool,
+) {
     output.resize(SCREEN_W * SCREEN_H, 0);
     if input.len() < 256 * 240
         || vignette_table.len() < SCREEN_W * SCREEN_H
         || packed_dt.coords.len() < SCREEN_W * SCREEN_H
+        || packed_dt.baked_signal.len() < SCREEN_W * SCREEN_H
         || packed_dt.row_spans.len() < SCREEN_H
     {
         return;
@@ -2657,6 +3311,7 @@ pub fn crt_filter_signal_packed(
         && mask_tile.len() >= SCREEN_W * MASK_TILE_ROWS;
 
     let gamma_lut = build_analog_gamma_lut(crt_cfg.brightness as i32, crt_cfg.contrast as i32);
+    let gamma_lut_1024 = build_gamma_lut_1024(&gamma_lut);
     let packed_phosphor = if is_mono {
         build_analog_phosphor_lut_packed(0)
     } else {
@@ -2685,6 +3340,32 @@ pub fn crt_filter_signal_packed(
     if crt_cfg.signal_mode == CrtSignalMode::RgbPvm {
         fill_padded_crt_input(input, padded_input_256);
         apply_saturation_in_place(padded_input_256, sat_q8);
+        if !use_blur && packed_dt.is_flat {
+            if use_mask {
+                crt_filter_signal_flat::<false, true>(
+                    padded_input_256,
+                    output,
+                    vignette_table,
+                    packed_dt,
+                    &packed_phosphor,
+                    &scan_lut,
+                    mask_tile,
+                    &gamma_lut_1024,
+                );
+            } else {
+                crt_filter_signal_flat::<false, false>(
+                    padded_input_256,
+                    output,
+                    vignette_table,
+                    packed_dt,
+                    &packed_phosphor,
+                    &scan_lut,
+                    mask_tile,
+                    &gamma_lut_1024,
+                );
+            }
+            return;
+        }
         match (use_mask, use_blur) {
             (true, true) => crt_filter_signal_inner::<false, true, true>(
                 padded_input_256,
@@ -2696,7 +3377,7 @@ pub fn crt_filter_signal_packed(
                 blur_center,
                 blur_side,
                 mask_tile,
-                &gamma_lut,
+                &gamma_lut_1024,
             ),
             (true, false) => crt_filter_signal_inner::<false, true, false>(
                 padded_input_256,
@@ -2708,7 +3389,7 @@ pub fn crt_filter_signal_packed(
                 blur_center,
                 blur_side,
                 mask_tile,
-                &gamma_lut,
+                &gamma_lut_1024,
             ),
             (false, true) => crt_filter_signal_inner::<false, false, true>(
                 padded_input_256,
@@ -2720,7 +3401,7 @@ pub fn crt_filter_signal_packed(
                 blur_center,
                 blur_side,
                 mask_tile,
-                &gamma_lut,
+                &gamma_lut_1024,
             ),
             (false, false) => crt_filter_signal_inner::<false, false, false>(
                 padded_input_256,
@@ -2732,20 +3413,56 @@ pub fn crt_filter_signal_packed(
                 blur_center,
                 blur_side,
                 mask_tile,
-                &gamma_lut,
+                &gamma_lut_1024,
             ),
         }
     } else {
-        synthesize_analog_ntsc_512x240(
-            input,
-            analog_padded_512,
-            crt_cfg.signal_mode,
-            frame_phase,
-            is_menu,
-        );
-        apply_saturation_in_place(analog_padded_512, sat_q8);
+        if sat_q8 == 256 {
+            synthesize_analog_ntsc_512x240_with_sat::<false>(
+                input,
+                analog_padded_512,
+                crt_cfg.signal_mode,
+                frame_phase,
+                is_menu,
+                256,
+            );
+        } else {
+            synthesize_analog_ntsc_512x240_with_sat::<true>(
+                input,
+                analog_padded_512,
+                crt_cfg.signal_mode,
+                frame_phase,
+                is_menu,
+                sat_q8,
+            );
+        }
         if use_blur {
             apply_blur_3tap_512_in_place(analog_padded_512, blur_center, blur_side);
+        } else if packed_dt.is_flat {
+            if use_mask {
+                crt_filter_signal_flat::<true, true>(
+                    analog_padded_512,
+                    output,
+                    vignette_table,
+                    packed_dt,
+                    &packed_phosphor,
+                    &scan_lut,
+                    mask_tile,
+                    &gamma_lut_1024,
+                );
+            } else {
+                crt_filter_signal_flat::<true, false>(
+                    analog_padded_512,
+                    output,
+                    vignette_table,
+                    packed_dt,
+                    &packed_phosphor,
+                    &scan_lut,
+                    mask_tile,
+                    &gamma_lut_1024,
+                );
+            }
+            return;
         }
         if use_mask {
             crt_filter_signal_inner::<true, true, false>(
@@ -2758,7 +3475,7 @@ pub fn crt_filter_signal_packed(
                 blur_center,
                 blur_side,
                 mask_tile,
-                &gamma_lut,
+                &gamma_lut_1024,
             );
         } else {
             crt_filter_signal_inner::<true, false, false>(
@@ -2771,7 +3488,7 @@ pub fn crt_filter_signal_packed(
                 blur_center,
                 blur_side,
                 mask_tile,
-                &gamma_lut,
+                &gamma_lut_1024,
             );
         }
     }
@@ -2995,7 +3712,56 @@ fn blur_glow_pass_2d(
 /// Downsamples scanline-safe phosphor samples onto an 8x8 coarse grid, blurs twice
 /// with a 5-tap Gaussian kernel (~28px radius halo), and blends back via inverse
 /// luminance headroom so dark backgrounds stay pitch black and bright pixels glow.
+#[cfg(test)]
+fn apply_crt_halation_glow_scalar(
+    buffer: &mut [u32],
+    scratch: &mut CrtGlowScratch,
+    glow_intensity: u8,
+) {
+    apply_crt_halation_glow_body(buffer, scratch, glow_intensity);
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn apply_crt_halation_glow_scalar(
+    buffer: &mut [u32],
+    scratch: &mut CrtGlowScratch,
+    glow_intensity: u8,
+) {
+    apply_crt_halation_glow_body(buffer, scratch, glow_intensity);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi2")]
+unsafe fn apply_crt_halation_glow_avx2(
+    buffer: &mut [u32],
+    scratch: &mut CrtGlowScratch,
+    glow_intensity: u8,
+) {
+    apply_crt_halation_glow_body(buffer, scratch, glow_intensity);
+}
+
 pub fn apply_crt_halation_glow(
+    buffer: &mut [u32],
+    scratch: &mut CrtGlowScratch,
+    glow_intensity: u8,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("bmi2")
+        {
+            unsafe {
+                apply_crt_halation_glow_avx2(buffer, scratch, glow_intensity);
+            }
+            return;
+        }
+    }
+    apply_crt_halation_glow_scalar(buffer, scratch, glow_intensity);
+}
+
+#[inline(always)]
+fn apply_crt_halation_glow_body(
     buffer: &mut [u32],
     scratch: &mut CrtGlowScratch,
     glow_intensity: u8,
@@ -3107,7 +3873,7 @@ pub fn apply_crt_halation_glow(
     let norm_num = 112u32;
     let gain = (base_gain * norm_num / (48 + mean_fill)).clamp(1, 220);
 
-    let tile_cols = SCREEN_W.div_ceil(GLOW_CELL);
+    let full_tiles = SCREEN_W / GLOW_CELL;
     for py in 0..SCREEN_H {
         let ty = py >> 3;
         let wy1 = (py & 7) as u32;
@@ -3116,61 +3882,71 @@ pub fn apply_crt_halation_glow(
         let g_row1 = (ty + 1) * GLOW_COLS;
         let row_off = py * SCREEN_W;
 
-        for tx in 0..tile_cols {
-            let i00 = g_row0 + tx;
-            let i10 = i00 + 1;
-            let i01 = g_row1 + tx;
-            let i11 = i01 + 1;
-
-            let (lr0, lr1, lg0, lg1, lb0, lb1) = unsafe {
-                let c00r = *scratch.down_r.get_unchecked(i00) as u32;
-                let c01r = *scratch.down_r.get_unchecked(i01) as u32;
-                let c10r = *scratch.down_r.get_unchecked(i10) as u32;
-                let c11r = *scratch.down_r.get_unchecked(i11) as u32;
-                let c00g = *scratch.down_g.get_unchecked(i00) as u32;
-                let c01g = *scratch.down_g.get_unchecked(i01) as u32;
-                let c10g = *scratch.down_g.get_unchecked(i10) as u32;
-                let c11g = *scratch.down_g.get_unchecked(i11) as u32;
-                let c00b = *scratch.down_b.get_unchecked(i00) as u32;
-                let c01b = *scratch.down_b.get_unchecked(i01) as u32;
-                let c10b = *scratch.down_b.get_unchecked(i10) as u32;
-                let c11b = *scratch.down_b.get_unchecked(i11) as u32;
+        let sample_col = |gx: usize| -> (u32, u32, u32) {
+            let i0 = g_row0 + gx;
+            let i1 = g_row1 + gx;
+            unsafe {
+                let c0r = *scratch.down_r.get_unchecked(i0) as u32;
+                let c1r = *scratch.down_r.get_unchecked(i1) as u32;
+                let c0g = *scratch.down_g.get_unchecked(i0) as u32;
+                let c1g = *scratch.down_g.get_unchecked(i1) as u32;
+                let c0b = *scratch.down_b.get_unchecked(i0) as u32;
+                let c1b = *scratch.down_b.get_unchecked(i1) as u32;
                 (
-                    (((c00r * wy0 + c01r * wy1) >> 3) * gain) >> 8,
-                    (((c10r * wy0 + c11r * wy1) >> 3) * gain) >> 8,
-                    (((c00g * wy0 + c01g * wy1) >> 3) * gain) >> 8,
-                    (((c10g * wy0 + c11g * wy1) >> 3) * gain) >> 8,
-                    (((c00b * wy0 + c01b * wy1) >> 3) * gain) >> 8,
-                    (((c10b * wy0 + c11b * wy1) >> 3) * gain) >> 8,
+                    (((c0r * wy0 + c1r * wy1) >> 3) * gain) >> 8,
+                    (((c0g * wy0 + c1g * wy1) >> 3) * gain) >> 8,
+                    (((c0b * wy0 + c1b * wy1) >> 3) * gain) >> 8,
                 )
-            };
-
-            if (lr0 | lr1 | lg0 | lg1 | lb0 | lb1) == 0 {
-                continue;
             }
+        };
 
-            let x_base = tx * GLOW_CELL;
-            let span_w = (SCREEN_W - x_base).min(GLOW_CELL);
-            for dx in 0..span_w {
-                let wx1 = dx as u32;
-                let wx0 = 8 - wx1;
-                let gr = (lr0 * wx0 + lr1 * wx1) >> 3;
-                let gg = (lg0 * wx0 + lg1 * wx1) >> 3;
-                let gb = (lb0 * wx0 + lb1 * wx1) >> 3;
-                if (gr | gg | gb) == 0 {
-                    continue;
+        let (mut lr0, mut lg0, mut lb0) = sample_col(0);
+        let row_buf = &mut buffer[row_off..row_off + SCREEN_W];
+        let (tiles, rem) = row_buf.as_chunks_mut::<GLOW_CELL>();
+        for (tx, tile) in tiles.iter_mut().enumerate() {
+            let (lr1, lg1, lb1) = sample_col(tx + 1);
+            if (lr0 | lr1 | lg0 | lg1 | lb0 | lb1) != 0 {
+                for (dx, px_slot) in tile.iter_mut().enumerate() {
+                    let wx1 = dx as u32;
+                    let wx0 = 8 - wx1;
+                    let gr = (lr0 * wx0 + lr1 * wx1) >> 3;
+                    let gg = (lg0 * wx0 + lg1 * wx1) >> 3;
+                    let gb = (lb0 * wx0 + lb1 * wx1) >> 3;
+                    let px = *px_slot;
+                    let r = (px >> 16) & 0xFF;
+                    let g = (px >> 8) & 0xFF;
+                    let b = px & 0xFF;
+
+                    let nr = (r + ((gr * (256 - ((r * 192) >> 8))) >> 8)).min(255);
+                    let ng = (g + ((gg * (256 - ((g * 192) >> 8))) >> 8)).min(255);
+                    let nb = (b + ((gb * (256 - ((b * 192) >> 8))) >> 8)).min(255);
+
+                    *px_slot = (px & 0xFF00_0000) | (nr << 16) | (ng << 8) | nb;
                 }
-                let px = unsafe { *buffer.get_unchecked(row_off + x_base + dx) };
-                let r = (px >> 16) & 0xFF;
-                let g = (px >> 8) & 0xFF;
-                let b = px & 0xFF;
+            }
+            lr0 = lr1;
+            lg0 = lg1;
+            lb0 = lb1;
+        }
+        if !rem.is_empty() {
+            let (lr1, lg1, lb1) = sample_col(full_tiles + 1);
+            if (lr0 | lr1 | lg0 | lg1 | lb0 | lb1) != 0 {
+                for (dx, px_slot) in rem.iter_mut().enumerate() {
+                    let wx1 = dx as u32;
+                    let wx0 = 8 - wx1;
+                    let gr = (lr0 * wx0 + lr1 * wx1) >> 3;
+                    let gg = (lg0 * wx0 + lg1 * wx1) >> 3;
+                    let gb = (lb0 * wx0 + lb1 * wx1) >> 3;
+                    let px = *px_slot;
+                    let r = (px >> 16) & 0xFF;
+                    let g = (px >> 8) & 0xFF;
+                    let b = px & 0xFF;
 
-                let nr = (r + ((gr * (256 - ((r * 192) >> 8))) >> 8)).min(255);
-                let ng = (g + ((gg * (256 - ((g * 192) >> 8))) >> 8)).min(255);
-                let nb = (b + ((gb * (256 - ((b * 192) >> 8))) >> 8)).min(255);
+                    let nr = (r + ((gr * (256 - ((r * 192) >> 8))) >> 8)).min(255);
+                    let ng = (g + ((gg * (256 - ((g * 192) >> 8))) >> 8)).min(255);
+                    let nb = (b + ((gb * (256 - ((b * 192) >> 8))) >> 8)).min(255);
 
-                unsafe {
-                    *buffer.get_unchecked_mut(row_off + x_base + dx) = (nr << 16) | (ng << 8) | nb;
+                    *px_slot = (px & 0xFF00_0000) | (nr << 16) | (ng << 8) | nb;
                 }
             }
         }
@@ -4110,5 +4886,611 @@ mod tests {
             (z_max - z_min).abs() < 1.0,
             "scanline_intensity=0 must leave uniform rows ({z_min}..{z_max})"
         );
+    }
+
+    #[test]
+    fn optimized_signal_fast_paths_match_reference_bit_exact() {
+        // 1. SWAR mask lift matches per-channel formula for all lift values and corner masks.
+        for mr in [0u16, 127, 255, 256] {
+            for mg in [0u16, 160, 256] {
+                for mb in [0u16, 180, 256] {
+                    let packed = pack_mask_u64(mr, mg, mb);
+                    for lift in 0u32..=156 {
+                        let (r, g, b) = (255u32, 193u32, 87u32);
+                        let inv = 256 - lift;
+                        let lift_256 = lift << 8;
+                        let exp = (
+                            (r * ((mr as u32 * inv + lift_256) >> 8)) >> 8,
+                            (g * ((mg as u32 * inv + lift_256) >> 8)) >> 8,
+                            (b * ((mb as u32 * inv + lift_256) >> 8)) >> 8,
+                        );
+                        assert_eq!(apply_swar_mask_lift(r, g, b, packed, lift), exp);
+                    }
+                }
+            }
+        }
+
+        // 2. Fused saturation matches separate apply_saturation_in_place across all signal modes.
+        let input = synthetic_frame();
+        let mut fused = Vec::new();
+        let mut separate = Vec::new();
+        let sat_q8 = 340i32;
+        for mode in CrtSignalMode::ALL {
+            if mode == CrtSignalMode::RgbPvm {
+                continue;
+            }
+            for is_menu in [false, true] {
+                synthesize_analog_ntsc_512x240_with_sat::<true>(
+                    &input, &mut fused, mode, 1, is_menu, sat_q8,
+                );
+                synthesize_analog_ntsc_512x240(&input, &mut separate, mode, 1, is_menu);
+                apply_saturation_in_place(&mut separate, sat_q8);
+                assert_eq!(
+                    fused, separate,
+                    "fused saturation mismatch for mode={mode:?} is_menu={is_menu}"
+                );
+            }
+        }
+
+        // 3. Flat separable signal path matches curved inner loop bit-for-bit.
+        let dt_flat = build_test_distortion_table(false);
+        let packed_flat = PackedDistortionTable::from_distortion_table(&dt_flat);
+        assert!(packed_flat.is_flat);
+        let vignette = Vec::from_iter((0..SCREEN_W * SCREEN_H).map(|i| 180 + (i % 77) as u16));
+        let (_, mask_tile) = build_test_mask_and_tile(&CrtMaskMode::SlotMask, 65);
+        let gamma_lut_1024 = build_gamma_lut_1024(&build_analog_gamma_lut(4, -6));
+        let packed_phosphor = build_analog_phosphor_lut_packed(35);
+        let scan_lut = build_scanline_bloom_lut(60);
+        let mut padded_256 = Vec::new();
+        fill_padded_crt_input(&input, &mut padded_256);
+        let mut analog_512 = Vec::new();
+        synthesize_analog_ntsc_512x240(
+            &input,
+            &mut analog_512,
+            CrtSignalMode::NtscComposite,
+            2,
+            false,
+        );
+
+        let mut out_flat = vec![0u32; SCREEN_W * SCREEN_H];
+        let mut out_inner = vec![0u32; SCREEN_W * SCREEN_H];
+        for use_mask in [false, true] {
+            if use_mask {
+                crt_filter_signal_flat::<false, true>(
+                    &padded_256,
+                    &mut out_flat,
+                    &vignette,
+                    &packed_flat,
+                    &packed_phosphor,
+                    &scan_lut,
+                    &mask_tile,
+                    &gamma_lut_1024,
+                );
+                crt_filter_signal_inner::<false, true, false>(
+                    &padded_256,
+                    &mut out_inner,
+                    &vignette,
+                    &packed_flat,
+                    &packed_phosphor,
+                    &scan_lut,
+                    256,
+                    0,
+                    &mask_tile,
+                    &gamma_lut_1024,
+                );
+            } else {
+                crt_filter_signal_flat::<false, false>(
+                    &padded_256,
+                    &mut out_flat,
+                    &vignette,
+                    &packed_flat,
+                    &packed_phosphor,
+                    &scan_lut,
+                    &mask_tile,
+                    &gamma_lut_1024,
+                );
+                crt_filter_signal_inner::<false, false, false>(
+                    &padded_256,
+                    &mut out_inner,
+                    &vignette,
+                    &packed_flat,
+                    &packed_phosphor,
+                    &scan_lut,
+                    256,
+                    0,
+                    &mask_tile,
+                    &gamma_lut_1024,
+                );
+            }
+            assert_eq!(out_flat, out_inner, "flat 256 mismatch mask={use_mask}");
+
+            if use_mask {
+                crt_filter_signal_flat::<true, true>(
+                    &analog_512,
+                    &mut out_flat,
+                    &vignette,
+                    &packed_flat,
+                    &packed_phosphor,
+                    &scan_lut,
+                    &mask_tile,
+                    &gamma_lut_1024,
+                );
+                crt_filter_signal_inner::<true, true, false>(
+                    &analog_512,
+                    &mut out_inner,
+                    &vignette,
+                    &packed_flat,
+                    &packed_phosphor,
+                    &scan_lut,
+                    256,
+                    0,
+                    &mask_tile,
+                    &gamma_lut_1024,
+                );
+            } else {
+                crt_filter_signal_flat::<true, false>(
+                    &analog_512,
+                    &mut out_flat,
+                    &vignette,
+                    &packed_flat,
+                    &packed_phosphor,
+                    &scan_lut,
+                    &mask_tile,
+                    &gamma_lut_1024,
+                );
+                crt_filter_signal_inner::<true, false, false>(
+                    &analog_512,
+                    &mut out_inner,
+                    &vignette,
+                    &packed_flat,
+                    &packed_phosphor,
+                    &scan_lut,
+                    256,
+                    0,
+                    &mask_tile,
+                    &gamma_lut_1024,
+                );
+            }
+            assert_eq!(out_flat, out_inner, "flat 512 mismatch mask={use_mask}");
+        }
+
+        // 4. Optimized box_filter_2pass_512 matches reference padded computation.
+        let mut src = [0i32; ANALOG_W];
+        for (idx, v) in src.iter_mut().enumerate() {
+            *v = ((idx as i32 * 97) % 10_000) - 5_000;
+        }
+        let mut out_fast = [0i32; ANALOG_W];
+        box_filter_2pass_512::<6, 272>(&src, &mut out_fast);
+        let mut pad = [0i32; ANALOG_W + 32];
+        pad[..16].fill(src[0]);
+        pad[16..16 + ANALOG_W].copy_from_slice(&src);
+        pad[16 + ANALOG_W..].fill(src[ANALOG_W - 1]);
+        let mut tmp = [0i32; ANALOG_W + 32];
+        for idx in 10..(16 + ANALOG_W + 6) {
+            tmp[idx] = pad[idx - 6..=idx + 6].iter().sum();
+        }
+        let mul_q20 = (272i64 * ((1i64 << 20) / (13 * 13)) + 128) >> 8;
+        for hx in 0..ANALOG_W {
+            let s2: i32 = tmp[16 + hx - 6..=16 + hx + 6].iter().sum();
+            let exp = ((s2 as i64 * mul_q20) >> 20) as i32;
+            assert_eq!(out_fast[hx], exp, "box filter mismatch at hx={hx}");
+        }
+    }
+
+    #[test]
+    fn phase2_bilinear_curved_bloom_halation_match_reference_bit_exact() {
+        // 1. 3-mul signed green bilinear interpolation matches original 6-mul unsigned formula.
+        for g00 in [0u32, 1, 127, 128, 255] {
+            for g10 in [0u32, 63, 200, 255] {
+                for g01 in [0u32, 17, 190, 255] {
+                    for g11 in [0u32, 128, 240, 255] {
+                        for fx in [0u32, 1, 127, 128, 255, 256] {
+                            for fy in [0u32, 1, 127, 128, 255, 256] {
+                                let p00 = (0x33u32 << 16) | (g00 << 8) | 0xAA;
+                                let p10 = (0xCCu32 << 16) | (g10 << 8) | 0x11;
+                                let p01 = (0x55u32 << 16) | (g01 << 8) | 0xEE;
+                                let p11 = (0xF0u32 << 16) | (g11 << 8) | 0x05;
+                                let (_, got_g, _) = blend_bilinear_rgb(p00, p10, p01, p11, fx, fy);
+                                let g_top = g00 * (256 - fx) + g10 * fx;
+                                let g_bot = g01 * (256 - fx) + g11 * fx;
+                                let exp_g = ((g_top * (256 - fy) + g_bot * fy) >> 16) & 0xFF;
+                                assert_eq!(
+                                    got_g, exp_g,
+                                    "bilinear green mismatch g=({g00},{g10},{g01},{g11}) f=({fx},{fy})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Curved BakedSignalCoord + luma<=184 fast mask matches unbaked reference bit-for-bit.
+        let input = synthetic_frame();
+        let dt_curved = build_test_distortion_table(true);
+        let packed_curved = PackedDistortionTable::from_distortion_table(&dt_curved);
+        let vignette = Vec::from_iter((0..SCREEN_W * SCREEN_H).map(|i| 170 + (i % 86) as u16));
+        let gamma_lut = build_analog_gamma_lut(0, 8);
+        let gamma_lut_1024 = build_gamma_lut_1024(&gamma_lut);
+        let packed_phosphor = build_analog_phosphor_lut_packed(45);
+        let scan_lut = build_scanline_bloom_lut(55);
+        let mut padded_256 = Vec::new();
+        fill_padded_crt_input(&input, &mut padded_256);
+        let mut analog_512 = Vec::new();
+        synthesize_analog_ntsc_512x240(
+            &input,
+            &mut analog_512,
+            CrtSignalMode::RfChannel3,
+            3,
+            false,
+        );
+
+        for mode in CrtMaskMode::ALL {
+            let (_, mask_tile) = build_test_mask_and_tile(&mode, 70);
+            let use_mask = mode != CrtMaskMode::Off;
+            let mut got_512 = vec![0u32; SCREEN_W * SCREEN_H];
+            if use_mask {
+                crt_filter_signal_inner::<true, true, false>(
+                    &analog_512,
+                    &mut got_512,
+                    &vignette,
+                    &packed_curved,
+                    &packed_phosphor,
+                    &scan_lut,
+                    256,
+                    0,
+                    &mask_tile,
+                    &gamma_lut_1024,
+                );
+            } else {
+                crt_filter_signal_inner::<true, false, false>(
+                    &analog_512,
+                    &mut got_512,
+                    &vignette,
+                    &packed_curved,
+                    &packed_phosphor,
+                    &scan_lut,
+                    256,
+                    0,
+                    &mask_tile,
+                    &gamma_lut_1024,
+                );
+            }
+            for dst_y in 0..SCREEN_H {
+                for dst_x in 0..SCREEN_W {
+                    let idx = dst_y * SCREEN_W + dst_x;
+                    let coord = packed_curved.coords[idx];
+                    let exp = if coord.src_offset == u16::MAX {
+                        0u32
+                    } else {
+                        let fy_s = SCURVE_U8[coord.frac_y as usize] as u32;
+                        let off =
+                            ((coord.src_offset as usize) << 1) | ((coord.frac_x >> 7) as usize);
+                        let hfx = ((coord.frac_x as u32) << 1) & 0xFF;
+                        let (mut r, mut g, mut b) = blend_bilinear_rgb(
+                            analog_512[off],
+                            analog_512[off + 1],
+                            analog_512[off + ANALOG_W],
+                            analog_512[off + ANALOG_W + 1],
+                            hfx,
+                            fy_s,
+                        );
+                        let luma = ((r * 77 + g * 150 + b * 29) >> 8).min(255);
+                        let scan_mul =
+                            scan_lut[(coord.frac_y >> 2) as usize][(luma >> 2) as usize] as u32;
+                        let sv = (scan_mul * vignette[idx] as u32) >> 8;
+                        (r, g, b) =
+                            apply_packed_phosphor_sv(r, g, b, packed_phosphor[luma as usize], sv);
+                        if use_mask {
+                            let (mr, mg, mb) =
+                                mask_tile[(dst_y % MASK_TILE_ROWS) * SCREEN_W + dst_x];
+                            let lift = MASK_LIFT_LUT[luma as usize] as u32;
+                            (r, g, b) =
+                                apply_swar_mask_lift(r, g, b, pack_mask_u64(mr, mg, mb), lift);
+                        }
+                        let gr = gamma_lut_1024[(r & 1023) as usize] as u32;
+                        let gg = gamma_lut_1024[(g & 1023) as usize] as u32;
+                        let gb = gamma_lut_1024[(b & 1023) as usize] as u32;
+                        pack_rgb_unchecked(gr, gg, gb)
+                    };
+                    assert_eq!(
+                        got_512[idx], exp,
+                        "curved signal mismatch mode={mode:?} at ({dst_x},{dst_y})"
+                    );
+                }
+            }
+        }
+
+        // 3. apply_phosphor_bloom exact pre-filter matches unskipped naive 2-pass reference.
+        let bloom_w = 256usize;
+        let bloom_h = 8usize;
+        let mut bloom_src = vec![0u32; bloom_w * bloom_h];
+        for x in 0..bloom_w {
+            // Row 0: NES sky blue 0x5C94FC (tests 2-channel 0x80 false positives)
+            bloom_src[x] = 0x005C_94FC;
+            // Row 1: sweep around luma threshold 180..255
+            let v = (180 + (x % 76)) as u32;
+            bloom_src[bloom_w + x] = (v << 16) | (v << 8) | v;
+            // Row 2: bright white pixels feeding into midtone carry-reset pixels
+            bloom_src[2 * bloom_w + x] = match x % 7 {
+                0 => 0x00FF_FFFF,
+                1 => 0x00C0_C0C0,
+                2 => 0x0080_FFFF,
+                3 => 0x00FF_C050,
+                4 => 0x0056_FFFF,
+                _ => 0x0010_2030,
+            };
+            // Row 3: high-bleed boundary pixels (channels near 64..128)
+            bloom_src[3 * bloom_w + x] = match x % 5 {
+                0 => 0x0057_FFFF,
+                1 => 0x0040_FFFE,
+                2 => 0x00FF_55FF,
+                3 => 0x00FE_FE80,
+                _ => 0x00C8_C8C8,
+            };
+            // Row 4..7: deterministic pseudo-random stress mix
+            for row in 4..bloom_h {
+                let s = ((row * 131 + x * 97) & 0xFF) as u32;
+                let r = s.wrapping_add(120) & 0xFF;
+                let g = (s.wrapping_mul(3)).wrapping_add(80) & 0xFF;
+                let b = (s.wrapping_mul(5)).wrapping_add(40) & 0xFF;
+                bloom_src[row * bloom_w + x] = (r << 16) | (g << 8) | b;
+            }
+        }
+        let naive_bloom = |buf: &mut [u32], width: usize, height: usize, strength: u32| {
+            if strength == 0 {
+                return;
+            }
+            let bleed = (strength * 16 / 100).min(15);
+            if bleed == 0 {
+                return;
+            }
+            for y in 0..height {
+                let row = &mut buf[y * width..(y + 1) * width];
+                let (mut cr, mut cg, mut cb) = (0u32, 0u32, 0u32);
+                for slot in row.iter_mut() {
+                    let px = *slot;
+                    let (r, g, b) = ((px >> 16) & 0xFF, (px >> 8) & 0xFF, px & 0xFF);
+                    if (cr | cg | cb) != 0 {
+                        *slot = ((r + cr).min(255) << 16)
+                            | ((g + cg).min(255) << 8)
+                            | (b + cb).min(255);
+                        cr >>= 1;
+                        cg >>= 1;
+                        cb >>= 1;
+                    }
+                    let br = ((r + g + b) * 85) >> 8;
+                    if br > 180 {
+                        let ex = br - 180;
+                        cr = (r * ex * bleed) >> 16;
+                        cg = (g * ex * bleed) >> 16;
+                        cb = (b * ex * bleed) >> 16;
+                    }
+                }
+                cr = 0;
+                cg = 0;
+                cb = 0;
+                for slot in row.iter_mut().rev() {
+                    let px = *slot;
+                    let (r, g, b) = ((px >> 16) & 0xFF, (px >> 8) & 0xFF, px & 0xFF);
+                    if (cr | cg | cb) != 0 {
+                        *slot = ((r + cr).min(255) << 16)
+                            | ((g + cg).min(255) << 8)
+                            | (b + cb).min(255);
+                        cr >>= 2;
+                        cg >>= 2;
+                        cb >>= 2;
+                    }
+                    let br = ((r + g + b) * 85) >> 8;
+                    if br > 180 {
+                        let ex = br - 180;
+                        cr = (r * ex * bleed) >> 16;
+                        cg = (g * ex * bleed) >> 16;
+                        cb = (b * ex * bleed) >> 16;
+                    }
+                }
+            }
+        };
+        for strength in [0u32, 15, 24, 25, 35, 45, 55, 56, 70, 100] {
+            let mut got = bloom_src.clone();
+            let mut exp = bloom_src.clone();
+            apply_phosphor_bloom(&mut got, bloom_w, bloom_h, strength);
+            naive_bloom(&mut exp, bloom_w, bloom_h, strength);
+            assert_eq!(got, exp, "phosphor bloom mismatch at strength={strength}");
+        }
+
+        // 4. Halation branchless tile upsample preserves top alpha byte and matches reference math.
+        let mut hal_buf = vec![0xAA00_0000u32; SCREEN_W * SCREEN_H];
+        hal_buf[200 * SCREEN_W + 300] = 0xAAFF_FFFF;
+        hal_buf[201 * SCREEN_W + 301] = 0xAAFF_E0C0;
+        hal_buf[400 * SCREEN_W + 898] = 0xAAFF_FFFF; // exercises 4-pixel tail tile
+        let mut hal_got = hal_buf.clone();
+        let mut scratch = CrtGlowScratch::new();
+        apply_crt_halation_glow(&mut hal_got, &mut scratch, 60);
+        assert!(
+            hal_got.iter().all(|&px| (px & 0xFF00_0000) == 0xAA00_0000),
+            "halation glow must preserve top alpha byte"
+        );
+        // Recompute expected upsample independently using the blurred scratch grid.
+        let base_gain = (60u32 * 115) / 100;
+        let mut total_peak = 0u32;
+        let mut ref_scratch = CrtGlowScratch::new();
+        for gy in 0..GLOW_ROWS {
+            let py0 = (gy * GLOW_CELL + 1).min(SCREEN_H - 1) * SCREEN_W;
+            let py1 = (gy * GLOW_CELL + 5).min(SCREEN_H - 1) * SCREEN_W;
+            for gx in 0..GLOW_COLS {
+                let xb = gx * GLOW_CELL;
+                let xs = [
+                    (xb + 1).min(SCREEN_W - 1),
+                    (xb + 3).min(SCREEN_W - 1),
+                    (xb + 5).min(SCREEN_W - 1),
+                    (xb + 7).min(SCREEN_W - 1),
+                ];
+                let (mut sr_s, mut sg_s, mut sb_s) = (0u32, 0u32, 0u32);
+                let (mut mr, mut mg, mut mb) = (0u32, 0u32, 0u32);
+                for py in [py0, py1] {
+                    for x in xs {
+                        let p = hal_buf[py + x];
+                        let (r, g, b) = ((p >> 16) & 0xFF, (p >> 8) & 0xFF, p & 0xFF);
+                        sr_s += r;
+                        sg_s += g;
+                        sb_s += b;
+                        mr = mr.max(r);
+                        mg = mg.max(g);
+                        mb = mb.max(b);
+                    }
+                }
+                let sr = (mr * 3 + (sr_s >> 3)) >> 2;
+                let sg = (mg * 3 + (sg_s >> 3)) >> 2;
+                let sb = (mb * 3 + (sb_s >> 3)) >> 2;
+                let peak = sr.max(sg).max(sb);
+                let idx = gy * GLOW_COLS + gx;
+                if peak > 36 {
+                    let ks = ((peak - 36) * 256 / (255 - 36)).min(256);
+                    let wr = ((sr * ks * 266) >> 16) as u16;
+                    let wg = ((sg * ks * 256) >> 16) as u16;
+                    let wb = ((sb * ks * 270) >> 16) as u16;
+                    ref_scratch.down_r[idx] = wr;
+                    ref_scratch.down_g[idx] = wg;
+                    ref_scratch.down_b[idx] = wb;
+                    total_peak += (wr.max(wg).max(wb) as u32).min(256);
+                }
+            }
+        }
+        for _ in 0..2 {
+            blur_glow_pass_2d(
+                &mut ref_scratch.down_r,
+                &mut ref_scratch.down_g,
+                &mut ref_scratch.down_b,
+                &mut ref_scratch.tmp_r,
+                &mut ref_scratch.tmp_g,
+                &mut ref_scratch.tmp_b,
+            );
+        }
+        let gain =
+            (base_gain * 112 / (48 + (total_peak / (GLOW_LEN as u32)).min(256))).clamp(1, 220);
+        let mut hal_exp = hal_buf.clone();
+        for py in 0..SCREEN_H {
+            let ty = py >> 3;
+            let wy1 = (py & 7) as u32;
+            let wy0 = 8 - wy1;
+            for px_x in 0..SCREEN_W {
+                let tx = px_x >> 3;
+                let wx1 = (px_x & 7) as u32;
+                let wx0 = 8 - wx1;
+                let samp = |gx: usize| {
+                    let i0 = ty * GLOW_COLS + gx;
+                    let i1 = (ty + 1) * GLOW_COLS + gx;
+                    (
+                        (((ref_scratch.down_r[i0] as u32 * wy0
+                            + ref_scratch.down_r[i1] as u32 * wy1)
+                            >> 3)
+                            * gain)
+                            >> 8,
+                        (((ref_scratch.down_g[i0] as u32 * wy0
+                            + ref_scratch.down_g[i1] as u32 * wy1)
+                            >> 3)
+                            * gain)
+                            >> 8,
+                        (((ref_scratch.down_b[i0] as u32 * wy0
+                            + ref_scratch.down_b[i1] as u32 * wy1)
+                            >> 3)
+                            * gain)
+                            >> 8,
+                    )
+                };
+                let (l0r, l0g, l0b) = samp(tx);
+                let (l1r, l1g, l1b) = samp(tx + 1);
+                let gr = (l0r * wx0 + l1r * wx1) >> 3;
+                let gg = (l0g * wx0 + l1g * wx1) >> 3;
+                let gb = (l0b * wx0 + l1b * wx1) >> 3;
+                let px = hal_exp[py * SCREEN_W + px_x];
+                if (gr | gg | gb) != 0 {
+                    let (r, g, b) = ((px >> 16) & 0xFF, (px >> 8) & 0xFF, px & 0xFF);
+                    let nr = (r + ((gr * (256 - ((r * 192) >> 8))) >> 8)).min(255);
+                    let ng = (g + ((gg * (256 - ((g * 192) >> 8))) >> 8)).min(255);
+                    let nb = (b + ((gb * (256 - ((b * 192) >> 8))) >> 8)).min(255);
+                    hal_exp[py * SCREEN_W + px_x] =
+                        (px & 0xFF00_0000) | (nr << 16) | (ng << 8) | nb;
+                }
+            }
+        }
+        assert_eq!(hal_got, hal_exp, "halation branchless upsample mismatch");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_rendering_paths_match_scalar_bit_exact() {
+        if !(std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("bmi2"))
+        {
+            return;
+        }
+        let input = synthetic_frame();
+        let dt_curved = build_test_distortion_table(true);
+        let packed_curved = PackedDistortionTable::from_distortion_table(&dt_curved);
+        let vignette = Vec::from_iter((0..SCREEN_W * SCREEN_H).map(|i| 175 + (i % 81) as u16));
+        let (_, mask_tile) = build_test_mask_and_tile(&CrtMaskMode::SlotMask, 65);
+        let mut p256_s = Vec::new();
+        let mut p512_s = Vec::new();
+        let mut out_s = Vec::new();
+        let mut p256_a = Vec::new();
+        let mut p512_a = Vec::new();
+        let mut out_a = Vec::new();
+        for mode in [
+            CrtSignalMode::NtscComposite,
+            CrtSignalMode::RfChannel3,
+            CrtSignalMode::VhsTape,
+            CrtSignalMode::RgbPvm,
+        ] {
+            let cfg = CrtConfig {
+                signal_mode: mode,
+                color_saturation: 12,
+                ..CrtConfig::default()
+            };
+            crt_filter_signal_packed_scalar(
+                &input,
+                &mut p256_s,
+                &mut p512_s,
+                &mut out_s,
+                &vignette,
+                &packed_curved,
+                &cfg,
+                &mask_tile,
+                2,
+                false,
+            );
+            unsafe {
+                crt_filter_signal_packed_avx2(
+                    &input,
+                    &mut p256_a,
+                    &mut p512_a,
+                    &mut out_a,
+                    &vignette,
+                    &packed_curved,
+                    &cfg,
+                    &mask_tile,
+                    2,
+                    false,
+                );
+            }
+            assert_eq!(out_a, out_s, "CRT signal AVX2 mismatch for {mode:?}");
+        }
+
+        let mut bl_s = out_s.clone();
+        let mut bl_a = out_a.clone();
+        apply_phosphor_bloom_scalar(&mut bl_s, SCREEN_W, SCREEN_H, 60);
+        unsafe {
+            apply_phosphor_bloom_avx2(&mut bl_a, SCREEN_W, SCREEN_H, 60);
+        }
+        assert_eq!(bl_a, bl_s, "bloom AVX2 mismatch");
+
+        let mut sc_s = CrtGlowScratch::new();
+        let mut sc_a = CrtGlowScratch::new();
+        apply_crt_halation_glow_scalar(&mut bl_s, &mut sc_s, 65);
+        unsafe {
+            apply_crt_halation_glow_avx2(&mut bl_a, &mut sc_a, 65);
+        }
+        assert_eq!(bl_a, bl_s, "halation AVX2 mismatch");
     }
 }

@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +53,8 @@ impl DesktopMenuAction {
     }
 }
 
+static ACTION_QUEUE_LEN: AtomicUsize = AtomicUsize::new(0);
+
 fn action_queue() -> &'static Mutex<VecDeque<DesktopMenuAction>> {
     static QUEUE: OnceLock<Mutex<VecDeque<DesktopMenuAction>>> = OnceLock::new();
     QUEUE.get_or_init(|| Mutex::new(VecDeque::new()))
@@ -60,12 +63,14 @@ fn action_queue() -> &'static Mutex<VecDeque<DesktopMenuAction>> {
 pub fn enqueue_desktop_action(action: DesktopMenuAction) {
     if let Ok(mut guard) = action_queue().lock() {
         guard.push_back(action);
+        ACTION_QUEUE_LEN.fetch_add(1, Ordering::Release);
     }
 }
 
 pub fn clear_desktop_actions() {
     if let Ok(mut guard) = action_queue().lock() {
         guard.clear();
+        ACTION_QUEUE_LEN.store(0, Ordering::Release);
     }
 }
 
@@ -85,6 +90,7 @@ mod imp {
         fn oxidenes_macos_attach_window_drop(ns_window_ptr: *mut c_void);
         fn oxidenes_macos_pop_menu_action() -> i32;
         fn oxidenes_macos_pop_open_path(buf: *mut c_char, cap: usize) -> bool;
+        fn oxidenes_macos_has_pending_events() -> bool;
         fn oxidenes_macos_pick_rom_file(
             initial_dir_utf8: *const c_char,
             out_buf: *mut c_char,
@@ -133,7 +139,10 @@ mod imp {
     }
 
     pub fn drain_native_events(out: &mut Vec<DesktopMenuAction>) {
-        let mut path_buf = vec![0u8; 4096];
+        if !unsafe { oxidenes_macos_has_pending_events() } {
+            return;
+        }
+        let mut path_buf = [0u8; 4096];
         loop {
             let ok = unsafe {
                 oxidenes_macos_pop_open_path(path_buf.as_mut_ptr() as *mut c_char, path_buf.len())
@@ -435,14 +444,22 @@ pub fn set_background_worker_qos() {
     imp::set_background_worker_qos();
 }
 
-pub fn poll_platform_events() -> Vec<DesktopMenuAction> {
-    let mut actions = Vec::new();
-    if let Ok(mut guard) = action_queue().lock() {
-        while let Some(action) = guard.pop_front() {
-            actions.push(action);
+pub fn poll_platform_events_into(actions: &mut Vec<DesktopMenuAction>) {
+    actions.clear();
+    if ACTION_QUEUE_LEN.load(Ordering::Acquire) > 0 {
+        if let Ok(mut guard) = action_queue().lock() {
+            while let Some(action) = guard.pop_front() {
+                actions.push(action);
+            }
+            ACTION_QUEUE_LEN.store(0, Ordering::Release);
         }
     }
-    imp::drain_native_events(&mut actions);
+    imp::drain_native_events(actions);
+}
+
+pub fn poll_platform_events() -> Vec<DesktopMenuAction> {
+    let mut actions = Vec::new();
+    poll_platform_events_into(&mut actions);
     actions
 }
 
