@@ -130,7 +130,7 @@ On first launch with zero external cartridges, **MetaOS** boots inside the CRT t
 | **Fast Forward (4x, hold)** | `Tab` | **Hold `R2 / RT`** |
 | **Select Save Slot (`1..5`)** | `1..5`, `Ctrl/Cmd+1..5`, `F2-F4, F6` | Pause `L1/R1` / `LF/RT` or TV `CH - / +` |
 | **Pause / Resume & Quick Actions** | `Esc`, `Ctrl/Cmd+P`, Right-Click, `[MENU]` | `Home/Guide` or Tap `Start+Select` (toggles both ways) |
-| **Eject Cartridge -> MetaOS** | `Ctrl/Cmd+E` or Pause > Eject | Hold `Start+Select` (~1s) |
+| **Main Menu (Eject -> MetaOS)** | `Ctrl/Cmd+E` or Pause > `MAIN MENU` | Hold `Start+Select` (~1s) |
 | **Reset Game (with Rewind Undo)** | `F7 (x2)` or `Ctrl/Cmd+R` | Pause > `RESET GAME` (x2) |
 | **Play `OXIDE 3D` / `OXIDE RUNNER`** | `Ctrl/Cmd+D` / `Ctrl/Cmd+T` | MetaOS Home Quick Launch |
 | **Save PNG Screenshot** | `F8` or `Ctrl/Cmd+Shift+P` | Pause > `SCREENSHOT` |
@@ -221,7 +221,7 @@ Cycle live with **`Alt + F1`**, **CRT Settings > PRESET**, headless `menu:preset
 2. **Centralized Symlink Vault (`~/.nes-emulator/roms/`)**: Pick **Find My Games** once or drag-and-drop `.nes` / `.zip` files onto the TV. A non-blocking background scan indexes cartridges via symlinks and `.nes.link` pointers with CRC32 deduplication and automatic broken-link self-healing.
 3. **1980s Full-Screen CRT Virtual Keyboard**: Push **`Up`** onto **`SEARCH:`** and press **`A`** (or press **`X`/`North`**, or click **`SEARCH:`**) in **All Games** for D-pad search entry (`A-Z`, `0-9`, `SPC`, `RUB`, `CLR`, `QWE`/`ABC`, `END`); Game Genie entry uses its 16-letter deck (`A,E,G,I,K,L,N,O,P,S,T,U,V,X,Y,Z`, plus `RUB`, `CLR`, `END`).
 4. **Full Mouse UX Support**: Right-click the CRT (or click the wake-on-move **`[MENU]`** pill) to pause, click or drag 10-tick OSD sliders, click **`[X]`** to clear search, click **`[UP ..]`** to navigate folders, and click every live front-panel TV button.
-5. **Unified 13-Item Pause & Quick Actions Modal**: Includes `Resume Game`, `Save State <N>`, `Load State <N>` (stays paused on empty slots), `Screenshot`, `VOL < ###% >`, `CRT: <FILTER>`, `TV: <THEME>`, two-step `Reset Game` (with automatic rewind undo snapshot), `Favorite`, inline **`Settings & Controls >`**, **`Tools & Extras >`** (Game Genie Cheats, LAN Netplay, Achievements, Lua 5.4 Scripts, `.nrec`/FM2 Recording), **`Shortcuts & Help >`**, and gold **`Eject Cartridge`** back to MetaOS.
+5. **Unified 13-Item Pause & Quick Actions Modal**: Includes `Resume Game`, `Save State <N>`, `Load State <N>` (stays paused on empty slots), `Screenshot`, `VOL < ###% >`, `CRT: <FILTER>`, `TV: <THEME>`, two-step `Reset Game` (with automatic rewind undo snapshot), `Favorite`, inline **`Settings & Controls >`**, **`Tools & Extras >`** (Game Genie Cheats, LAN Netplay, Achievements, Lua 5.4 Scripts, `.nrec`/FM2 Recording), **`Shortcuts & Help >`**, and gold **`MAIN MENU`** back to MetaOS. All menus and prompts start in keyboard mode and switch exclusively to controller mappings on the first controller button press (ignoring OS modifier chords).
 
 ---
 

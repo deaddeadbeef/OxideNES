@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.3.76] - 2026-12-25
+
+### Changed
+- **First-Button-Press Controller Detection**: Default `prompt_mode` to `Keyboard` on launch instead of `gp.is_connected()`, switch to `Gamepad` on the very first real controller press (button, D-pad, trigger, or stick tilt) with same-frame event capture across Menu, Pause, Input Rebind, Help Overlay, and Gameplay (`poll_menu_input`, `step_input_rebind_capture`, `handle_input`), and ignore pure modifier keys plus OS shortcut chords (`Cmd/Super`, `Alt/Opt`, `Ctrl`) so actions like macOS `Cmd+Shift+4` never flip controller UI back to keyboard prompts.
+- **Exclusive Controller vs Keyboard UI & `MAIN MENU` Labeling**: Split `InputSettings` into 2 device-exclusive tabs (`[PAD 1]` / `[PAD 2]` vs `[KB P1]` / `[KB P2]`) with automatic P1/P2 sync when switching devices, split `Pause > SHORTCUTS & HELP` into `CONTROLLER MAPPING` vs `KEYBOARD MAPPING`, isolate `F12` Help Overlay, Settings control row preset (`[NINTENDO]`/`[MODERN]` vs `[WASD+J/K]`/`[ARROWS+ZX]`), Pause subhints, sub-modals (`Achievements`, `Cheats` with gamepad delete, `Netplay`, `Tools`), Reset undo toasts, and update banner. Renamed Pause `EJECT CARTRIDGE` to `MAIN MENU` (`HOLD ST+SL` on controller, `CMD+E`/`CTL+E` on keyboard) and the hold-to-exit bar to `RETURNING TO MAIN MENU`.
+
 ## [0.3.75] - 2026-12-25
 
 ### Added

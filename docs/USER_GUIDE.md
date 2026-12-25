@@ -131,11 +131,13 @@ Selecting a `.nes` file, `.zip` archive, or virtual `.nes.link` pack entry with 
 
 You can eject an active cartridge back to **MetaOS Home** (automatically saving battery-backed SRAM) in any of five ways:
 
-1. **Pause Menu**: Press `Esc` (or `Ctrl+P` / `Cmd+P`), choose **Eject Cartridge** at the bottom of the Pause Menu, and press `Enter` / `K` (or left-click it).
+1. **Pause Menu**: Press `Esc` (or `Ctrl+P` / `Cmd+P`), choose **MAIN MENU** at the bottom of the Pause Menu, and press `Enter` / `K` (or left-click it).
 2. **Shortcut / Menu Bar**: Press `Cmd+E` (`Emulation > Eject Cartridge`) or `Cmd+W` (`File > Close ROM to MetaOS`) on macOS, or `Ctrl+E` / `Ctrl+W` on Windows and Linux.
 3. **CRT TV Front Panel**: Click the TV bezel's **POWER** button at any time during gameplay.
-4. **Controller Pause Menu**: Press `Home`/`Guide` or quick-tap `Start+Select` during gameplay to open the Pause & Quick Actions menu and select **Eject Cartridge**.
-5. **Controller Combo**: Hold `Start+Select` for ~1 second during gameplay until the **EJECTING CARTRIDGE** bar fills.
+4. **Controller Pause Menu**: Press `Home`/`Guide` or quick-tap `Start+Select` during gameplay to open the Pause & Quick Actions menu and select **MAIN MENU**.
+5. **Controller Combo**: Hold `Start+Select` for ~1 second during gameplay until the **RETURNING TO MAIN MENU** bar fills.
+
+> **Automatic Controller vs Keyboard Prompts:** OxideNES starts in keyboard UI mode and switches exclusively to controller mappings and prompts on your first controller button press (ignoring pure modifier keys and OS chords like `Cmd+Shift+4`). Pressing any normal keyboard key switches prompts back to keyboard mappings.
 
 You can also launch a specific ROM or `.zip` archive directly (including symlinks and `.nes.link` pointers):
 
@@ -212,9 +214,9 @@ Desktop & gameplay shortcuts (Windows `Ctrl` and macOS `Cmd` / Menu Bar):
 
 | Key / Shortcut | Action |
 | --- | --- |
-| Escape | Pause menu (`Eject Cartridge` to return to MetaOS) |
-| Ctrl+E / Cmd+E | Eject cartridge to MetaOS Home (auto-saves SRAM) |
-| Ctrl+W / Cmd+W | Eject / Close ROM to MetaOS Home (auto-saves SRAM) |
+| Escape | Pause menu (`MAIN MENU` to return to MetaOS) |
+| Ctrl+E / Cmd+E | Return to MetaOS `MAIN MENU` (auto-saves SRAM) |
+| Ctrl+W / Cmd+W | Return to MetaOS `MAIN MENU` (auto-saves SRAM) |
 | Ctrl+O / Cmd+O | Add extra ROM or folder via native picker |
 | Ctrl+Shift+O / Cmd+Shift+O | Link / watch ROM folder via native picker |
 | Ctrl+T / Cmd+T | Launch `OXIDE RUNNER` |
@@ -248,7 +250,7 @@ Desktop & gameplay shortcuts (Windows `Ctrl` and macOS `Cmd` / Menu Bar):
 | Hold `L2` / `LT` or Hold `L1 + R1` | VCR Rewind while held (`1x -> 2x -> 4x`); release to resume |
 | Hold `R2` / `RT` | Fast forward (4x) while held |
 | Start+Select tap (or Guide/Home) | Toggle Pause & Quick Actions menu open or resumed |
-| Start+Select held (~1s) | Eject cartridge back to MetaOS Home from gameplay or Pause |
+| Start+Select held (~1s) | Return to MetaOS `MAIN MENU` from gameplay or Pause |
 
 ## Data Locations
 
