@@ -607,7 +607,7 @@ def assemble_bundle(
     resources_dir.mkdir(parents=True, exist_ok=True)
 
     plist_text = INFO_PLIST_TEMPLATE.read_text(encoding="utf-8").replace("@VERSION@", version)
-    (contents / "Info.plist").write_text(plist_text, encoding="utf-8")
+    (contents / "Info.plist").write_text(plist_text, encoding="utf-8", newline="\n")
     (contents / "PkgInfo").write_bytes(b"APPL????")
 
     target_bin = macos_dir / "oxidenes"
