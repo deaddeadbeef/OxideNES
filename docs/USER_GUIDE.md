@@ -134,7 +134,7 @@ You can eject an active cartridge back to **MetaOS Home** (automatically saving 
 1. **Pause Menu**: Press `Esc` (or `Ctrl+P` / `Cmd+P`), choose **MAIN MENU** at the bottom of the Pause Menu, and press `Enter` / `K` (or left-click it).
 2. **Shortcut / Menu Bar**: Press `Cmd+E` (`Emulation > Eject Cartridge`) or `Cmd+W` (`File > Close ROM to MetaOS`) on macOS, or `Ctrl+E` / `Ctrl+W` on Windows and Linux.
 3. **CRT TV Front Panel**: Click the TV bezel's **POWER** button at any time during gameplay.
-4. **Controller Pause Menu**: Press `Home`/`Guide` or quick-tap `Start+Select` during gameplay to open the Pause & Quick Actions menu and select **MAIN MENU**.
+4. **Controller Pause Menu**: Press `R3` (Right Stick click), quick-tap `Start+Select`, or press `Home`/`Guide` during gameplay to open the Pause & Quick Actions menu and select **MAIN MENU**.
 5. **Controller Combo**: Hold `Start+Select` for ~1 second during gameplay until the **RETURNING TO MAIN MENU** bar fills.
 
 > **Automatic Controller vs Keyboard Prompts:** OxideNES starts in keyboard UI mode and switches exclusively to controller mappings and prompts on your first controller button press (ignoring pure modifier keys and OS chords like `Cmd+Shift+4`). Pressing any normal keyboard key switches prompts back to keyboard mappings.
@@ -249,8 +249,10 @@ Desktop & gameplay shortcuts (Windows `Ctrl` and macOS `Cmd` / Menu Bar):
 | Tap `R1` / `RB` | Quick Save current slot during gameplay |
 | Hold `L2` / `LT` or Hold `L1 + R1` | VCR Rewind while held (`1x -> 2x -> 4x`); release to resume |
 | Hold `R2` / `RT` | Fast forward (4x) while held |
-| Start+Select tap (or Guide/Home) | Toggle Pause & Quick Actions menu open or resumed |
+| `R3` (Right Stick click), `Start+Select` tap, or `Guide`/`Home` | Toggle Pause & Quick Actions menu open or resumed |
 | Start+Select held (~1s) | Return to MetaOS `MAIN MENU` from gameplay or Pause |
+
+> **macOS Controller Home Button & Focus Loss:** `OxideNES.app` declares macOS Game Mode and `ExtendedGamepad` support and sets `GCSystemGestureStateDisabled` on controller system buttons to suppress Control Center and Games overlay popups. If any OS overlay still steals focus during single-player gameplay, OxideNES automatically pauses and clears held buttons (`PAUSED (FOCUS LOST)`). For a zero-conflict single-button Pause on any Mac, press `R3` (Right Stick click) or quick-tap `Start+Select`. To let macOS send the physical `Home` button directly to OxideNES, open `System Settings > Game Controllers` and turn off `Controller Shortcuts` (`Enable Home Button Actions`, or add `OxideNES` under `Home Button Overrides` on newer macOS releases).
 
 ## Data Locations
 

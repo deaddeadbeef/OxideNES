@@ -877,6 +877,7 @@ pub struct CompiledControllerBindings {
     pub unbound_lt2: bool,
     pub unbound_rt: bool,
     pub unbound_rt2: bool,
+    pub unbound_r3: bool,
 }
 
 impl CompiledControllerBindings {
@@ -901,6 +902,7 @@ impl CompiledControllerBindings {
             unbound_lt2: is_unbound(GilrsButton::LeftTrigger2),
             unbound_rt: is_unbound(GilrsButton::RightTrigger),
             unbound_rt2: is_unbound(GilrsButton::RightTrigger2),
+            unbound_r3: is_unbound(GilrsButton::RightThumb),
         }
     }
 
@@ -1278,5 +1280,16 @@ mod tests {
         let fast_poll = compiled.poll_controller(false, is_btn, 0.0, 0.0, &mut s_fast, true);
         assert_eq!(fast_poll, ref_poll);
         assert_eq!(s_fast, s_ref);
+    }
+
+    #[test]
+    fn compiled_controller_bindings_tracks_unbound_r3() {
+        let mut bindings = ControllerBindings::default();
+        let compiled_default = CompiledControllerBindings::from_bindings(&bindings);
+        assert!(compiled_default.unbound_r3);
+
+        bindings.turbo_b = "RightThumb".to_string();
+        let compiled_bound = CompiledControllerBindings::from_bindings(&bindings);
+        assert!(!compiled_bound.unbound_r3);
     }
 }

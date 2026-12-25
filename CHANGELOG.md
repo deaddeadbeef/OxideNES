@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.3.77] - 2026-12-25
+
+### Fixed
+- **macOS Controller Home System-Gesture Suppression & Native Home Bridge**: Declared `LSSupportsGameMode`, `GCSupportsControllerUserInteraction`, and `GCSupportedGameControllers` (`ExtendedGamepad`) in `macos/Info.plist.in` (verified by `build_macos_bundle.py`), linked `GameController.framework`, set `GCSystemGestureStateDisabled` on controller system buttons (`buttonHome`, `buttonMenu`, `buttonOptions`, and physical input profile buttons) in `macos/oxidenes_macos.m` to suppress macOS Control Center / Games overlay popups, and added `oxidenes_macos_is_controller_home_down` so Xbox/Bluetooth `AC Home` presses work when delivered to OxideNES while remaining ignored when unfocused.
+- **Auto-Pause on App Focus Loss**: Added `DesktopMenuAction::AppDeactivated` triggered by `NSApplicationDidResignActiveNotification` so losing focus during unpaused single-player gameplay cancels active VCR rewind, clears held joypad inputs, and opens Pause (`PAUSED (FOCUS LOST)`), while leaving TV standby, already-paused games, Netplay, and replay playback untouched.
+
+### Changed
+- **Conflict-Free `R3` Controller Pause Shortcut**: Added unbound `R3` (`Button::RightThumb`, Right Stick click) as a single-button Pause/Resume and Help-dismiss toggle alongside `Start+Select` tap and `Home` (tracked via `CompiledControllerBindings::unbound_r3`, keeping `R3` rebindable in `InputSettings`), updated `Pause > SHORTCUTS & HELP` and `F12` Help labels from `HOME` to `R3`, and documented macOS `System Settings > Game Controllers > Controller Shortcuts` in `docs/USER_GUIDE.md`.
+
 ## [0.3.76] - 2026-12-25
 
 ### Changed

@@ -129,7 +129,7 @@ On first launch with zero external cartridges, **MetaOS** boots inside the CRT t
 | **Multi-Speed VCR Rewind (hold)** | `Backspace` | **Hold `L2 / LT`** or **Hold `L1 + R1`** (`1x -> 2x -> 4x`) |
 | **Fast Forward (4x, hold)** | `Tab` | **Hold `R2 / RT`** |
 | **Select Save Slot (`1..5`)** | `1..5`, `Ctrl/Cmd+1..5`, `F2-F4, F6` | Pause `L1/R1` / `LF/RT` or TV `CH - / +` |
-| **Pause / Resume & Quick Actions** | `Esc`, `Ctrl/Cmd+P`, Right-Click, `[MENU]` | `Home/Guide` or Tap `Start+Select` (toggles both ways) |
+| **Pause / Resume & Quick Actions** | `Esc`, `Ctrl/Cmd+P`, Right-Click, `[MENU]` | `R3` (Right Stick), Tap `Start+Select`, or `Home/Guide` |
 | **Main Menu (Eject -> MetaOS)** | `Ctrl/Cmd+E` or Pause > `MAIN MENU` | Hold `Start+Select` (~1s) |
 | **Reset Game (with Rewind Undo)** | `F7 (x2)` or `Ctrl/Cmd+R` | Pause > `RESET GAME` (x2) |
 | **Play `OXIDE 3D` / `OXIDE RUNNER`** | `Ctrl/Cmd+D` / `Ctrl/Cmd+T` | MetaOS Home Quick Launch |

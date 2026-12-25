@@ -37,9 +37,9 @@ use oxidenes::input_mapping::{
 };
 use oxidenes::joypad::JoypadButton;
 use oxidenes::macos_app::{
-    attach_window_file_drop, configure_window_presenter, init_platform_app, open_external_url,
-    poll_platform_events_into, present_platform_frame, primary_screen_size, reveal_local_folder,
-    DesktopMenuAction,
+    attach_window_file_drop, configure_window_presenter, init_platform_app,
+    is_controller_home_down, open_external_url, poll_platform_events_into, present_platform_frame,
+    primary_screen_size, reveal_local_folder, DesktopMenuAction,
 };
 use oxidenes::metaos::{
     discover_folder_bookmarks, discover_save_slots, filter_shelf_entries,
@@ -13761,7 +13761,7 @@ fn render_pause_ui_to_fb(
                 draw_text_centered_8x8(fb, "CONTROLLER SHORTCUTS", 14, MENU_GOLD);
 
                 let pad_shortcuts: [(&str, &str); 7] = [
-                    ("PAUSE/PLAY", "ST+SL / HOME"),
+                    ("PAUSE/PLAY", "ST+SL / R3"),
                     ("MAIN MENU", "HOLD ST+SEL 1S"),
                     ("QUICK SAVE", "TAP R1 / RB"),
                     ("LOAD STATE", "PAUSE > LOAD"),
@@ -14559,7 +14559,7 @@ fn render_help_overlay_on_composite(
         );
         y1 += 32;
         for line in [
-            "ST+SEL / HOME   PAUSE MENU",
+            "ST+SEL / R3     PAUSE MENU",
             "HOLD ST+SEL 1S  MAIN MENU",
             "A / START       CONFIRM",
             "B               BACK / CLOSE",
@@ -14592,7 +14592,7 @@ fn render_help_overlay_on_composite(
             y2 += 30;
         }
 
-        let footer = "PRESS A, B, START OR HOME TO CLOSE";
+        let footer = "PRESS A, B, START OR R3 TO CLOSE";
         let fx = SCREEN_X + SCREEN_W.saturating_sub(crt_hud_text_width(footer)) / 2;
         draw_crt_hud_text(composite_buffer, footer, fx, SCREEN_Y + 592, dim, 255);
     } else {
@@ -15739,6 +15739,7 @@ fn step_input_rebind_capture(
     explicit_config_path: Option<&Path>,
     save_default_config: bool,
     cancel_capture: bool,
+    native_home_pressed: bool,
     gamepad_event_seen: &mut bool,
 ) -> Option<MenuSound> {
     let mut captured = false;
@@ -15791,6 +15792,17 @@ fn step_input_rebind_capture(
             }
         }
     } else {
+        if native_home_pressed {
+            *gamepad_event_seen = true;
+            if let Some(ref mut g) = gilrs {
+                while g.next_event().is_some() {}
+            }
+            state.waiting_for_input = false;
+            state.capture_timer = 0;
+            state.conflict_message = Some("REBIND CANCELED".to_string());
+            state.conflict_timer = 60;
+            return Some(MenuSound::Back);
+        }
         let bind_idx = state.selected.saturating_sub(1).min(5);
         if let Some(ref mut g) = gilrs {
             let start_btn = gilrs_button_from_binding_name(&state.bindings.controller_p1.start)
@@ -16182,6 +16194,7 @@ fn main() {
     let mut tv_ch_hold_frames: u32 = 0;
     let mut f7_reset_arm_timer: u32 = 0;
     let mut prompt_mode = InputPromptMode::Keyboard;
+    let mut prev_native_home_down = false;
     let mut mouse_scroll_accum: f32 = 0.0;
     let mut mouse_hud_wake_timer: u32 = 0;
     let mut last_mouse_frame_pos: Option<(usize, usize)> = None;
@@ -16697,7 +16710,11 @@ fn main() {
         f7_reset_arm_timer = f7_reset_arm_timer.saturating_sub(1);
         let mut gamepad_event_seen = false;
         let kb_active_now = non_modifier_keyboard_active(&window);
-        let gp_active_now = gilrs.as_ref().is_some_and(is_any_connected_gamepad_active);
+        let native_home_down = is_controller_home_down();
+        let native_home_pressed = native_home_down && !prev_native_home_down;
+        prev_native_home_down = native_home_down;
+        let gp_active_now =
+            native_home_down || gilrs.as_ref().is_some_and(is_any_connected_gamepad_active);
         prompt_mode = next_input_prompt_mode(prompt_mode, gp_active_now, kb_active_now);
         sync_open_input_settings_tab_for_mode(&mut emulator_state, &mut game_ui, prompt_mode);
         game_ui.active_prompt_mode = prompt_mode;
@@ -17385,7 +17402,8 @@ fn main() {
                         | DesktopMenuAction::QuickLoadLastState
                         | DesktopMenuAction::ToggleFullscreen
                         | DesktopMenuAction::QuitApp
-                        | DesktopMenuAction::ToggleTvPower => {}
+                        | DesktopMenuAction::ToggleTvPower
+                        | DesktopMenuAction::AppDeactivated => {}
                     }
                 }
 
@@ -18229,6 +18247,7 @@ fn main() {
                                 explicit_config_path_buf.as_deref(),
                                 save_default_config,
                                 input.back,
+                                native_home_pressed,
                                 &mut gamepad_event_seen,
                             ) {
                                 play_menu_sound(
@@ -19342,7 +19361,8 @@ fn main() {
                                 | DesktopMenuAction::ToggleFullscreen
                                 | DesktopMenuAction::QuitApp
                                 | DesktopMenuAction::ToggleHelp
-                                | DesktopMenuAction::ToggleTvPower => {}
+                                | DesktopMenuAction::ToggleTvPower
+                                | DesktopMenuAction::AppDeactivated => {}
                             }
                         }
                     }
@@ -19385,6 +19405,7 @@ fn main() {
                     if let (Some(ref mut bus), Some(ref mut cpu)) = (&mut game_bus, &mut game_cpu) {
                         let saves_dir = save_state_dir();
                         let mut toggled_help_via_menu = false;
+                        let mut paused_on_deactivation_this_frame = false;
 
                         for act in &frame_actions {
                             match act {
@@ -19533,12 +19554,43 @@ fn main() {
                                         toggled_help_via_menu = game_ui.show_help;
                                     }
                                 }
+                                DesktopMenuAction::AppDeactivated => {
+                                    if auto_pause_on_app_deactivated(
+                                        tv_standby.active,
+                                        netplay.is_connected(),
+                                        recorder.is_playing(),
+                                        &mut game_ui,
+                                        &mut vcr_rewind,
+                                        bus,
+                                        &config,
+                                        &saves_dir,
+                                        &current_rom_path,
+                                    ) {
+                                        paused_on_deactivation_this_frame = true;
+                                        overlay_message = Some("PAUSED (FOCUS LOST)".to_string());
+                                        overlay_timer = 90;
+                                    }
+                                }
                                 _ => {}
                             }
                         }
 
                         // Handle pause menu input
-                        if game_ui.paused {
+                        if paused_on_deactivation_this_frame {
+                            if let Some(ref mut g) = gilrs {
+                                while g.next_event().is_some() {}
+                            }
+                            let (pad_l1_held, pad_r1_held, _, _) = poll_connected_gamepad_shoulders(
+                                &mut gilrs,
+                                &config.input_bindings.controller_p1,
+                                false,
+                            );
+                            game_ui.prev_pad_l_held = pad_l1_held;
+                            game_ui.prev_pad_r_held = pad_r1_held;
+                            game_ui
+                                .shoulder_state
+                                .suppress_until_release(pad_l1_held, pad_r1_held);
+                        } else if game_ui.paused {
                             let input_ctx = game_ui.input_context();
                             let pause_input_capturing = game_ui.is_rebinding_input();
                             let text_entry_active = game_ui.pause_vkb.open
@@ -19587,12 +19639,18 @@ fn main() {
                                             .controller_p1
                                             .select
                                             .is_some_and(|b| gp.is_pressed(b));
-                                        (gp.is_pressed(Button::Mode), st, sel)
+                                        let pause_btn = controller_pause_button_held(
+                                            gp.is_pressed(Button::Mode),
+                                            gp.is_pressed(Button::RightThumb),
+                                            compiled_bindings.controller_p1.unbound_r3,
+                                            native_home_down,
+                                        );
+                                        (pause_btn, st, sel)
                                     } else {
-                                        (false, false, false)
+                                        (native_home_down, false, false)
                                     }
                                 } else {
-                                    (false, false, false)
+                                    (native_home_down, false, false)
                                 };
                             game_ui.prev_pad_l_held = pad_l1_held;
                             game_ui.prev_pad_r_held = pad_r1_held;
@@ -19794,6 +19852,7 @@ fn main() {
                                             explicit_config_path_buf.as_deref(),
                                             save_default_config,
                                             mouse_input.back,
+                                            native_home_pressed,
                                             &mut gamepad_event_seen,
                                         );
                                         if gamepad_event_seen {
@@ -20099,6 +20158,10 @@ fn main() {
                             let mut help_dismissed_this_frame = false;
                             let mut gamepad_help_dismiss = false;
                             if game_ui.show_help && !toggled_help_via_menu {
+                                if native_home_pressed {
+                                    gamepad_event_seen = true;
+                                    gamepad_help_dismiss = true;
+                                }
                                 if let Some(ref mut g) = gilrs {
                                     while let Some(ev) = g.next_event() {
                                         if is_gilrs_event_activity(&ev.event) {
@@ -20114,7 +20177,9 @@ fn main() {
                                                     | Button::Start
                                                     | Button::Select
                                                     | Button::Mode
-                                            ) {
+                                            ) || (btn == Button::RightThumb
+                                                && compiled_bindings.controller_p1.unbound_r3)
+                                            {
                                                 gamepad_help_dismiss = true;
                                             }
                                         }
@@ -21657,6 +21722,43 @@ fn is_gilrs_event_activity(event: &gilrs::EventType) -> bool {
     }
 }
 
+#[inline]
+fn controller_pause_button_held(
+    mode_pressed: bool,
+    right_thumb_pressed: bool,
+    unbound_r3: bool,
+    native_home_down: bool,
+) -> bool {
+    native_home_down || mode_pressed || (unbound_r3 && right_thumb_pressed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn auto_pause_on_app_deactivated(
+    tv_standby_active: bool,
+    netplay_connected: bool,
+    recorder_playing: bool,
+    game_ui: &mut GameUiState,
+    vcr_rewind: &mut VcrRewindRuntime,
+    bus: &mut Bus,
+    config: &EmulatorConfig,
+    saves_dir: &Path,
+    current_rom_path: &str,
+) -> bool {
+    if tv_standby_active || game_ui.paused || netplay_connected || recorder_playing {
+        return false;
+    }
+    vcr_rewind.cancel();
+    oxidenes::input_mapping::JoypadInputPair::default()
+        .apply_to_joypads(&mut bus.joypad1, &mut bus.joypad2);
+    game_ui.open_pause(config, saves_dir, current_rom_path);
+    game_ui.pause_guide_latched = true;
+    game_ui.pause_start_select_latched = true;
+    game_ui.start_select_tap_frames = 0;
+    game_ui.quit_hold_frames = 0;
+    game_ui.prev_pad_pause_combo = true;
+    true
+}
+
 fn is_any_connected_gamepad_active(g: &Gilrs) -> bool {
     g.gamepads()
         .filter(|(_, gp)| gp.is_connected())
@@ -21812,12 +21914,13 @@ fn handle_input(
         p2_keyboard_active,
         netplay_connected,
     );
+    let native_home_down = is_controller_home_down();
     let mut l1_held = false;
     let mut r1_held = false;
     let mut l2_held = false;
     let mut r2_held = false;
-    let mut guide_held = false;
-    let mut any_activity = false;
+    let mut guide_held = native_home_down;
+    let mut any_activity = native_home_down;
 
     // Controllers - Poll gamepad events and read state
     if let Some(ref mut g) = gilrs {
@@ -21843,7 +21946,12 @@ fn handle_input(
                 stick_state_p1,
                 turbo_active,
             );
-            guide_held = gamepad.is_pressed(Button::Mode);
+            guide_held = controller_pause_button_held(
+                gamepad.is_pressed(Button::Mode),
+                gamepad.is_pressed(Button::RightThumb),
+                input_bindings.controller_p1.unbound_r3,
+                native_home_down,
+            );
             input_pair.p1.merge(polled.state);
             l1_held |= polled.left_bumper;
             r1_held |= polled.right_bumper;
@@ -28947,6 +29055,101 @@ mod tests {
             assert_ne!(osd_kb, osd_gp);
             maybe_dump("input_settings_kb.png", &fb_kb);
             maybe_dump("input_settings_gp.png", &fb_gp);
+        }
+
+        #[test]
+        fn controller_pause_button_held_handles_mode_native_home_and_unbound_r3() {
+            assert!(!controller_pause_button_held(false, false, true, false));
+            assert!(controller_pause_button_held(true, false, false, false));
+            assert!(controller_pause_button_held(false, false, false, true));
+            assert!(controller_pause_button_held(false, true, true, false));
+            assert!(!controller_pause_button_held(false, true, false, false));
+        }
+
+        #[test]
+        fn auto_pause_on_app_deactivated_pauses_live_solo_game_and_clears_inputs() {
+            let mut bus = make_state_test_bus();
+            bus.joypad1.set_button_pressed(JoypadButton::A, true);
+            bus.joypad2.set_button_pressed(JoypadButton::Right, true);
+
+            let cfg = EmulatorConfig::default();
+            let saves_dir = std::env::temp_dir().join("oxidenes-test-focus-loss-saves");
+            let mut ui = GameUiState::new();
+            ui.show_help = true;
+            ui.start_select_tap_frames = 5;
+            ui.quit_hold_frames = 12;
+            let mut vcr = VcrRewindRuntime::new();
+            vcr.is_rewinding = true;
+
+            assert!(!auto_pause_on_app_deactivated(
+                true,
+                false,
+                false,
+                &mut ui,
+                &mut vcr,
+                &mut bus,
+                &cfg,
+                &saves_dir,
+                "/tmp/focus.nes",
+            ));
+            assert!(!auto_pause_on_app_deactivated(
+                false,
+                true,
+                false,
+                &mut ui,
+                &mut vcr,
+                &mut bus,
+                &cfg,
+                &saves_dir,
+                "/tmp/focus.nes",
+            ));
+            assert!(!auto_pause_on_app_deactivated(
+                false,
+                false,
+                true,
+                &mut ui,
+                &mut vcr,
+                &mut bus,
+                &cfg,
+                &saves_dir,
+                "/tmp/focus.nes",
+            ));
+            assert!(!ui.paused);
+            assert!(vcr.is_rewinding);
+
+            assert!(auto_pause_on_app_deactivated(
+                false,
+                false,
+                false,
+                &mut ui,
+                &mut vcr,
+                &mut bus,
+                &cfg,
+                &saves_dir,
+                "/tmp/focus.nes",
+            ));
+            assert!(ui.paused);
+            assert!(!ui.show_help);
+            assert!(!vcr.is_rewinding);
+            assert!(ui.pause_guide_latched);
+            assert!(ui.pause_start_select_latched);
+            assert!(ui.prev_pad_pause_combo);
+            assert_eq!(ui.start_select_tap_frames, 0);
+            assert_eq!(ui.quit_hold_frames, 0);
+            assert!(!bus.joypad1.get_button(JoypadButton::A));
+            assert!(!bus.joypad2.get_button(JoypadButton::Right));
+
+            assert!(!auto_pause_on_app_deactivated(
+                false,
+                false,
+                false,
+                &mut ui,
+                &mut vcr,
+                &mut bus,
+                &cfg,
+                &saves_dir,
+                "/tmp/focus.nes",
+            ));
         }
     }
 }
