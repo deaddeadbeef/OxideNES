@@ -124,12 +124,12 @@ On first launch with zero external cartridges, **MetaOS** boots inside the CRT t
 
 | Function | Keyboard / Mouse | Controller / TV Panel |
 | :--- | :--- | :--- |
-| **Quick Save Current Slot** | `R`, `F5`, or `Ctrl/Cmd+S` | Tap `R` (`R1` / `RB` / `ZR`) |
-| **Load Last Saved State** | `L`, `F9`, or `Ctrl/Cmd+Shift+S` | Tap `L` (`L1` / `LB` / `ZL`) |
-| **Multi-Speed VCR Rewind (hold)** | `Backspace` | **Hold `L + R`** (`L1+R1` / `LB+RB` / `ZL+ZR`) |
-| **Fast Forward (hold)** | `Tab` | - |
-| **Select Save Slot (`1..5`)** | `1..5`, `Ctrl/Cmd+1..5`, `F2-F4, F6` | Pause Save/Load `LF/RT` or TV `CH - / +` |
-| **Pause & Quick Actions** | `Esc`, `Ctrl/Cmd+P`, Right-Click, `[MENU]` | `Home/Guide` or Tap `Start+Select` |
+| **Quick Save Current Slot** | `R`, `F5`, or `Ctrl/Cmd+S` | Tap `R1 / RB` |
+| **Load Saved State (Pause-Guarded)** | `Pause > LOAD STATE` (`F9` / `Ctrl/Cmd+Shift+S` opens Pause there) | `Pause > LOAD STATE` (`L1/R1` cycles slots `1..5`) |
+| **Multi-Speed VCR Rewind (hold)** | `Backspace` | **Hold `L2 / LT`** or **Hold `L1 + R1`** (`1x -> 2x -> 4x`) |
+| **Fast Forward (4x, hold)** | `Tab` | **Hold `R2 / RT`** |
+| **Select Save Slot (`1..5`)** | `1..5`, `Ctrl/Cmd+1..5`, `F2-F4, F6` | Pause `L1/R1` / `LF/RT` or TV `CH - / +` |
+| **Pause / Resume & Quick Actions** | `Esc`, `Ctrl/Cmd+P`, Right-Click, `[MENU]` | `Home/Guide` or Tap `Start+Select` (toggles both ways) |
 | **Eject Cartridge -> MetaOS** | `Ctrl/Cmd+E` or Pause > Eject | Hold `Start+Select` (~1s) |
 | **Reset Game (with Rewind Undo)** | `F7 (x2)` or `Ctrl/Cmd+R` | Pause > `RESET GAME` (x2) |
 | **Play `OXIDE 3D` / `OXIDE RUNNER`** | `Ctrl/Cmd+D` / `Ctrl/Cmd+T` | MetaOS Home Quick Launch |
@@ -141,12 +141,12 @@ On first launch with zero external cartridges, **MetaOS** boots inside the CRT t
 | **Mute / Restore Audio** | `M` | Pause > `VOL` (Mute / 75%) |
 | **Brightness / Contrast** | `Shift + - / =` · `[` / `]` | `CRT SETTINGS` Sliders |
 | **Toggle TV Power (Standby)** | `Ctrl+Alt+P` / `Cmd+Opt+P` | Click TV `POWER` Button |
-| **Fullscreen / Perf / Help** | `F11` (`Alt+Enter`) / `F10` / `F12` | - |
+| **Fullscreen / Perf / Help** | `F11` (`Alt+Enter`) / `F10` / `F12` | Any gamepad face/menu button closes Help |
 
-### Multi-Speed VCR Rewind & `Hold L + R` Chord Arbiter
+### Multi-Speed VCR Rewind & Pause-Guarded State Loading
 
 - **30 fps Ring Buffer (`~16s`)**: Keeps up to `480` full CPU/PPU/APU snapshots (`136 MB` cap) with 1-to-1 reversed NES audio chunks and ramps smoothly through `1x -> 2x -> 4x` shuttle speed while held.
-- **5-Frame (`~83 ms`) Chord Window (`GamepadShoulderState`)**: Quick single `L` taps still Load State and quick single `R` taps still Save State, while simultaneous or staggered `L + R` holds engage VCR Rewind immediately without trailing Save/Load misfires on asymmetric release.
+- **Decoupled Shoulders & Safe Load (`GamepadShoulderState`)**: Pressing `L1` (or `L`) alone never loads an old checkpoint during live gameplay, preventing accidental progress wipes. Tap `R1` to quick-save, hold `L2 / LT` or `L1 + R1` (5-frame chord window) to rewind, and hold `R2 / RT` for `4x` fast-forward. Loading from Pause (`Pause > LOAD STATE`, or `F9` / `Ctrl/Cmd+Shift+S` twice) automatically pushes a pre-load snapshot onto `RewindBuffer` so any load can be undone via VCR Rewind.
 - **Inside-CRT VHS Effects & Audio**: Renders helical-scan tracking snow bars, AFC scanline pull, bottom head-switch skew, 3px chroma lag, magnetic oxide dropouts, NEC-style `<< REW` / `<< REW 2X` / `[] STOP` / `> PLAY` OSD, `MM:SS:FF` counter, and a tape capacity gauge inside `crt_buffer` beneath the curved bezel and 3D glass reflection, paired with solenoid clicks and continuous reversed low-pass audio over motor hum and drum swish.
 
 ### 1990s TV Bezel Controls
@@ -160,16 +160,16 @@ Every physical control along the bottom television grille is live and clickable:
 
 ### Gamepad & Keyboard Layouts (`Settings > Input`)
 
-| Function | Nintendo (`[NINTENDO B/A]`, Default) | Modern (`[MODERN A/X]`) | Keyboard Player 1 | Keyboard Player 2 |
-| :--- | :--- | :--- | :--- | :--- |
-| **Confirm / Cancel (Menus)** | `A` / `B` (Switch convention) | `A` / `B` | `K` / `J` | - |
-| **NES A / NES B** | `East` / `South` face buttons | `South` / `West` face buttons | `K` / `J` | `Period` / `Comma` |
-| **Turbo A / Turbo B (~15 Hz)** | `North` / `West` | `East` / `North` | `Z` / `X` | `;` / `'` |
-| **Start / Select** | `Start` / `Select` | `Start` / `Select` | `Enter` / `Right Shift` | `/` / `Right Ctrl` |
-| **Save / Load / Rewind** | Tap `R` / Tap `L` / Hold `L + R` | Tap `R` / Tap `L` / Hold `L + R` | `R` / `L` / `Backspace` | - |
-| **D-Pad / Stick** | D-Pad or Analog Stick | D-Pad or Analog Stick | `WASD` (or `Arrows` solo) | `Arrows` |
+| Function | Nintendo (`[NINTENDO B/A]`, Default) | Modern (`[MODERN A/X]`) | KB P1 `[WASD + J/K]` (Default) | KB P1 `[ARROWS+Z/X]` | KB P2 `[ARROWS+./,]` / `[IJKL + ./,]` |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Confirm / Cancel (Menus)** | `A` / `B` (Switch convention) | `A` / `B` | `Enter` or `K` / `Esc` or `J` | `Enter` or `X` / `Esc` or `Z` | - |
+| **NES A / NES B** | `East` / `South` face buttons | `South` / `West` face buttons | `K` / `J` | `X` / `Z` | `Period` / `Comma` |
+| **Turbo A / Turbo B (~15 Hz)** | `North` / `West` | `East` / `North` | `I` / `U` | `S` / `A` | `;` / `'` |
+| **Start / Select** | `Start` / `Select` | `Start` / `Select` | `Enter` / `Right Shift` | `Enter` / `Right Shift` | `/` / `Right Ctrl` |
+| **Save / Rewind / FF** | Tap `R1` / Hold `L2` or `L1+R1` / Hold `R2` | Tap `R1` / Hold `L2` or `L1+R1` / Hold `R2` | `R` / `Backspace` / `Tab` | `R` / `Backspace` / `Tab` | - |
+| **D-Pad / Stick** | D-Pad or Analog Stick | D-Pad or Analog Stick | `WASD` (or `Arrows` solo) | `Arrows` | `Arrows` / `IJKL` |
 
-Footer prompts adapt dynamically to your active input device and layout preset. Single-player **Arrow Keys** automatically drive Player 1 until Player 2 presses a key, and every input tab includes `RESET DEFAULTS`.
+Footer prompts, virtual keyboard legends, and Pause controls adapt dynamically to your active input device and layout preset. Single-player **Arrow Keys** automatically drive Player 1 and recover after 15s of Player 2 inactivity. All 4 tabs share row 0 `LAYOUT` presets, `L1 / R1` (or `[` / `]` / `Tab`) tab switching, `RESET DEFAULTS`, and a 5s pad rebind timeout (`Mode` or `Start+Select` cancels immediately).
 
 ---
 
@@ -242,7 +242,7 @@ Cycle live with **`Alt + F1`**, **CRT Settings > PRESET**, headless `menu:preset
 # Capture OXIDE RUNNER inside the 1990 Charcoal XBR cabinet
 oxidenes --headless --test-game --frames 60 --tv-theme 1a --render-mode cabinet --screenshot runner.png
 
-# Capture OXIDE 3D rewinding via Hold L+R on the VHS/VCR Deck '91 preset in Stereo '91 Wings
+# Capture OXIDE 3D rewinding via Hold L2 or L1+R1 on the VHS/VCR Deck '91 preset in Stereo '91 Wings
 oxidenes --headless --3d-demo --tv-theme 3a --crt-preset vhs-vcr-deck-91 --frames 249 \
   --input-script "wait:30; hold:4:start; wait:180; hold:35:menu:pad_l+menu:pad_r" \
   --render-mode cabinet --screenshot oxide3d_rewind.png

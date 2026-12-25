@@ -181,18 +181,18 @@ vault feature works identically to macOS and Linux.
 
 ## Controls
 
-Input bindings can be changed in-app from the Settings menu. Defaults are:
+Input bindings and presets can be changed in-app from `Settings > Input` (`[KB P1]` offers `[WASD + J/K]` and `[ARROWS+Z/X]`; `[KB P2]` offers `[ARROWS+./,]` and `[IJKL + ./,]`). Defaults are:
 
-| Action | Keyboard P1 | Keyboard P2 | Controller (Standard) |
+| Action | Keyboard P1 (`[WASD + J/K]`) | Keyboard P2 (`[ARROWS+./,]`) | Controller (Standard) |
 | --- | --- | --- | --- |
-| D-pad | WASD | Arrow keys | D-pad or left stick |
+| D-pad | WASD (or Arrows solo) | Arrow keys | D-pad or left stick |
 | A | K | Period | East (`A`) button |
 | B | J | Comma | South (`B`) button |
 | Start | Enter | Slash | Start |
 | Select | Right Shift | Right Ctrl | Select |
-| Turbo A | Z | Semicolon | North (`X`) button |
-| Turbo B | X | Apostrophe | West (`Y`) button |
-| Save / Load State | R / L (or F5 / F9) | — | R (`ZR`) / L (`ZL`) triggers |
+| Turbo A | I | Semicolon | North (`X`) button |
+| Turbo B | U | Apostrophe | West (`Y`) button |
+| Save / Rewind / Fast-Forward | R / Backspace / Tab | - | Tap `R1` / Hold `L2` or `L1+R1` / Hold `R2` |
 
 Menu controls:
 
@@ -200,9 +200,10 @@ Menu controls:
 | --- | --- | --- |
 | Move | Arrow keys or WASD | Mouse hover, TV `CH v/^`, or D-pad / Left Stick |
 | Confirm/open | Enter or K | Left-click row, East (`A`) button, or Start |
-| Back | Escape (`Esc`) or J (`Backspace`/J up folder in Browsers; `Esc` cancels Setup) | Right-click, outside modal click, TV `POWER`, or South (`B`) |
-| Page | Page Up / Page Down | Left/right trigger |
-| Favorite / Remove selected ROM link | F (or Tab / Del in All Games) | West (`Y`) button |
+| Back / Step up folder | Escape (`Esc`) or J (`Backspace`/J up folder in Browsers; `Esc` closes VKB or cancels Setup) | Right-click, outside modal click, or South (`B`, steps up in Browsers) |
+| Switch Input Settings tabs / Page | `[` / `]` or `Tab` (`Page Up` / `Page Down`) | `L1` / `R1` or `Select` |
+| Focus Search (`All Games`) | `/` or unbound `Space` | `North` (`X`/`Y`) or `Up + A` |
+| Favorite / Clear watch / Scan | `F` / `Del` (row 2 in Library) / `F5` | `West` (`Y`/`X`) favorite/clear, `North` (`X`/`Y`) scan/link in Library & Browser |
 | Select current folder in setup | Tab | Select |
 
 > **CRT TV Front-Panel Buttons:** Click `POWER` to eject an active game (or return Home from submenus, or toggle CRT Standby on Home), `AV` to toggle Pause in-game or switch between Home and All Games in MetaOS, `VOL -/+` to step audio volume by 1%, and `CH v/^` to cycle save slots 1–5 in gameplay or step menu selection.
@@ -225,8 +226,8 @@ Desktop & gameplay shortcuts (Windows `Ctrl` and macOS `Cmd` / Menu Bar):
 | Ctrl+Alt+P / Cmd+Option+P | Toggle TV Power (Standby), same as clicking the TV `POWER` button |
 | Ctrl+R / Cmd+R / F7 | Reset loaded game |
 | R / F5 / Ctrl+S / Cmd+S (in game) | Quick Save state to current slot (at any time in game) |
-| L / F9 / Ctrl+Shift+S / Cmd+Shift+S | Load last saved state (at any time in game) |
-| 1–5 / Ctrl+1..5 / Cmd+1..5 / F2-F4, F6 | Select save slot 1–5 (Pause menu & TV `CH` also cycle slots 1–5) |
+| F9 / Ctrl+Shift+S / Cmd+Shift+S | Open Pause focused on `LOAD STATE`; press again while paused to load with VCR Rewind undo (`L` / `L1` are inert during unpaused play) |
+| 1–5 / Ctrl+1..5 / Cmd+1..5 / F2-F4, F6 | Select save slot 1–5 (Pause menu `L1/R1` & TV `CH` also cycle slots 1–5) |
 | Ctrl+Shift+P / Cmd+Shift+P / F8 | Save PNG screenshot |
 | Ctrl+, / Cmd+, | Open Settings |
 | Ctrl+Q / Cmd+Q | Quit application (auto-saves SRAM) |
@@ -234,19 +235,20 @@ Desktop & gameplay shortcuts (Windows `Ctrl` and macOS `Cmd` / Menu Bar):
 | Shift+F1 | Cycle TV cabinet theme (6 late-80s / early-90s photorealistic cabinets) |
 | F10 | Cycle performance overlay |
 | F11 / Alt+Enter / Ctrl+Cmd+F | Toggle fullscreen |
-| F12 | Toggle help overlay (press `Esc`, `Enter`, `F12`, P1 `B`/`J`, or click to close) |
+| F12 | Toggle help overlay (press `Esc`, `Enter`, `F12`, P1 `B`/`J`, any gamepad face/menu button, or click to close) |
 | Backspace | VCR Rewind while held (1x -> 2x -> 4x shuttle with reversed audio) |
-| Tab | Fast forward while held |
+| Tab | Fast forward (4x) while held |
 | M | Toggle mute |
-| Shift + - / = | Decrease/increase audio volume (±1%) |
-| - / = | Decrease/increase brightness |
+| - / = | Decrease/increase audio volume (±5%) |
+| Shift + - / = | Decrease/increase brightness (±5) |
 | [ / ] | Decrease/increase contrast |
 | Shift+R | Start/stop input recording |
 | Shift+P | Start/stop input playback |
-| R / L tap (controller triggers) | Quick Save state / Load last saved state at any time |
-| Hold L + R (controller triggers) | VCR Rewind while held (L1+R1 / LB+RB / ZL+ZR); release to resume |
-| Start+Select tap (or Guide/Home) | Open Pause & Quick Actions menu |
-| Start+Select held (~1s) | Eject cartridge back to MetaOS Home from gameplay |
+| Tap `R1` / `RB` | Quick Save current slot during gameplay |
+| Hold `L2` / `LT` or Hold `L1 + R1` | VCR Rewind while held (`1x -> 2x -> 4x`); release to resume |
+| Hold `R2` / `RT` | Fast forward (4x) while held |
+| Start+Select tap (or Guide/Home) | Toggle Pause & Quick Actions menu open or resumed |
+| Start+Select held (~1s) | Eject cartridge back to MetaOS Home from gameplay or Pause |
 
 ## Data Locations
 

@@ -55,6 +55,7 @@ pub struct VirtualKeyboardState {
     pub row: usize,
     pub col: usize,
     pub blink_timer: u8,
+    pub footer_override: Option<&'static str>,
 }
 
 impl Default for VirtualKeyboardState {
@@ -66,6 +67,7 @@ impl Default for VirtualKeyboardState {
             row: 0,
             col: 0,
             blink_timer: 0,
+            footer_override: None,
         }
     }
 }
@@ -472,6 +474,16 @@ impl VirtualKeyboardState {
     }
 
     pub fn render(&self, fb: &mut [u32], text: &str, match_count: Option<usize>) {
+        self.render_with_footer(fb, text, match_count, self.footer_override);
+    }
+
+    pub fn render_with_footer(
+        &self,
+        fb: &mut [u32],
+        text: &str,
+        match_count: Option<usize>,
+        footer_override: Option<&str>,
+    ) {
         if !self.open || fb.len() < 256 * 240 {
             return;
         }
@@ -694,12 +706,14 @@ impl VirtualKeyboardState {
         }
 
         // 6. Compact bottom legend
-        let footer = match self.mode {
-            VkbMode::Search => "A:KEY B:RUB X:SPC START:OK",
-            VkbMode::GameGenie | VkbMode::NetplayAddr | VkbMode::NetplayPort => {
-                "A:KEY B:RUB START:OK"
-            }
-        };
+        let footer = footer_override
+            .or(self.footer_override)
+            .unwrap_or(match self.mode {
+                VkbMode::Search => "A:KEY B:RUB X:SPC START:OK",
+                VkbMode::GameGenie | VkbMode::NetplayAddr | VkbMode::NetplayPort => {
+                    "A:KEY B:RUB START:OK"
+                }
+            });
         let fw = footer.len() * 4;
         let fx = x0 + (geom.box_w.saturating_sub(fw)) / 2;
         draw_mini_text(fb, footer, fx, geom.footer_y, TEXT_DIM);
@@ -783,16 +797,31 @@ fn mini_glyph(ch: char) -> [u8; 5] {
         'A' => [0b111, 0b101, 0b111, 0b101, 0b101],
         'B' => [0b110, 0b101, 0b110, 0b101, 0b110],
         'C' => [0b111, 0b100, 0b100, 0b100, 0b111],
+        'D' => [0b110, 0b101, 0b101, 0b101, 0b110],
         'E' => [0b111, 0b100, 0b110, 0b100, 0b111],
+        'F' => [0b111, 0b100, 0b110, 0b100, 0b100],
+        'G' => [0b111, 0b100, 0b101, 0b101, 0b111],
+        'H' => [0b101, 0b101, 0b111, 0b101, 0b101],
+        'I' => [0b111, 0b010, 0b010, 0b010, 0b111],
+        'J' => [0b001, 0b001, 0b001, 0b101, 0b111],
         'K' => [0b101, 0b110, 0b100, 0b110, 0b101],
+        'L' => [0b100, 0b100, 0b100, 0b100, 0b111],
+        'M' => [0b101, 0b111, 0b111, 0b101, 0b101],
+        'N' => [0b111, 0b101, 0b101, 0b101, 0b101],
         'O' => [0b111, 0b101, 0b101, 0b101, 0b111],
         'P' => [0b111, 0b101, 0b111, 0b100, 0b100],
+        'Q' => [0b111, 0b101, 0b101, 0b111, 0b001],
         'R' => [0b111, 0b101, 0b111, 0b110, 0b101],
         'S' => [0b111, 0b100, 0b111, 0b001, 0b111],
         'T' => [0b111, 0b010, 0b010, 0b010, 0b010],
         'U' => [0b101, 0b101, 0b101, 0b101, 0b111],
+        'V' => [0b101, 0b101, 0b101, 0b101, 0b010],
+        'W' => [0b101, 0b101, 0b111, 0b111, 0b101],
         'X' => [0b101, 0b101, 0b010, 0b101, 0b101],
         'Y' => [0b101, 0b101, 0b010, 0b010, 0b010],
+        'Z' => [0b111, 0b001, 0b010, 0b100, 0b111],
+        '/' => [0b001, 0b001, 0b010, 0b100, 0b100],
+        '-' => [0b000, 0b000, 0b111, 0b000, 0b000],
         ':' => [0b000, 0b010, 0b000, 0b010, 0b000],
         _ => [0; 5],
     }

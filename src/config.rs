@@ -45,6 +45,184 @@ pub struct KeyboardBindings {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyboardLayoutPreset {
+    WasdJk,
+    ArrowsZx,
+    Custom,
+}
+
+impl KeyboardLayoutPreset {
+    pub fn badge_label(self) -> &'static str {
+        match self {
+            Self::WasdJk => "[WASD + J/K]",
+            Self::ArrowsZx => "[ARROWS+Z/X]",
+            Self::Custom => "[CUSTOM]",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyboardP2LayoutPreset {
+    ArrowsPeriodComma,
+    IjklPeriodComma,
+    Custom,
+}
+
+impl KeyboardP2LayoutPreset {
+    pub fn badge_label(self) -> &'static str {
+        match self {
+            Self::ArrowsPeriodComma => "[ARROWS+./,]",
+            Self::IjklPeriodComma => "[IJKL + ./,]",
+            Self::Custom => "[CUSTOM]",
+        }
+    }
+}
+
+impl KeyboardBindings {
+    pub fn wasd_jk() -> Self {
+        Self {
+            up: "W".to_string(),
+            down: "S".to_string(),
+            left: "A".to_string(),
+            right: "D".to_string(),
+            a: "K".to_string(),
+            b: "J".to_string(),
+            start: "Enter".to_string(),
+            select: "RightShift".to_string(),
+            turbo_a: "I".to_string(),
+            turbo_b: "U".to_string(),
+        }
+    }
+
+    pub fn arrows_zx() -> Self {
+        Self {
+            up: "Up".to_string(),
+            down: "Down".to_string(),
+            left: "Left".to_string(),
+            right: "Right".to_string(),
+            a: "X".to_string(),
+            b: "Z".to_string(),
+            start: "Enter".to_string(),
+            select: "RightShift".to_string(),
+            turbo_a: "S".to_string(),
+            turbo_b: "A".to_string(),
+        }
+    }
+
+    pub fn p2_arrows() -> Self {
+        Self {
+            up: "Up".to_string(),
+            down: "Down".to_string(),
+            left: "Left".to_string(),
+            right: "Right".to_string(),
+            a: "Period".to_string(),
+            b: "Comma".to_string(),
+            start: "Slash".to_string(),
+            select: "RightCtrl".to_string(),
+            turbo_a: "Semicolon".to_string(),
+            turbo_b: "Apostrophe".to_string(),
+        }
+    }
+
+    pub fn p2_ijkl() -> Self {
+        Self {
+            up: "I".to_string(),
+            down: "K".to_string(),
+            left: "J".to_string(),
+            right: "L".to_string(),
+            a: "Period".to_string(),
+            b: "Comma".to_string(),
+            start: "Slash".to_string(),
+            select: "RightCtrl".to_string(),
+            turbo_a: "Semicolon".to_string(),
+            turbo_b: "Apostrophe".to_string(),
+        }
+    }
+
+    pub fn p1_layout_preset(&self) -> KeyboardLayoutPreset {
+        match (
+            self.up.as_str(),
+            self.down.as_str(),
+            self.left.as_str(),
+            self.right.as_str(),
+            self.a.as_str(),
+            self.b.as_str(),
+            self.turbo_a.as_str(),
+            self.turbo_b.as_str(),
+        ) {
+            ("W", "S", "A", "D", "K", "J", "I", "U") => KeyboardLayoutPreset::WasdJk,
+            ("Up", "Down", "Left", "Right", "X", "Z", "S", "A") => KeyboardLayoutPreset::ArrowsZx,
+            _ => KeyboardLayoutPreset::Custom,
+        }
+    }
+
+    pub fn apply_p1_layout_preset(&mut self, preset: KeyboardLayoutPreset) {
+        let template = match preset {
+            KeyboardLayoutPreset::WasdJk => Self::wasd_jk(),
+            KeyboardLayoutPreset::ArrowsZx => Self::arrows_zx(),
+            KeyboardLayoutPreset::Custom => return,
+        };
+        self.up = template.up;
+        self.down = template.down;
+        self.left = template.left;
+        self.right = template.right;
+        self.a = template.a;
+        self.b = template.b;
+        self.turbo_a = template.turbo_a;
+        self.turbo_b = template.turbo_b;
+        if self.start.trim().is_empty() {
+            self.start = template.start;
+        }
+        if self.select.trim().is_empty() {
+            self.select = template.select;
+        }
+    }
+
+    pub fn p2_layout_preset(&self) -> KeyboardP2LayoutPreset {
+        match (
+            self.up.as_str(),
+            self.down.as_str(),
+            self.left.as_str(),
+            self.right.as_str(),
+            self.a.as_str(),
+            self.b.as_str(),
+            self.turbo_a.as_str(),
+            self.turbo_b.as_str(),
+        ) {
+            ("Up", "Down", "Left", "Right", "Period", "Comma", "Semicolon", "Apostrophe") => {
+                KeyboardP2LayoutPreset::ArrowsPeriodComma
+            }
+            ("I", "K", "J", "L", "Period", "Comma", "Semicolon", "Apostrophe") => {
+                KeyboardP2LayoutPreset::IjklPeriodComma
+            }
+            _ => KeyboardP2LayoutPreset::Custom,
+        }
+    }
+
+    pub fn apply_p2_layout_preset(&mut self, preset: KeyboardP2LayoutPreset) {
+        let template = match preset {
+            KeyboardP2LayoutPreset::ArrowsPeriodComma => Self::p2_arrows(),
+            KeyboardP2LayoutPreset::IjklPeriodComma => Self::p2_ijkl(),
+            KeyboardP2LayoutPreset::Custom => return,
+        };
+        self.up = template.up;
+        self.down = template.down;
+        self.left = template.left;
+        self.right = template.right;
+        self.a = template.a;
+        self.b = template.b;
+        self.turbo_a = template.turbo_a;
+        self.turbo_b = template.turbo_b;
+        if self.start.trim().is_empty() {
+            self.start = template.start;
+        }
+        if self.select.trim().is_empty() {
+            self.select = template.select;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControllerLayoutPreset {
     DirectAb,
     AltBy,
@@ -148,8 +326,8 @@ pub struct InputBindings {
 impl InputBindings {
     pub fn reset_tab_defaults(&mut self, tab: u8) {
         match tab {
-            0 => self.keyboard_p1 = KeyboardBindings::default(),
-            1 => self.keyboard_p2 = InputBindings::default().keyboard_p2,
+            0 => self.keyboard_p1 = KeyboardBindings::wasd_jk(),
+            1 => self.keyboard_p2 = KeyboardBindings::p2_arrows(),
             2 => self.controller_p1 = ControllerBindings::direct_ab(),
             3 => self.controller_p2 = ControllerBindings::direct_ab(),
             _ => {}
@@ -711,6 +889,8 @@ pub struct EmulatorConfig {
     #[serde(default)]
     pub controller_ab_default_applied: bool,
     #[serde(default)]
+    pub keyboard_turbo_ui_default_applied: bool,
+    #[serde(default)]
     pub analog_crt_default_applied: bool,
     #[serde(default)]
     pub last_crt_screen_preset: CrtScreenPreset,
@@ -912,26 +1092,15 @@ impl Default for KeyBindings {
             b: "J".to_string(),
             start: "Enter".to_string(),
             select: "RightShift".to_string(),
-            turbo_a: "Z".to_string(),
-            turbo_b: "X".to_string(),
+            turbo_a: "I".to_string(),
+            turbo_b: "U".to_string(),
         }
     }
 }
 
 impl Default for KeyboardBindings {
     fn default() -> Self {
-        Self {
-            up: "W".to_string(),
-            down: "S".to_string(),
-            left: "A".to_string(),
-            right: "D".to_string(),
-            a: "K".to_string(),
-            b: "J".to_string(),
-            start: "Enter".to_string(),
-            select: "RightShift".to_string(),
-            turbo_a: "Z".to_string(),
-            turbo_b: "X".to_string(),
-        }
+        Self::wasd_jk()
     }
 }
 
@@ -944,19 +1113,8 @@ impl Default for ControllerBindings {
 impl Default for InputBindings {
     fn default() -> Self {
         Self {
-            keyboard_p1: KeyboardBindings::default(),
-            keyboard_p2: KeyboardBindings {
-                up: "Up".to_string(),
-                down: "Down".to_string(),
-                left: "Left".to_string(),
-                right: "Right".to_string(),
-                a: "Period".to_string(),
-                b: "Comma".to_string(),
-                start: "Slash".to_string(),
-                select: "RightCtrl".to_string(),
-                turbo_a: "Semicolon".to_string(),
-                turbo_b: "Apostrophe".to_string(),
-            },
+            keyboard_p1: KeyboardBindings::wasd_jk(),
+            keyboard_p2: KeyboardBindings::p2_arrows(),
             controller_p1: ControllerBindings::default(),
             controller_p2: ControllerBindings::default(),
         }
@@ -984,6 +1142,7 @@ impl Default for EmulatorConfig {
             watch_directories: Vec::new(),
             tv_curved_default_applied: true,
             controller_ab_default_applied: true,
+            keyboard_turbo_ui_default_applied: true,
             analog_crt_default_applied: true,
             last_crt_screen_preset: CrtScreenPreset::default(),
             tv_cabinet_theme: TvCabinetTheme::default(),
@@ -1094,6 +1253,26 @@ fn migrate_config(mut cfg: EmulatorConfig) -> (EmulatorConfig, bool) {
                 .apply_layout_preset(ControllerLayoutPreset::DirectAb);
         }
         cfg.controller_ab_default_applied = true;
+        migrated = true;
+    }
+
+    if !cfg.keyboard_turbo_ui_default_applied {
+        let p1 = &mut cfg.input_bindings.keyboard_p1;
+        if p1.up == "W"
+            && p1.down == "S"
+            && p1.left == "A"
+            && p1.right == "D"
+            && p1.a == "K"
+            && p1.b == "J"
+            && p1.start == "Enter"
+            && p1.select == "RightShift"
+            && p1.turbo_a == "Z"
+            && p1.turbo_b == "X"
+        {
+            p1.turbo_a = "I".to_string();
+            p1.turbo_b = "U".to_string();
+        }
+        cfg.keyboard_turbo_ui_default_applied = true;
         migrated = true;
     }
 
@@ -1553,6 +1732,100 @@ mod tests {
             ControllerLayoutPreset::AltBy
         );
         assert!(reloaded.controller_ab_default_applied);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn keyboard_presets_and_legacy_turbo_migration_respect_custom_bindings() {
+        let p1 = KeyboardBindings::default();
+        assert_eq!(p1.p1_layout_preset(), KeyboardLayoutPreset::WasdJk);
+        assert_eq!(p1.turbo_a, "I");
+        assert_eq!(p1.turbo_b, "U");
+
+        let mut switched = p1.clone();
+        switched.start = "Space".to_string();
+        switched.apply_p1_layout_preset(KeyboardLayoutPreset::ArrowsZx);
+        assert_eq!(switched.p1_layout_preset(), KeyboardLayoutPreset::ArrowsZx);
+        assert_eq!(switched.start, "Space");
+        assert_eq!(switched.a, "X");
+        assert_eq!(switched.b, "Z");
+        assert_eq!(switched.turbo_a, "S");
+        assert_eq!(switched.turbo_b, "A");
+
+        switched.a = "Q".to_string();
+        assert_eq!(switched.p1_layout_preset(), KeyboardLayoutPreset::Custom);
+
+        let p2 = InputBindings::default().keyboard_p2;
+        assert_eq!(
+            p2.p2_layout_preset(),
+            KeyboardP2LayoutPreset::ArrowsPeriodComma
+        );
+        let mut p2_switched = p2.clone();
+        p2_switched.apply_p2_layout_preset(KeyboardP2LayoutPreset::IjklPeriodComma);
+        assert_eq!(
+            p2_switched.p2_layout_preset(),
+            KeyboardP2LayoutPreset::IjklPeriodComma
+        );
+        assert_eq!(p2_switched.up, "I");
+        assert_eq!(p2_switched.right, "L");
+
+        // Legacy untouched WASD+J/K+Z/X migrates once to U/I and stays customizable afterwards.
+        let path = temp_config_path("kb_turbo_ui_migration");
+        let dir = path.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&dir).unwrap();
+        let legacy_json = r#"{
+            "recent_games": [],
+            "crt_enabled": true,
+            "barrel_distortion": true,
+            "audio_volume": 100,
+            "config_version": 3,
+            "tv_curved_default_applied": true,
+            "auto_discover_default_applied": true,
+            "controller_ab_default_applied": true,
+            "analog_crt_default_applied": true,
+            "input_bindings": {
+                "keyboard_p1": {
+                    "up": "W", "down": "S", "left": "A", "right": "D",
+                    "a": "K", "b": "J", "start": "Enter", "select": "RightShift",
+                    "turbo_a": "Z", "turbo_b": "X"
+                },
+                "keyboard_p2": {
+                    "up": "Up", "down": "Down", "left": "Left", "right": "Right",
+                    "a": "Period", "b": "Comma", "start": "Slash", "select": "RightCtrl",
+                    "turbo_a": "Semicolon", "turbo_b": "Apostrophe"
+                },
+                "controller_p1": {
+                    "a": "East", "b": "South", "turbo_a": "North", "turbo_b": "West",
+                    "start": "Start", "select": "Select", "deadzone": 0.3
+                },
+                "controller_p2": {
+                    "a": "East", "b": "South", "turbo_a": "North", "turbo_b": "West",
+                    "start": "Start", "select": "Select", "deadzone": 0.3
+                }
+            }
+        }"#;
+        fs::write(&path, legacy_json).unwrap();
+        let mut migrated = load_config_from_path(&path);
+        assert!(migrated.keyboard_turbo_ui_default_applied);
+        assert_eq!(migrated.input_bindings.keyboard_p1.turbo_a, "I");
+        assert_eq!(migrated.input_bindings.keyboard_p1.turbo_b, "U");
+
+        // User explicitly choosing Z/X stays persisted on reload.
+        migrated.input_bindings.keyboard_p1.turbo_a = "Z".to_string();
+        migrated.input_bindings.keyboard_p1.turbo_b = "X".to_string();
+        save_config_to_path(&migrated, &path);
+        let reloaded = load_config_from_path(&path);
+        assert_eq!(reloaded.input_bindings.keyboard_p1.turbo_a, "Z");
+        assert_eq!(reloaded.input_bindings.keyboard_p1.turbo_b, "X");
+
+        // Custom legacy bindings are untouched by the migration.
+        let custom_json = legacy_json.replace("\"turbo_a\": \"Z\"", "\"turbo_a\": \"O\"");
+        fs::write(&path, custom_json).unwrap();
+        let custom_loaded = load_config_from_path(&path);
+        assert!(custom_loaded.keyboard_turbo_ui_default_applied);
+        assert_eq!(custom_loaded.input_bindings.keyboard_p1.turbo_a, "O");
+        assert_eq!(custom_loaded.input_bindings.keyboard_p1.turbo_b, "X");
 
         let _ = fs::remove_dir_all(dir);
     }

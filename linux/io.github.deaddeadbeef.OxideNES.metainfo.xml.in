@@ -12,8 +12,8 @@
     <p>
       OxideNES is a clean-room NES-compatible console and photorealistic late-80s and
       early-90s curved-glass CRT television cabinet built in Rust. It is designed for
-      couch-first gamepad play, multi-speed VCR rewind (Hold L and R or Backspace),
-      instant L and R state switching, and zero-hassle .nes and .zip vault management.
+      couch-first gamepad play, multi-speed VCR rewind (Hold L2, L1 and R1, or Backspace),
+      R1 quick save with pause-guarded state loading, and zero-hassle .nes and .zip vault management.
     </p>
     <p>
       Includes the built-in original OXIDE RUNNER platformer and OXIDE 3D software 3D
