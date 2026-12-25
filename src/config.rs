@@ -59,6 +59,14 @@ impl KeyboardLayoutPreset {
             Self::Custom => "[CUSTOM]",
         }
     }
+
+    pub fn settings_row_label(self) -> &'static str {
+        match self {
+            Self::WasdJk => "CONTROLS [WASD+J/K] >",
+            Self::ArrowsZx => "CONTROLS [ARROWS+ZX] >",
+            Self::Custom => "CONTROLS [CUSTOM] >",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

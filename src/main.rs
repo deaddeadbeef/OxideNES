@@ -254,7 +254,7 @@ enum OsdType {
     Glass,
     ChannelSlot { slot: u8 },
     ChannelWake,
-    ChannelBoot,
+    ChannelBoot { gamepad: bool },
     FilterPreset(VideoFilterPreset),
     CrtScreenPreset(CrtScreenPreset),
     Afterglow,
@@ -962,6 +962,7 @@ enum InputPromptMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct MenuPromptLabels {
+    mode: InputPromptMode,
     ok: &'static str,
     back: &'static str,
     fav: &'static str,
@@ -999,6 +1000,7 @@ impl MenuPromptLabels {
     fn for_config(cfg: &EmulatorConfig, mode: InputPromptMode) -> Self {
         match mode {
             InputPromptMode::Keyboard => Self {
+                mode,
                 ok: "ENT",
                 back: "ESC",
                 fav: "F",
@@ -1011,14 +1013,14 @@ impl MenuPromptLabels {
                 shelf_footer_1: "ENT:PLAY   ESC:BACK",
                 shelf_footer_2: "RIGHT:INFO  TAB:NEXT F:FAV",
                 shelf_footer_3: "/:SEARCH   DROP:ADD GAME",
-                insp_footer_1: "ENT:OK   L/R/PG:SAVE SLOT",
+                insp_footer_1: "ENT:OK   LF/RT/PG:SLOT",
                 insp_footer_2: "ESC:BACK     F:FAVORITE",
-                settings_footer_1: "ENT/L/R:CHANGE  TAB:NEXT",
-                settings_footer_2: "ESC OR BACK TO RETURN",
+                settings_footer_1: "ENT/LF/RT:EDIT  TAB:NEXT",
+                settings_footer_2: "ESC: RETURN",
                 crt_footer_1: "LEFT/RIGHT:ADJUST  ENT:GO",
-                crt_footer_2: "ESC OR BACK TO RETURN",
-                input_footer_1: "ENT:EDIT  [/]/TAB:TAB",
-                input_footer_2: "ESC OR BACK: SAVE & EXIT",
+                crt_footer_2: "ESC: RETURN",
+                input_footer_1: "ENT:EDIT  [/]/TAB:PLAYER",
+                input_footer_2: "ESC: SAVE & EXIT",
                 lib_footer_1: "ENT:SELECT  DEL:CLR WATCH",
                 lib_footer_2: "CMD/CTRL+SHIFT+R: SCAN",
                 lib_footer_3: "ESC: BACK",
@@ -1038,6 +1040,7 @@ impl MenuPromptLabels {
                 );
                 if is_modern {
                     Self {
+                        mode,
                         ok: "A",
                         back: "B",
                         fav: "X",
@@ -1050,14 +1053,14 @@ impl MenuPromptLabels {
                         shelf_footer_1: "A/START:PLAY  B:GO BACK",
                         shelf_footer_2: "RIGHT:INFO  SEL:NEXT X:FAV",
                         shelf_footer_3: "Y/UP:SEARCH  DROP:ADD GAME",
-                        insp_footer_1: "A/START:OK   L/R:SAVE SLOT",
+                        insp_footer_1: "A/START:OK  LF/RT:SLOT",
                         insp_footer_2: "B:BACK      X:FAVORITE",
-                        settings_footer_1: "A/L/R:CHANGE  SEL:NEXT",
-                        settings_footer_2: "B OR BACK TO RETURN",
+                        settings_footer_1: "A/LF/RT:EDIT  SEL:NEXT",
+                        settings_footer_2: "B: RETURN",
                         crt_footer_1: "LEFT/RIGHT:ADJUST   A:GO",
-                        crt_footer_2: "B OR BACK TO RETURN",
-                        input_footer_1: "A:EDIT   L1/R1/SEL:TAB",
-                        input_footer_2: "B OR BACK: SAVE & EXIT",
+                        crt_footer_2: "B: RETURN",
+                        input_footer_1: "A:EDIT   L1/R1/SEL:PAD",
+                        input_footer_2: "B: SAVE & EXIT",
                         lib_footer_1: "A:SELECT   X:CLEAR WATCH",
                         lib_footer_2: "Y:SCAN FOLDERS NOW",
                         lib_footer_3: "B: BACK",
@@ -1072,6 +1075,7 @@ impl MenuPromptLabels {
                     }
                 } else {
                     Self {
+                        mode,
                         ok: "A",
                         back: "B",
                         fav: "Y",
@@ -1084,14 +1088,14 @@ impl MenuPromptLabels {
                         shelf_footer_1: "A/START:PLAY  B:GO BACK",
                         shelf_footer_2: "RIGHT:INFO  SEL:NEXT Y:FAV",
                         shelf_footer_3: "X/UP:SEARCH  DROP:ADD GAME",
-                        insp_footer_1: "A/START:OK   L/R:SAVE SLOT",
+                        insp_footer_1: "A/START:OK  LF/RT:SLOT",
                         insp_footer_2: "B:BACK      Y:FAVORITE",
-                        settings_footer_1: "A/L/R:CHANGE  SEL:NEXT",
-                        settings_footer_2: "B OR BACK TO RETURN",
+                        settings_footer_1: "A/LF/RT:EDIT  SEL:NEXT",
+                        settings_footer_2: "B: RETURN",
                         crt_footer_1: "LEFT/RIGHT:ADJUST   A:GO",
-                        crt_footer_2: "B OR BACK TO RETURN",
-                        input_footer_1: "A:EDIT   L1/R1/SEL:TAB",
-                        input_footer_2: "B OR BACK: SAVE & EXIT",
+                        crt_footer_2: "B: RETURN",
+                        input_footer_1: "A:EDIT   L1/R1/SEL:PAD",
+                        input_footer_2: "B: SAVE & EXIT",
                         lib_footer_1: "A:SELECT   Y:CLEAR WATCH",
                         lib_footer_2: "X:SCAN FOLDERS NOW",
                         lib_footer_3: "B: BACK",
@@ -4031,9 +4035,13 @@ fn render_90s_tv_osd(buf: &mut [u32], osd_type: OsdType, osd_value: i32, osd_tim
         return;
     }
 
-    if osd_type == OsdType::ChannelBoot {
+    if let OsdType::ChannelBoot { gamepad } = osd_type {
         let line1 = "CH 03";
-        let line2 = "START+SEL:MENU";
+        let line2 = if gamepad {
+            "START+SEL:MENU"
+        } else {
+            "ESC:PAUSE MENU"
+        };
         let scale1 = 3usize;
         let scale2 = 2usize;
         let tx1 = SCREEN_X + SCREEN_W - 56 - line1.len() * 8 * scale1;
@@ -4072,7 +4080,7 @@ fn render_90s_tv_osd(buf: &mut [u32], osd_type: OsdType, osd_value: i32, osd_tim
         OsdType::None
         | OsdType::ChannelSlot { .. }
         | OsdType::ChannelWake
-        | OsdType::ChannelBoot
+        | OsdType::ChannelBoot { .. }
         | OsdType::FilterPreset(_)
         | OsdType::CrtScreenPreset(_) => return,
     };
@@ -5042,7 +5050,12 @@ fn render_home_screen(
 
     if let Some(ver) = update_version {
         if current_row <= 23 {
-            let banner = truncate_with_ellipsis_chars(&format!("NEW v{} READY - PRESS U", ver), 26);
+            let banner_raw = if prompts.mode == InputPromptMode::Gamepad {
+                format!("NEW v{} UPDATE READY", ver)
+            } else {
+                format!("NEW v{} READY - PRESS U", ver)
+            };
+            let banner = truncate_with_ellipsis_chars(&banner_raw, 26);
             draw_highlight_bar(fb, 23 * 8, 8, 22, 234, MENU_PANEL);
             draw_text_centered_8x8(fb, &banner, 23, MENU_GOLD);
         }
@@ -5246,7 +5259,12 @@ fn render_rom_shelf(
                 draw_text_centered_8x8(fb, "FOR .NES & .ZIP GAMES", 12, MENU_DARK_GRAY);
             } else {
                 draw_text_centered_8x8(fb, "ONLY BUILT-IN GAMES SO FAR", 9, MENU_GOLD);
-                draw_text_centered_8x8(fb, "CLICK [FIND] OR PRESS F5", 11, MENU_DARK_GRAY);
+                let find_hint = if prompts.mode == InputPromptMode::Gamepad {
+                    "SELECT [FIND] TO SCAN"
+                } else {
+                    "CLICK [FIND] OR PRESS F5"
+                };
+                draw_text_centered_8x8(fb, find_hint, 11, MENU_DARK_GRAY);
                 draw_text_centered_8x8(fb, "TO ADD YOUR .NES & .ZIP", 12, MENU_LIGHT_BLUE);
                 draw_text_centered_8x8(fb, "OR DROP GAMES ON THE TV", 14, MENU_DARK_GRAY);
             }
@@ -5602,11 +5620,17 @@ fn render_settings(
     draw_text_centered_8x8(fb, "\x11 SETTINGS \x11", 4, MENU_GOLD);
     draw_separator_line(fb, 5);
 
-    let pad_preset_tag = cfg
-        .input_bindings
-        .controller_p1
-        .layout_preset()
-        .settings_row_label();
+    let pad_preset_tag = if prompts.mode == InputPromptMode::Gamepad {
+        cfg.input_bindings
+            .controller_p1
+            .layout_preset()
+            .settings_row_label()
+    } else {
+        cfg.input_bindings
+            .keyboard_p1
+            .p1_layout_preset()
+            .settings_row_label()
+    };
 
     let library_row = if in_pause {
         "LIBRARY (ON HOME MENU)"
@@ -5897,15 +5921,18 @@ fn render_input_settings(
         draw_text_8x8(fb, "INPUT", 16, 3, MENU_WHITE);
     }
 
-    // Tab headers (fit strictly inside cols 3..29)
-    let tabs: [(&str, usize); 4] = [
-        ("[KB P1]", 3),
-        ("[KB P2]", 10),
-        ("[PAD1]", 17),
-        ("[PAD2]", 23),
-    ];
+    // Tab headers follow state.tab so mid-rebind capture never switches the visible device.
+    // Callers keep state.tab synced to prompt_mode whenever waiting_for_input is false.
+    let active_tab = state.tab.min(3);
+    let is_gamepad = active_tab >= 2;
+    let tabs: [(&str, usize); 2] = if is_gamepad {
+        [("[PAD 1]", 5), ("[PAD 2]", 18)]
+    } else {
+        [("[KB P1]", 5), ("[KB P2]", 18)]
+    };
     for (i, (label, tab_x)) in tabs.iter().enumerate() {
-        let color = if i == state.tab as usize {
+        let target_tab = if is_gamepad { i + 2 } else { i };
+        let color = if target_tab == active_tab as usize {
             MENU_LIGHT_BLUE
         } else {
             MENU_DARK_GRAY
@@ -5918,15 +5945,15 @@ fn render_input_settings(
     // Binding lists based on active tab
     let current_row = 7;
 
-    match state.tab {
+    match active_tab {
         0 | 1 => {
             // Keyboard bindings with uniform LAYOUT preset row at index 0
-            let bindings = if state.tab == 0 {
+            let bindings = if active_tab == 0 {
                 &state.bindings.keyboard_p1
             } else {
                 &state.bindings.keyboard_p2
             };
-            let preset_badge = if state.tab == 0 {
+            let preset_badge = if active_tab == 0 {
                 bindings.p1_layout_preset().badge_label()
             } else {
                 bindings.p2_layout_preset().badge_label()
@@ -6025,7 +6052,7 @@ fn render_input_settings(
         }
         2 | 3 => {
             // Controller bindings
-            let bindings = if state.tab == 2 {
+            let bindings = if active_tab == 2 {
                 &state.bindings.controller_p1
             } else {
                 &state.bindings.controller_p2
@@ -6127,7 +6154,7 @@ fn render_input_settings(
                 ControllerLayoutPreset::Custom => "GAME: CUSTOM BINDINGS",
             };
             draw_text_centered_8x8(fb, game_legend, 19, MENU_DARK_GRAY);
-            draw_text_centered_8x8(fb, "R1:SAVE  L2/L+R:REW  R2:FF", 20, MENU_GOLD);
+            draw_text_centered_8x8(fb, "R1:SAVE L2/L1+R1:REW R2:FF", 20, MENU_GOLD);
         }
         _ => {}
     }
@@ -6138,9 +6165,16 @@ fn render_input_settings(
         draw_text_centered_8x8(fb, &disp, 22, 0xFF4444);
     }
 
+    let (footer_1, footer_2) = if is_gamepad == (prompts.mode == InputPromptMode::Gamepad) {
+        (prompts.input_footer_1, prompts.input_footer_2)
+    } else if is_gamepad {
+        ("A:EDIT   L1/R1/SEL:PAD", "B: SAVE & EXIT")
+    } else {
+        ("ENT:EDIT  [/]/TAB:PLAYER", "ESC: SAVE & EXIT")
+    };
     draw_separator_line(fb, 24);
-    draw_text_centered_8x8(fb, prompts.input_footer_1, 25, MENU_DARK_GRAY);
-    draw_text_centered_8x8(fb, prompts.input_footer_2, 26, MENU_DARK_GRAY);
+    draw_text_centered_8x8(fb, footer_1, 25, MENU_DARK_GRAY);
+    draw_text_centered_8x8(fb, footer_2, 26, MENU_DARK_GRAY);
 }
 
 fn truncate_path_display(path: &Path, max_chars: usize) -> String {
@@ -7229,6 +7263,7 @@ fn build_menu_input_from_keys(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn poll_menu_input(
     window: &Window,
     gilrs: &mut Option<Gilrs>,
@@ -7237,6 +7272,7 @@ fn poll_menu_input(
     context: MenuInputContext,
     stick_state: &mut AnalogStickState,
     vkb_open: bool,
+    gamepad_event_seen: &mut bool,
 ) -> MenuInput {
     let mod_held = window.is_key_down(Key::LeftCtrl)
         || window.is_key_down(Key::RightCtrl)
@@ -7275,6 +7311,9 @@ fn poll_menu_input(
     if let Some(ref mut g) = gilrs {
         // Event-driven for one-shot buttons
         while let Some(event) = g.next_event() {
+            if is_gilrs_event_activity(&event.event) {
+                *gamepad_event_seen = true;
+            }
             if let gilrs::EventType::ButtonPressed(btn, _) = event.event {
                 match map_menu_gamepad_button(btn, ctrl_p1, context, vkb_open) {
                     MenuGamepadAction::Confirm => gp_confirm = true,
@@ -7305,6 +7344,9 @@ fn poll_menu_input(
             gp_down |= stick_dpad.down;
             gp_left |= stick_dpad.left;
             gp_right |= stick_dpad.right;
+            if gp_up || gp_down || gp_left || gp_right {
+                *gamepad_event_seen = true;
+            }
         }
     }
 
@@ -10231,21 +10273,26 @@ fn step_input_settings_nav(
     config: &mut EmulatorConfig,
     explicit_config_path: Option<&Path>,
     save_default_config: bool,
+    prompt_mode: InputPromptMode,
 ) -> (InputSettingsStepOutcome, Option<PauseSoundEvent>) {
+    let (min_tab, max_tab) = match prompt_mode {
+        InputPromptMode::Keyboard => (0u8, 1u8),
+        InputPromptMode::Gamepad => (2u8, 3u8),
+    };
+    if !(min_tab..=max_tab).contains(&state.tab) {
+        state.tab = if state.tab % 2 == 1 { max_tab } else { min_tab };
+        state.selected = state.selected.min(if state.tab < 2 { 12 } else { 9 });
+    }
     let reset_idx = if state.tab < 2 { 11 } else { 8 };
     let back_idx = if state.tab < 2 { 12 } else { 9 };
     let mut sound = None;
 
-    if input.page_down || input.select {
-        state.tab = (state.tab + 1) % 4;
-        state.selected = 0;
-        return (
-            InputSettingsStepOutcome::Stay,
-            Some(PauseSoundEvent::Cursor),
-        );
-    }
-    if input.page_up {
-        state.tab = (state.tab + 3) % 4;
+    if input.page_down || input.select || input.page_up {
+        state.tab = if state.tab == min_tab {
+            max_tab
+        } else {
+            min_tab
+        };
         state.selected = 0;
         return (
             InputSettingsStepOutcome::Stay,
@@ -10313,11 +10360,11 @@ fn step_input_settings_nav(
         );
     }
 
-    if input.left && state.tab > 0 && !deadzone_active && !preset_active {
+    if input.left && state.tab > min_tab && !deadzone_active && !preset_active {
         state.tab -= 1;
         state.selected = 0;
         sound = Some(PauseSoundEvent::Cursor);
-    } else if input.right && state.tab < 3 && !deadzone_active && !preset_active {
+    } else if input.right && state.tab < max_tab && !deadzone_active && !preset_active {
         state.tab += 1;
         state.selected = 0;
         sound = Some(PauseSoundEvent::Cursor);
@@ -10583,6 +10630,7 @@ fn apply_crt_settings_mouse_row(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_input_settings_mouse_interaction(
     state: &mut InputSettingsState,
     col: usize,
@@ -10590,6 +10638,7 @@ fn apply_input_settings_mouse_interaction(
     hover_moved: bool,
     left_click: bool,
     right_click: bool,
+    prompt_mode: InputPromptMode,
     mi: &mut MenuInput,
 ) {
     if state.waiting_for_input {
@@ -10607,20 +10656,17 @@ fn apply_input_settings_mouse_interaction(
         return;
     }
     if left_click && row == 4 {
-        if (3..10).contains(&col) {
-            state.tab = 0;
+        let first_tab = if prompt_mode == InputPromptMode::Gamepad {
+            2
+        } else {
+            0
+        };
+        if (3..16).contains(&col) {
+            state.tab = first_tab;
             state.selected = 0;
             return;
-        } else if (10..17).contains(&col) {
-            state.tab = 1;
-            state.selected = 0;
-            return;
-        } else if (17..23).contains(&col) {
-            state.tab = 2;
-            state.selected = 0;
-            return;
-        } else if (23..29).contains(&col) {
-            state.tab = 3;
+        } else if (16..29).contains(&col) {
+            state.tab = first_tab + 1;
             state.selected = 0;
             return;
         }
@@ -10660,6 +10706,11 @@ fn apply_menu_mouse_interaction(
     if let Some(SubMenu::InputSettings(state)) = &mut menu.submenu {
         if state.waiting_for_input {
             let (col, row) = nes_pos.map(|(x, y)| (x / 8, y / 8)).unwrap_or((99, 99));
+            let tab_mode = if state.tab >= 2 {
+                InputPromptMode::Gamepad
+            } else {
+                InputPromptMode::Keyboard
+            };
             apply_input_settings_mouse_interaction(
                 state,
                 col,
@@ -10667,6 +10718,7 @@ fn apply_menu_mouse_interaction(
                 hover_moved,
                 left_click,
                 right_click,
+                tab_mode,
                 &mut mi,
             );
             return mi;
@@ -10958,6 +11010,11 @@ fn apply_menu_mouse_interaction(
             );
         }
         Some(SubMenu::InputSettings(state)) => {
+            let tab_mode = if state.tab >= 2 {
+                InputPromptMode::Gamepad
+            } else {
+                InputPromptMode::Keyboard
+            };
             apply_input_settings_mouse_interaction(
                 state,
                 col,
@@ -10965,6 +11022,7 @@ fn apply_menu_mouse_interaction(
                 hover_moved,
                 left_click,
                 false,
+                tab_mode,
                 &mut mi,
             );
         }
@@ -11266,8 +11324,13 @@ fn step_headless_menu_frame(
             }
         }
         Some(SubMenu::InputSettings(ref mut state)) => {
+            let tab_mode = if state.tab >= 2 {
+                InputPromptMode::Gamepad
+            } else {
+                InputPromptMode::Keyboard
+            };
             let (outcome, _) =
-                step_input_settings_nav(state, &input, config, config_save_path, false);
+                step_input_settings_nav(state, &input, config, config_save_path, false, tab_mode);
             if outcome == InputSettingsStepOutcome::ExitToSettings {
                 menu.submenu = Some(SubMenu::Settings {
                     selected: SETTINGS_IDX_INPUT,
@@ -11783,6 +11846,14 @@ fn tv_power_hotkey_tag() -> &'static str {
     }
 }
 
+fn reset_undo_toast(mode: InputPromptMode) -> &'static str {
+    if mode == InputPromptMode::Gamepad {
+        "GAME RESET (L2/L1+R1:UNDO)"
+    } else {
+        "GAME RESET (BKSP:UNDO)"
+    }
+}
+
 fn dim_game_backdrop(fb: &mut [u32], game_frame: &[u32], crop_left_8: bool, divisor: u32) {
     let n = fb.len().min(game_frame.len());
     if !crop_left_8 || n < 256 * 240 {
@@ -11915,6 +11986,26 @@ fn short_binding_label(binding: &str) -> String {
     }
 }
 
+fn short_pad_label_with_face(binding: &str, preset: ControllerLayoutPreset) -> String {
+    let is_modern = matches!(preset, ControllerLayoutPreset::AltBy);
+    match binding {
+        "South" => if is_modern { "A/SOUTH" } else { "B/SOUTH" }.to_string(),
+        "East" => if is_modern { "B/EAST" } else { "A/EAST" }.to_string(),
+        "West" => if is_modern { "X/WEST" } else { "Y/WEST" }.to_string(),
+        "North" => if is_modern { "Y/NORTH" } else { "X/NORTH" }.to_string(),
+        "Start" => "START".to_string(),
+        "Select" => "SELECT".to_string(),
+        "Mode" => "HOME".to_string(),
+        "LeftTrigger" => "L1/LB".to_string(),
+        "RightTrigger" => "R1/RB".to_string(),
+        "LeftTrigger2" => "L2/LT".to_string(),
+        "RightTrigger2" => "R2/RT".to_string(),
+        "LeftThumb" => "L3".to_string(),
+        "RightThumb" => "R3".to_string(),
+        _ => binding.to_uppercase().chars().take(7).collect(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_pause_mouse_interaction(
     ui: &mut GameUiState,
@@ -11929,6 +12020,11 @@ fn apply_pause_mouse_interaction(
     if let PauseSubMenu::Settings(PauseSettingsScreen::Input(ref mut state)) = ui.submenu {
         if state.waiting_for_input {
             let (col, row) = nes_pos.map(|(x, y)| (x / 8, y / 8)).unwrap_or((99, 99));
+            let tab_mode = if state.tab >= 2 {
+                InputPromptMode::Gamepad
+            } else {
+                InputPromptMode::Keyboard
+            };
             apply_input_settings_mouse_interaction(
                 state,
                 col,
@@ -11936,6 +12032,7 @@ fn apply_pause_mouse_interaction(
                 hover_moved,
                 left_click,
                 right_click,
+                tab_mode,
                 &mut mi,
             );
             return mi;
@@ -11989,6 +12086,11 @@ fn apply_pause_mouse_interaction(
                 );
             }
             PauseSettingsScreen::Input(state) => {
+                let tab_mode = if state.tab >= 2 {
+                    InputPromptMode::Gamepad
+                } else {
+                    InputPromptMode::Keyboard
+                };
                 apply_input_settings_mouse_interaction(
                     state,
                     col,
@@ -11996,6 +12098,7 @@ fn apply_pause_mouse_interaction(
                     hover_moved,
                     left_click,
                     false,
+                    tab_mode,
                     &mut mi,
                 );
             }
@@ -12386,6 +12489,7 @@ fn step_pause_ui_interaction(
                             config,
                             explicit_config_path,
                             save_default_config,
+                            ui.active_prompt_mode,
                         );
                         result.sound = sound;
                         match outcome {
@@ -12656,7 +12760,7 @@ fn step_pause_ui_interaction(
                     return result;
                 }
             }
-            if input.backspace && *selected < bus.cheats.len() {
+            if (input.backspace || input.delete || input.favorite) && *selected < bus.cheats.len() {
                 bus.cheats.remove(*selected);
                 bus.update_cheats_cache();
                 save_cheats(current_rom_name, &bus.cheats);
@@ -13503,7 +13607,7 @@ fn step_pause_ui_interaction(
                             result.reset_afterglow = true;
                             ui.confirm_reset = false;
                             result.overlay_message =
-                                Some(("GAME RESET (L2/L+R/BS:UNDO)".to_string(), 90));
+                                Some((reset_undo_toast(ui.active_prompt_mode).to_string(), 90));
                             result.sound = Some(PauseSoundEvent::Confirm);
                             ui.paused = false;
                         }
@@ -13601,70 +13705,135 @@ fn render_pause_ui_to_fb(
             draw_double_border_top(fb, 1);
             draw_double_border_bottom(fb, 28);
             draw_side_borders(fb);
-            draw_text_centered_8x8(fb, "\x11 CONTROLS & SHORTCUTS \x11", 2, MENU_GOLD);
-            draw_separator_line(fb, 3);
+            if prompts.mode == InputPromptMode::Gamepad {
+                draw_text_centered_8x8(fb, "\x11 CONTROLLER MAPPING \x11", 2, MENU_GOLD);
+                draw_separator_line(fb, 3);
 
-            draw_text_8x8(fb, "KEY", 3, 4, MENU_DARK_GRAY);
-            draw_text_8x8(fb, "KB P1", 9, 4, MENU_GOLD);
-            draw_text_8x8(fb, "KB P2", 16, 4, MENU_GOLD);
-            draw_text_8x8(fb, "PAD1", 23, 4, MENU_GOLD);
+                draw_text_8x8(fb, "BUTTON", 3, 4, MENU_DARK_GRAY);
+                draw_text_8x8(fb, "PAD 1", 12, 4, MENU_GOLD);
+                draw_text_8x8(fb, "PAD 2", 21, 4, MENU_GOLD);
 
-            let kb1 = &config.input_bindings.keyboard_p1;
-            let kb2 = &config.input_bindings.keyboard_p2;
-            let pad1 = &config.input_bindings.controller_p1;
-            let rows: [(&str, &str, &str, &str); 10] = [
-                ("UP", &kb1.up, &kb2.up, "DPAD"),
-                ("DN", &kb1.down, &kb2.down, "DPAD"),
-                ("LF", &kb1.left, &kb2.left, "DPAD"),
-                ("RT", &kb1.right, &kb2.right, "DPAD"),
-                ("A", &kb1.a, &kb2.a, &pad1.a),
-                ("B", &kb1.b, &kb2.b, &pad1.b),
-                ("STRT", &kb1.start, &kb2.start, &pad1.start),
-                ("SEL", &kb1.select, &kb2.select, &pad1.select),
-                ("TRBA", &kb1.turbo_a, &kb2.turbo_a, &pad1.turbo_a),
-                ("TRBB", &kb1.turbo_b, &kb2.turbo_b, &pad1.turbo_b),
-            ];
-            for (i, (label, k1, k2, p1)) in rows.iter().enumerate() {
-                let r = 5 + i;
-                draw_text_8x8(fb, label, 3, r, MENU_GRAY);
-                draw_text_8x8(fb, &short_binding_label(k1), 9, r, MENU_WHITE);
-                draw_text_8x8(fb, &short_binding_label(k2), 16, r, MENU_WHITE);
-                draw_text_8x8(fb, &short_binding_label(p1), 23, r, MENU_LIGHT_BLUE);
+                let pad1 = &config.input_bindings.controller_p1;
+                let pad2 = &config.input_bindings.controller_p2;
+                let p1_preset = pad1.layout_preset();
+                let p2_preset = pad2.layout_preset();
+                let rows: [(&str, String, String); 7] = [
+                    ("MOVE", "DPAD".to_string(), "DPAD".to_string()),
+                    (
+                        "NES A",
+                        short_pad_label_with_face(&pad1.a, p1_preset),
+                        short_pad_label_with_face(&pad2.a, p2_preset),
+                    ),
+                    (
+                        "NES B",
+                        short_pad_label_with_face(&pad1.b, p1_preset),
+                        short_pad_label_with_face(&pad2.b, p2_preset),
+                    ),
+                    (
+                        "TURBO A",
+                        short_pad_label_with_face(&pad1.turbo_a, p1_preset),
+                        short_pad_label_with_face(&pad2.turbo_a, p2_preset),
+                    ),
+                    (
+                        "TURBO B",
+                        short_pad_label_with_face(&pad1.turbo_b, p1_preset),
+                        short_pad_label_with_face(&pad2.turbo_b, p2_preset),
+                    ),
+                    (
+                        "START",
+                        short_pad_label_with_face(&pad1.start, p1_preset),
+                        short_pad_label_with_face(&pad2.start, p2_preset),
+                    ),
+                    (
+                        "SELECT",
+                        short_pad_label_with_face(&pad1.select, p1_preset),
+                        short_pad_label_with_face(&pad2.select, p2_preset),
+                    ),
+                ];
+                for (i, (label, p1, p2)) in rows.iter().enumerate() {
+                    let r = 5 + i;
+                    draw_text_8x8(fb, label, 3, r, MENU_GRAY);
+                    draw_text_8x8(fb, p1, 12, r, MENU_WHITE);
+                    draw_text_8x8(fb, p2, 21, r, MENU_LIGHT_BLUE);
+                }
+
+                draw_separator_line(fb, 13);
+                draw_text_centered_8x8(fb, "CONTROLLER SHORTCUTS", 14, MENU_GOLD);
+
+                let pad_shortcuts: [(&str, &str); 7] = [
+                    ("PAUSE/PLAY", "ST+SL / HOME"),
+                    ("MAIN MENU", "HOLD ST+SEL 1S"),
+                    ("QUICK SAVE", "TAP R1 / RB"),
+                    ("LOAD STATE", "PAUSE > LOAD"),
+                    ("SAVE SLOTS", "PAUSE L1 / R1"),
+                    ("VCR REWIND", "HOLD L2/L1+R1"),
+                    ("FAST FWD", "HOLD R2 / RT"),
+                ];
+                for (i, (label, val)) in pad_shortcuts.iter().enumerate() {
+                    let r = 16 + i;
+                    draw_text_8x8(fb, label, 3, r, MENU_GRAY);
+                    draw_text_8x8(fb, val, 14, r, MENU_WHITE);
+                }
+                draw_text_centered_8x8(fb, "HOLD START+SEL=MAIN MENU", 24, MENU_GOLD);
+                draw_text_centered_8x8(fb, "PRESS A OR B TO GO BACK", 26, MENU_DARK_GRAY);
+            } else {
+                draw_text_centered_8x8(fb, "\x11 KEYBOARD MAPPING \x11", 2, MENU_GOLD);
+                draw_separator_line(fb, 3);
+
+                draw_text_8x8(fb, "KEY", 3, 4, MENU_DARK_GRAY);
+                draw_text_8x8(fb, "KB P1", 11, 4, MENU_GOLD);
+                draw_text_8x8(fb, "KB P2", 20, 4, MENU_GOLD);
+
+                let kb1 = &config.input_bindings.keyboard_p1;
+                let kb2 = &config.input_bindings.keyboard_p2;
+                let rows: [(&str, &str, &str); 10] = [
+                    ("UP", &kb1.up, &kb2.up),
+                    ("DN", &kb1.down, &kb2.down),
+                    ("LF", &kb1.left, &kb2.left),
+                    ("RT", &kb1.right, &kb2.right),
+                    ("A", &kb1.a, &kb2.a),
+                    ("B", &kb1.b, &kb2.b),
+                    ("STRT", &kb1.start, &kb2.start),
+                    ("SEL", &kb1.select, &kb2.select),
+                    ("TRBA", &kb1.turbo_a, &kb2.turbo_a),
+                    ("TRBB", &kb1.turbo_b, &kb2.turbo_b),
+                ];
+                for (i, (label, k1, k2)) in rows.iter().enumerate() {
+                    let r = 5 + i;
+                    draw_text_8x8(fb, label, 3, r, MENU_GRAY);
+                    draw_text_8x8(fb, &short_binding_label(k1), 11, r, MENU_WHITE);
+                    draw_text_8x8(fb, &short_binding_label(k2), 20, r, MENU_WHITE);
+                }
+
+                draw_separator_line(fb, 15);
+                draw_text_centered_8x8(fb, "KEYBOARD SHORTCUTS", 16, MENU_GOLD);
+
+                let sys_left: [(&str, &str); 6] = [
+                    ("PAUSE", "ESC"),
+                    ("SAVE", "R / F5"),
+                    ("SLOTS", "1-5"),
+                    ("REW", "BKSP"),
+                    ("FILT", "F1"),
+                    ("BRT", "SH+-/="),
+                ];
+                let sys_right: [(&str, &str); 6] = [
+                    ("MENU", eject_hotkey_tag()),
+                    ("LOAD", "F9"),
+                    ("VOL", "- / ="),
+                    ("FFWD", "TAB"),
+                    ("SHOT", "F8"),
+                    ("RESET", "F7x2"),
+                ];
+                for (i, ((ll, lv), (rl, rv))) in sys_left.iter().zip(sys_right.iter()).enumerate() {
+                    let r = 17 + i;
+                    draw_text_8x8(fb, ll, 3, r, MENU_GRAY);
+                    draw_text_8x8(fb, lv, 9, r, MENU_WHITE);
+                    draw_text_8x8(fb, rl, 16, r, MENU_GRAY);
+                    draw_text_8x8(fb, rv, 22, r, MENU_WHITE);
+                }
+                draw_text_centered_8x8(fb, "SHFT+F1:TV  ALT+F1:CRT", 24, MENU_LIGHT_BLUE);
+                draw_text_centered_8x8(fb, "ESC / ENT / CLICK: BACK", 26, MENU_DARK_GRAY);
             }
-
-            draw_separator_line(fb, 15);
-            draw_text_centered_8x8(fb, "SYSTEM SHORTCUTS", 16, MENU_GOLD);
-
-            let sys_left: [(&str, &str); 6] = [
-                ("PAUSE", "ESC"),
-                ("EJECT", eject_hotkey_tag()),
-                ("SAVE", save_hotkey_tag()),
-                ("LOAD", load_hotkey_tag()),
-                ("SLOTS", "1-5,F2"),
-                ("VOL", "- / ="),
-            ];
-            let sys_right: [(&str, &str); 6] = [
-                ("P.SAV", "R1/F5"),
-                ("P.LOD", "PAUSE"),
-                ("P.MNU", "ST+SL"),
-                ("SHOT", "F8"),
-                ("REW", "L2/LR"),
-                ("FFWD", "R2/TB"),
-            ];
-            for (i, ((ll, lv), (rl, rv))) in sys_left.iter().zip(sys_right.iter()).enumerate() {
-                let r = 17 + i;
-                draw_text_8x8(fb, ll, 3, r, MENU_GRAY);
-                draw_text_8x8(fb, lv, 10, r, MENU_WHITE);
-                draw_text_8x8(fb, rl, 17, r, MENU_GRAY);
-                draw_text_8x8(fb, rv, 24, r, MENU_WHITE);
-            }
-            draw_text_8x8(fb, "BRT", 3, 23, MENU_GRAY);
-            draw_text_8x8(fb, "SH+-/=", 10, 23, MENU_LIGHT_BLUE);
-            draw_text_8x8(fb, "RESET", 17, 23, MENU_GRAY);
-            draw_text_8x8(fb, "F7x2", 24, 23, MENU_LIGHT_BLUE);
-            draw_text_centered_8x8(fb, "L2/L1+R1:REW   R2/TAB:FF", 24, MENU_GOLD);
-            draw_text_centered_8x8(fb, "2-BTN: TAP START+SEL=MENU", 25, MENU_LIGHT_BLUE);
-            draw_text_centered_8x8(fb, "R-CLICK / ESC / OK: BACK", 26, MENU_DARK_GRAY);
         }
         PauseSubMenu::Settings(screen) => match screen {
             PauseSettingsScreen::Main {
@@ -13761,10 +13930,16 @@ fn render_pause_ui_to_fb(
                     draw_text_8x8(fb, &label, 5, row, color);
                 }
             }
-            let footer = if total_ach > 16 {
+            let footer = if prompts.mode == InputPromptMode::Gamepad {
+                if total_ach > 16 {
+                    "UP/DN:SCROLL   B:BACK"
+                } else {
+                    "A OR B: BACK"
+                }
+            } else if total_ach > 16 {
                 "UP/DN:SCROLL  ESC:BACK"
             } else {
-                "ESC / OK / CLICK:BACK"
+                "ESC / ENT / CLICK: BACK"
             };
             draw_text_centered_8x8(fb, footer, 25, MENU_DARK_GRAY);
         }
@@ -13853,7 +14028,15 @@ fn render_pause_ui_to_fb(
                 ui.pause_vkb.footer_override = Some(prompts.vkb_modal_footer);
                 ui.pause_vkb.render(fb, input_buffer, None);
             } else {
-                draw_text_centered_8x8(fb, "ESC:BACK BS:DEL ENT:GO", 24, MENU_DARK_GRAY);
+                let footer = if prompts.mode == InputPromptMode::Gamepad {
+                    format!(
+                        "{}:BACK {}:DEL {}:GO",
+                        prompts.back, prompts.fav, prompts.ok
+                    )
+                } else {
+                    "ESC:BACK BS:DEL ENT:GO".to_string()
+                };
+                draw_text_centered_8x8(fb, &footer, 24, MENU_DARK_GRAY);
             }
         }
         PauseSubMenu::Netplay {
@@ -13935,7 +14118,12 @@ fn render_pause_ui_to_fb(
                 ui.pause_vkb.footer_override = Some(prompts.vkb_modal_footer);
                 ui.pause_vkb.render(fb, netplay_port_input, None);
             } else {
-                draw_text_centered_8x8(fb, "ESC:BACK L/R:DLY ENT:OK", 24, MENU_DARK_GRAY);
+                let footer = if prompts.mode == InputPromptMode::Gamepad {
+                    format!("{}:BACK L/R:DLY {}:OK", prompts.back, prompts.ok)
+                } else {
+                    "ESC:BACK L/R:DLY ENT:OK".to_string()
+                };
+                draw_text_centered_8x8(fb, &footer, 24, MENU_DARK_GRAY);
             }
         }
         PauseSubMenu::Tools { selected } => {
@@ -14013,7 +14201,12 @@ fn render_pause_ui_to_fb(
                     fb[(21 * 8 + 4) * 256 + x] = MENU_DARK_GRAY;
                 }
             }
-            draw_text_centered_8x8(fb, "A/ENT:OK   B/ESC:BACK", 26, MENU_DARK_GRAY);
+            let footer = if prompts.mode == InputPromptMode::Gamepad {
+                format!("{}:OK     {}:BACK", prompts.ok, prompts.back)
+            } else {
+                "ENT:OK   ESC:BACK".to_string()
+            };
+            draw_text_centered_8x8(fb, &footer, 26, MENU_DARK_GRAY);
         }
         PauseSubMenu::None => {
             draw_modal_box(
@@ -14066,7 +14259,11 @@ fn render_pause_ui_to_fb(
             } else {
                 "FAVORITE: NO"
             };
-            let eject_label = format!("EJECT CARTRIDGE  {}", eject_hotkey_tag());
+            let eject_label = if prompts.mode == InputPromptMode::Gamepad {
+                "MAIN MENU   HOLD ST+SL".to_string()
+            } else {
+                format!("MAIN MENU        {}", eject_hotkey_tag())
+            };
 
             let items: [&str; PauseMainItem::COUNT] = [
                 "RESUME GAME",
@@ -14177,28 +14374,57 @@ fn render_pause_ui_to_fb(
                     fb[188 * 256 + x] = MENU_DARK_GRAY;
                 }
             }
+            let is_gp = prompts.mode == InputPromptMode::Gamepad;
             let subhint = match PauseMainItem::from_index(ui.pause_selected) {
                 Some(PauseMainItem::SaveState) => {
-                    format!("LF/RT:SLOT {}/R1:SAVE", save_hotkey_tag())
+                    if is_gp {
+                        format!("LF/RT:SLOT  {}:SAVE", prompts.ok)
+                    } else {
+                        "LF/RT:SLOT  R/F5:SAVE".to_string()
+                    }
                 }
-                Some(PauseMainItem::LoadState) => "LF/RT:SLOT   OK:LOAD".to_string(),
+                Some(PauseMainItem::LoadState) => {
+                    if is_gp {
+                        format!("LF/RT:SLOT  {}:LOAD", prompts.ok)
+                    } else {
+                        "LF/RT:SLOT  ENT/F9:LOAD".to_string()
+                    }
+                }
                 Some(PauseMainItem::SaveScreenshot) => "SAVE PNG SCREENSHOT".to_string(),
-                Some(PauseMainItem::QuickVolume) => "LF/RT:VOL +/-5 ENT:MUTE".to_string(),
+                Some(PauseMainItem::QuickVolume) => {
+                    if is_gp {
+                        format!("LF/RT:VOL +/-5  {}:MUTE", prompts.ok)
+                    } else {
+                        "LF/RT:VOL +/-5  ENT:MUTE".to_string()
+                    }
+                }
                 Some(PauseMainItem::ToggleCrtFilter) => "LF/RT: SIGNAL & CRT MODE".to_string(),
                 Some(PauseMainItem::TvCabinet) => {
                     format!("<{}>", config.tv_cabinet_theme.full_label())
                 }
                 Some(PauseMainItem::ResetGame) => {
                     if ui.confirm_reset {
-                        "OK:RESET NOW  ESC:CANCEL".to_string()
+                        format!("{}:RESET NOW  {}:CANCEL", prompts.ok, prompts.back)
                     } else {
-                        "PRESS OK TO ARM RESET".to_string()
+                        format!("PRESS {} TO ARM RESET", prompts.ok)
                     }
                 }
                 Some(PauseMainItem::SettingsAndControls) => "CRT, TV, VOL & CONTROLS".to_string(),
-                Some(PauseMainItem::ResumeGame) => "L2/L+R/BS:REW  R2/TAB:FF".to_string(),
-                Some(PauseMainItem::EjectCartridge) => "SAVE & RETURN TO TV MENU".to_string(),
-                _ => "SEL:NEXT  EJECT:NEW GAME".to_string(),
+                Some(PauseMainItem::ResumeGame) => {
+                    if is_gp {
+                        "L2/L1+R1:REW  R2:FFWD".to_string()
+                    } else {
+                        "BKSP:REWIND  TAB:FFWD".to_string()
+                    }
+                }
+                Some(PauseMainItem::EjectCartridge) => "SAVE & RETURN TO MENU".to_string(),
+                _ => {
+                    if is_gp {
+                        "SEL:NEXT  MENU:NEW GAME".to_string()
+                    } else {
+                        "TAB:NEXT  MENU:NEW GAME".to_string()
+                    }
+                }
             };
             draw_text_centered_8x8(
                 fb,
@@ -14254,7 +14480,11 @@ fn draw_mouse_menu_pill_on_composite(composite_buffer: &mut [u32], hovered: bool
     draw_crt_hud_text(composite_buffer, label, tx, ty, text_col, 255);
 }
 
-fn render_help_overlay_on_composite(composite_buffer: &mut [u32], config: &EmulatorConfig) {
+fn render_help_overlay_on_composite(
+    composite_buffer: &mut [u32],
+    config: &EmulatorConfig,
+    prompt_mode: InputPromptMode,
+) {
     for y in SCREEN_Y..(SCREEN_Y + SCREEN_H) {
         for x in SCREEN_X..(SCREEN_X + SCREEN_W) {
             let idx = y * WINDOW_WIDTH + x;
@@ -14275,114 +14505,206 @@ fn render_help_overlay_on_composite(composite_buffer: &mut [u32], config: &Emula
     let header_col = 0xFFFF00;
     let dim = 0xB8C2CC;
 
-    let kb1 = &config.input_bindings.keyboard_p1;
-    let dpad_line = if kb1.up == "W" && kb1.left == "A" && kb1.down == "S" && kb1.right == "D" {
-        "WASD/ARROWS D-PAD".to_string()
+    if prompt_mode == InputPromptMode::Gamepad {
+        let pad1 = &config.input_bindings.controller_p1;
+        let preset = pad1.layout_preset();
+        let ab_line = format!(
+            "{:<7}/ {:<7} A / B",
+            short_pad_label_with_face(&pad1.a, preset),
+            short_pad_label_with_face(&pad1.b, preset)
+        );
+        let start_line = format!(
+            "{:<15} START",
+            short_pad_label_with_face(&pad1.start, preset)
+        );
+        let select_line = format!(
+            "{:<15} SELECT",
+            short_pad_label_with_face(&pad1.select, preset)
+        );
+        let turbo_line = format!(
+            "{:<7}/ {:<7} TURBO A/B",
+            short_pad_label_with_face(&pad1.turbo_a, preset),
+            short_pad_label_with_face(&pad1.turbo_b, preset)
+        );
+
+        let mut y1 = top_y;
+        draw_crt_hud_text(
+            composite_buffer,
+            "=== CONTROLLER ===",
+            col1_x,
+            y1,
+            header_col,
+            255,
+        );
+        y1 += 32;
+        for line in [
+            "DPAD / L-STICK  MOVE",
+            ab_line.as_str(),
+            start_line.as_str(),
+            select_line.as_str(),
+            turbo_line.as_str(),
+        ] {
+            draw_crt_hud_text(composite_buffer, line, col1_x, y1, color, 255);
+            y1 += 30;
+        }
+
+        y1 += 28;
+        draw_crt_hud_text(
+            composite_buffer,
+            "=== MENU & PAUSE ===",
+            col1_x,
+            y1,
+            header_col,
+            255,
+        );
+        y1 += 32;
+        for line in [
+            "ST+SEL / HOME   PAUSE MENU",
+            "HOLD ST+SEL 1S  MAIN MENU",
+            "A / START       CONFIRM",
+            "B               BACK / CLOSE",
+            "L1 / R1         SAVE SLOT",
+        ] {
+            draw_crt_hud_text(composite_buffer, line, col1_x, y1, color, 255);
+            y1 += 30;
+        }
+
+        let mut y2 = top_y;
+        draw_crt_hud_text(
+            composite_buffer,
+            "=== EMULATOR ===",
+            col2_x,
+            y2,
+            header_col,
+            255,
+        );
+        y2 += 32;
+        for line in [
+            "TAP R1 / RB   QUICK SAVE",
+            "PAUSE > LOAD  LOAD STATE",
+            "HOLD L2       VCR REWIND",
+            "HOLD L1+R1    VCR REWIND",
+            "HOLD R2 / RT  FAST FWD",
+            "AV/VOL/CH     PANEL BTNS",
+            "PWR BTN       TV POWER",
+        ] {
+            draw_crt_hud_text(composite_buffer, line, col2_x, y2, color, 255);
+            y2 += 30;
+        }
+
+        let footer = "PRESS A, B, START OR HOME TO CLOSE";
+        let fx = SCREEN_X + SCREEN_W.saturating_sub(crt_hud_text_width(footer)) / 2;
+        draw_crt_hud_text(composite_buffer, footer, fx, SCREEN_Y + 592, dim, 255);
     } else {
-        format!(
-            "{}/{}/{}/{} D-PAD",
-            short_binding_label(&kb1.up),
-            short_binding_label(&kb1.left),
-            short_binding_label(&kb1.down),
-            short_binding_label(&kb1.right)
-        )
-    };
-    let ab_line = format!(
-        "{:<5}/ {:<5} A / B",
-        short_binding_label(&kb1.a),
-        short_binding_label(&kb1.b)
-    );
-    let start_line = format!("{:<11} START", short_binding_label(&kb1.start));
-    let select_line = format!("{:<11} SELECT", short_binding_label(&kb1.select));
-    let turbo_line = format!(
-        "{:<5}/ {:<5} TURBO A/B",
-        short_binding_label(&kb1.turbo_a),
-        short_binding_label(&kb1.turbo_b)
-    );
+        let kb1 = &config.input_bindings.keyboard_p1;
+        let dpad_line = if kb1.up == "W" && kb1.left == "A" && kb1.down == "S" && kb1.right == "D" {
+            "WASD/ARROWS D-PAD".to_string()
+        } else {
+            format!(
+                "{}/{}/{}/{} D-PAD",
+                short_binding_label(&kb1.up),
+                short_binding_label(&kb1.left),
+                short_binding_label(&kb1.down),
+                short_binding_label(&kb1.right)
+            )
+        };
+        let ab_line = format!(
+            "{:<5}/ {:<5} A / B",
+            short_binding_label(&kb1.a),
+            short_binding_label(&kb1.b)
+        );
+        let start_line = format!("{:<11} START", short_binding_label(&kb1.start));
+        let select_line = format!("{:<11} SELECT", short_binding_label(&kb1.select));
+        let turbo_line = format!(
+            "{:<5}/ {:<5} TURBO A/B",
+            short_binding_label(&kb1.turbo_a),
+            short_binding_label(&kb1.turbo_b)
+        );
 
-    let mut y1 = top_y;
-    draw_crt_hud_text(
-        composite_buffer,
-        "=== CONTROLS ===",
-        col1_x,
-        y1,
-        header_col,
-        255,
-    );
-    y1 += 32;
-    for line in [
-        dpad_line.as_str(),
-        ab_line.as_str(),
-        start_line.as_str(),
-        select_line.as_str(),
-        turbo_line.as_str(),
-    ] {
-        draw_crt_hud_text(composite_buffer, line, col1_x, y1, color, 255);
-        y1 += 30;
+        let mut y1 = top_y;
+        draw_crt_hud_text(
+            composite_buffer,
+            "=== KEYBOARD ===",
+            col1_x,
+            y1,
+            header_col,
+            255,
+        );
+        y1 += 32;
+        for line in [
+            dpad_line.as_str(),
+            ab_line.as_str(),
+            start_line.as_str(),
+            select_line.as_str(),
+            turbo_line.as_str(),
+        ] {
+            draw_crt_hud_text(composite_buffer, line, col1_x, y1, color, 255);
+            y1 += 30;
+        }
+
+        y1 += 28;
+        draw_crt_hud_text(
+            composite_buffer,
+            "=== DISPLAY ===",
+            col1_x,
+            y1,
+            header_col,
+            255,
+        );
+        y1 += 32;
+        for line in [
+            "SHIFT+F1    NEXT TV",
+            "ALT+F1      CRT PRESET",
+            "F1 / AV     CRT FILTER",
+            "F10 / F12   PERF / HELP",
+            "F11         FULLSCREEN",
+            "M           MUTE/UNMUTE",
+            "- / =       VOL -5/+5",
+            "SHIFT+ -/=  BRIGHTNESS",
+        ] {
+            draw_crt_hud_text(composite_buffer, line, col1_x, y1, color, 255);
+            y1 += 30;
+        }
+
+        let mut y2 = top_y;
+        draw_crt_hud_text(
+            composite_buffer,
+            "=== EMULATOR ===",
+            col2_x,
+            y2,
+            header_col,
+            255,
+        );
+        y2 += 32;
+        let eject_line = format!("{:<11} MAIN MENU", eject_hotkey_tag());
+        let save_line = format!("R/F5/{}  SAVE STATE", save_hotkey_tag());
+        let load_line = format!("F9/{}   LOAD STATE", load_hotkey_tag());
+        let power_line = format!("{}/PWR TV POWER", tv_power_hotkey_tag());
+        let emu_lines: [&str; 14] = [
+            "ESC         PAUSE MENU",
+            "R-CLICK     PAUSE MENU",
+            &eject_line,
+            &save_line,
+            &load_line,
+            "F1/ALT+F1   FILT/PRESET",
+            "BKSP        VCR REWIND",
+            "TAB         FAST FWD",
+            "F2-F4,F6    SLOT 1-5",
+            "1-5         SELECT SLOT",
+            "F7 (x2)     RESET GAME",
+            "F8          SCREENSHOT",
+            &power_line,
+            "AV/VOL/CH   PANEL BTNS",
+        ];
+        for line in emu_lines {
+            draw_crt_hud_text(composite_buffer, line, col2_x, y2, color, 255);
+            y2 += 30;
+        }
+
+        let footer = "ESC, ENT, F12 OR CLICK TO CLOSE";
+        let fx = SCREEN_X + SCREEN_W.saturating_sub(crt_hud_text_width(footer)) / 2;
+        draw_crt_hud_text(composite_buffer, footer, fx, SCREEN_Y + 592, dim, 255);
     }
-
-    y1 += 28;
-    draw_crt_hud_text(
-        composite_buffer,
-        "=== DISPLAY ===",
-        col1_x,
-        y1,
-        header_col,
-        255,
-    );
-    y1 += 32;
-    for line in [
-        "SHIFT+F1    NEXT TV",
-        "ALT+F1      CRT PRESET",
-        "F1 / AV     CRT FILTER",
-        "F10 / F12   PERF / HELP",
-        "F11         FULLSCREEN",
-        "M           MUTE/UNMUTE",
-        "- / =       VOL -5/+5",
-        "SHIFT+ -/=  BRIGHTNESS",
-    ] {
-        draw_crt_hud_text(composite_buffer, line, col1_x, y1, color, 255);
-        y1 += 30;
-    }
-
-    let mut y2 = top_y;
-    draw_crt_hud_text(
-        composite_buffer,
-        "=== EMULATOR ===",
-        col2_x,
-        y2,
-        header_col,
-        255,
-    );
-    y2 += 32;
-    let eject_line = format!("{}       EJECT ROM", eject_hotkey_tag());
-    let save_line = format!("{}/R1/F5 SAVE STATE", save_hotkey_tag());
-    let load_line = format!("PAUSE/{}   LOAD STATE", load_hotkey_tag());
-    let power_line = format!("{}/PWR TV POWER", tv_power_hotkey_tag());
-    let emu_lines: [&str; 14] = [
-        "ESC/ST+SEL  PAUSE MENU",
-        "R-CLICK     PAUSE MENU",
-        &eject_line,
-        &save_line,
-        &load_line,
-        "F1/ALT+F1   FILT/PRESET",
-        "L2/L+R/BKSP VCR REWIND",
-        "R2 / TAB    FAST FWD",
-        "F2-F4,F6    SLOT 1-5",
-        "1-5         SELECT SLOT",
-        "F7 (x2)     RESET GAME",
-        "F8          SCREENSHOT",
-        &power_line,
-        "AV/VOL/CH   PANEL BTNS",
-    ];
-    for line in emu_lines {
-        draw_crt_hud_text(composite_buffer, line, col2_x, y2, color, 255);
-        y2 += 30;
-    }
-
-    let footer = "ESC, ENT, A/B, F12 OR CLICK TO CLOSE";
-    let fx = SCREEN_X + SCREEN_W.saturating_sub(crt_hud_text_width(footer)) / 2;
-    draw_crt_hud_text(composite_buffer, footer, fx, SCREEN_Y + 592, dim, 255);
 }
 
 fn should_dismiss_help_overlay(
@@ -15167,7 +15489,21 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
         let want_final_capture = opts.screenshot.is_some() && frame_num == opts.frames;
 
         if want_dir_capture || want_final_capture {
-            let prompts = MenuPromptLabels::for_config(&config, InputPromptMode::Gamepad);
+            let capture_mode = match &emulator_state {
+                EmulatorState::Menu(m) if matches!(m.submenu, Some(SubMenu::InputSettings(ref s)) if s.tab < 2) => {
+                    InputPromptMode::Keyboard
+                }
+                EmulatorState::Game
+                    if matches!(
+                        game_ui.submenu,
+                        PauseSubMenu::Settings(PauseSettingsScreen::Input(ref s)) if s.tab < 2
+                    ) =>
+                {
+                    InputPromptMode::Keyboard
+                }
+                _ => InputPromptMode::Gamepad,
+            };
+            let prompts = MenuPromptLabels::for_config(&config, capture_mode);
             let is_menu = match &emulator_state {
                 EmulatorState::Menu(_) => true,
                 EmulatorState::Game => game_ui.paused,
@@ -15394,6 +15730,7 @@ fn tick_input_rebind_timeout(state: &mut InputSettingsState) -> Option<MenuSound
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_input_rebind_capture(
     state: &mut InputSettingsState,
     window: &Window,
@@ -15402,6 +15739,7 @@ fn step_input_rebind_capture(
     explicit_config_path: Option<&Path>,
     save_default_config: bool,
     cancel_capture: bool,
+    gamepad_event_seen: &mut bool,
 ) -> Option<MenuSound> {
     let mut captured = false;
 
@@ -15463,6 +15801,7 @@ fn step_input_rebind_capture(
                 gp.is_connected() && gp.is_pressed(start_btn) && gp.is_pressed(select_btn)
             });
             if start_select_cancel {
+                *gamepad_event_seen = true;
                 while g.next_event().is_some() {}
                 state.waiting_for_input = false;
                 state.capture_timer = 0;
@@ -15471,6 +15810,9 @@ fn step_input_rebind_capture(
                 return Some(MenuSound::Back);
             }
             while let Some(event) = g.next_event() {
+                if is_gilrs_event_activity(&event.event) {
+                    *gamepad_event_seen = true;
+                }
                 if let gilrs::EventType::ButtonPressed(btn, _) = event.event {
                     if btn == Button::Mode {
                         while g.next_event().is_some() {}
@@ -15839,14 +16181,7 @@ fn main() {
     let mut tv_vol_hold_frames: u32 = 0;
     let mut tv_ch_hold_frames: u32 = 0;
     let mut f7_reset_arm_timer: u32 = 0;
-    let mut prompt_mode = if gilrs
-        .as_ref()
-        .is_some_and(|g| g.gamepads().any(|(_, gp)| gp.is_connected()))
-    {
-        InputPromptMode::Gamepad
-    } else {
-        InputPromptMode::Keyboard
-    };
+    let mut prompt_mode = InputPromptMode::Keyboard;
     let mut mouse_scroll_accum: f32 = 0.0;
     let mut mouse_hud_wake_timer: u32 = 0;
     let mut last_mouse_frame_pos: Option<(usize, usize)> = None;
@@ -16360,41 +16695,12 @@ fn main() {
         }
 
         f7_reset_arm_timer = f7_reset_arm_timer.saturating_sub(1);
-        if prompt_mode == InputPromptMode::Gamepad {
-            if any_window_key_down(&window) {
-                prompt_mode = InputPromptMode::Keyboard;
-            }
-        } else if let Some(ref g) = gilrs {
-            let gamepad_active = g
-                .gamepads()
-                .filter(|(_, gp)| gp.is_connected())
-                .any(|(_, gp)| {
-                    [
-                        Button::South,
-                        Button::East,
-                        Button::West,
-                        Button::North,
-                        Button::Start,
-                        Button::Select,
-                        Button::Mode,
-                        Button::LeftTrigger,
-                        Button::RightTrigger,
-                        Button::LeftTrigger2,
-                        Button::RightTrigger2,
-                        Button::DPadUp,
-                        Button::DPadDown,
-                        Button::DPadLeft,
-                        Button::DPadRight,
-                    ]
-                    .iter()
-                    .any(|&b| gp.is_pressed(b))
-                        || gp.value(Axis::LeftStickX).abs() > 0.5
-                        || gp.value(Axis::LeftStickY).abs() > 0.5
-                });
-            if gamepad_active && !any_window_key_down(&window) {
-                prompt_mode = InputPromptMode::Gamepad;
-            }
-        }
+        let mut gamepad_event_seen = false;
+        let kb_active_now = non_modifier_keyboard_active(&window);
+        let gp_active_now = gilrs.as_ref().is_some_and(is_any_connected_gamepad_active);
+        prompt_mode = next_input_prompt_mode(prompt_mode, gp_active_now, kb_active_now);
+        sync_open_input_settings_tab_for_mode(&mut emulator_state, &mut game_ui, prompt_mode);
+        game_ui.active_prompt_mode = prompt_mode;
 
         let mouse_left_down = window.get_mouse_down(MouseButton::Left);
         let mouse_right_down = window.get_mouse_down(MouseButton::Right);
@@ -17153,8 +17459,14 @@ fn main() {
                         menu.input_context(),
                         &mut stick_state_menu,
                         vkb_open,
+                        &mut gamepad_event_seen,
                     )
                 };
+                if gamepad_event_seen {
+                    prompt_mode = next_input_prompt_mode(prompt_mode, true, kb_active_now);
+                    sync_menu_input_settings_for_mode(menu, prompt_mode);
+                    game_ui.active_prompt_mode = prompt_mode;
+                }
                 if tv_standby.active {
                     input = MenuInput::default();
                     action = None;
@@ -17917,6 +18229,7 @@ fn main() {
                                 explicit_config_path_buf.as_deref(),
                                 save_default_config,
                                 input.back,
+                                &mut gamepad_event_seen,
                             ) {
                                 play_menu_sound(
                                     &mut producer,
@@ -17938,6 +18251,7 @@ fn main() {
                                 &mut config,
                                 explicit_config_path_buf.as_deref(),
                                 save_default_config,
+                                prompt_mode,
                             );
                             if state.selected != prev_selected || state.tab != prev_tab {
                                 menu.cursor_timer = 0;
@@ -18499,7 +18813,9 @@ fn main() {
                                             bus.cheats = load_cheats(&current_rom_name);
                                             bus.update_cheats_cache();
                                         }
-                                        osd_type = OsdType::ChannelBoot;
+                                        osd_type = OsdType::ChannelBoot {
+                                            gamepad: prompt_mode == InputPromptMode::Gamepad,
+                                        };
                                         osd_value = 0;
                                         osd_timer = 110;
                                     }
@@ -18573,6 +18889,10 @@ fn main() {
                         );
                         standby_led_dirty = false;
                     }
+                    prompt_mode =
+                        next_input_prompt_mode(prompt_mode, gamepad_event_seen, kb_active_now);
+                    sync_menu_input_settings_for_mode(menu, prompt_mode);
+                    game_ui.active_prompt_mode = prompt_mode;
                     let prompts = MenuPromptLabels::for_config(&config, prompt_mode);
                     let update_ver = if !update_dismissed {
                         updater.get_update().map(|info| info.version)
@@ -19090,7 +19410,7 @@ fn main() {
                                     game_ui.submenu = PauseSubMenu::None;
                                     game_ui.confirm_reset = false;
                                     overlay_message =
-                                        Some("GAME RESET (L2/L+R/BS:UNDO)".to_string());
+                                        Some(reset_undo_toast(prompt_mode).to_string());
                                     overlay_timer = 90;
                                 }
                                 DesktopMenuAction::QuickSaveState => {
@@ -19240,8 +19560,15 @@ fn main() {
                                     input_ctx,
                                     &mut stick_state_menu,
                                     game_ui.pause_vkb.open,
+                                    &mut gamepad_event_seen,
                                 )
                             };
+                            if gamepad_event_seen {
+                                prompt_mode =
+                                    next_input_prompt_mode(prompt_mode, true, kb_active_now);
+                                sync_pause_input_settings_for_mode(&mut game_ui, prompt_mode);
+                                game_ui.active_prompt_mode = prompt_mode;
+                            }
                             let (pad_l1_held, pad_r1_held, _, _) = poll_connected_gamepad_shoulders(
                                 &mut gilrs,
                                 &config.input_bindings.controller_p1,
@@ -19467,7 +19794,16 @@ fn main() {
                                             explicit_config_path_buf.as_deref(),
                                             save_default_config,
                                             mouse_input.back,
+                                            &mut gamepad_event_seen,
                                         );
+                                        if gamepad_event_seen {
+                                            prompt_mode = next_input_prompt_mode(
+                                                prompt_mode,
+                                                true,
+                                                kb_active_now,
+                                            );
+                                            game_ui.active_prompt_mode = prompt_mode;
+                                        }
                                         if !state.waiting_for_input {
                                             if pad_mode_held {
                                                 game_ui.pause_guide_latched = true;
@@ -19492,6 +19828,7 @@ fn main() {
                                         input.select = true;
                                     }
                                 }
+                                sync_pause_input_settings_for_mode(&mut game_ui, prompt_mode);
                                 if !skip_pause_step {
                                     input.merge(&mouse_input);
                                     input.merge(&wheel_input);
@@ -19764,6 +20101,9 @@ fn main() {
                             if game_ui.show_help && !toggled_help_via_menu {
                                 if let Some(ref mut g) = gilrs {
                                     while let Some(ev) = g.next_event() {
+                                        if is_gilrs_event_activity(&ev.event) {
+                                            gamepad_event_seen = true;
+                                        }
                                         if let gilrs::EventType::ButtonPressed(btn, _) = ev.event {
                                             if matches!(
                                                 btn,
@@ -19815,6 +20155,13 @@ fn main() {
                                 &mut game_ui.p2_idle_frames,
                                 netplay.is_connected(),
                             );
+                            gamepad_event_seen |= pad.any_activity;
+                            prompt_mode = next_input_prompt_mode(
+                                prompt_mode,
+                                gamepad_event_seen,
+                                kb_active_now,
+                            );
+                            game_ui.active_prompt_mode = prompt_mode;
                             if help_dismissed_this_frame {
                                 game_ui.start_select_tap_frames = 0;
                                 game_ui.quit_hold_frames = 0;
@@ -20283,7 +20630,7 @@ fn main() {
                                     cpu.reset(bus);
                                     crt_glow_scratch.reset_afterglow();
                                     overlay_message =
-                                        Some("GAME RESET (L2/L+R/BS:UNDO)".to_string());
+                                        Some(reset_undo_toast(prompt_mode).to_string());
                                     overlay_timer = 90;
                                     play_menu_sound(
                                         &mut producer,
@@ -20811,7 +21158,11 @@ fn main() {
 
                         // Help overlay
                         if game_ui.show_help {
-                            render_help_overlay_on_composite(&mut composite_buffer, &config);
+                            render_help_overlay_on_composite(
+                                &mut composite_buffer,
+                                &config,
+                                prompt_mode,
+                            );
                         }
 
                         // Draw eject combo progress overlay (uses previous frame's counter)
@@ -20821,7 +21172,7 @@ fn main() {
                             let bar_h: usize = 10;
                             let bar_x = SCREEN_X + (SCREEN_W - bar_w) / 2;
                             let bar_y = SCREEN_Y + SCREEN_H - 44;
-                            let label = "EJECTING CARTRIDGE";
+                            let label = "RETURNING TO MAIN MENU";
                             let text_w = crt_hud_text_width(label);
                             let text_x = SCREEN_X + SCREEN_W.saturating_sub(text_w) / 2;
                             let text_y = bar_y - 24;
@@ -21129,6 +21480,7 @@ struct InGamePadSignals {
     l2_held: bool,
     r2_held: bool,
     guide_held: bool,
+    any_activity: bool,
 }
 
 const ALL_TRACKED_KEYS: [Key; 106] = [
@@ -21241,8 +21593,154 @@ const ALL_TRACKED_KEYS: [Key; 106] = [
 ];
 
 #[inline]
-fn any_window_key_down(window: &Window) -> bool {
-    ALL_TRACKED_KEYS.iter().any(|&key| window.is_key_down(key))
+fn is_pure_modifier_key(key: Key) -> bool {
+    matches!(
+        key,
+        Key::LeftShift
+            | Key::RightShift
+            | Key::LeftCtrl
+            | Key::RightCtrl
+            | Key::LeftAlt
+            | Key::RightAlt
+            | Key::LeftSuper
+            | Key::RightSuper
+            | Key::CapsLock
+            | Key::NumLock
+            | Key::ScrollLock
+    )
+}
+
+const CHORD_MODIFIER_KEYS: [Key; 6] = [
+    Key::LeftSuper,
+    Key::RightSuper,
+    Key::LeftAlt,
+    Key::RightAlt,
+    Key::LeftCtrl,
+    Key::RightCtrl,
+];
+
+#[cfg(test)]
+fn has_non_modifier_keyboard_input(down_keys: &[Key]) -> bool {
+    if down_keys.iter().any(|k| CHORD_MODIFIER_KEYS.contains(k)) {
+        return false;
+    }
+    down_keys.iter().any(|&k| !is_pure_modifier_key(k))
+}
+
+#[inline]
+fn non_modifier_keyboard_active(window: &Window) -> bool {
+    if CHORD_MODIFIER_KEYS
+        .iter()
+        .copied()
+        .any(|key| window.is_key_down(key))
+    {
+        return false;
+    }
+    ALL_TRACKED_KEYS
+        .iter()
+        .any(|&key| !is_pure_modifier_key(key) && window.is_key_down(key))
+}
+
+fn is_gilrs_event_activity(event: &gilrs::EventType) -> bool {
+    match *event {
+        gilrs::EventType::ButtonPressed(_, _) => true,
+        gilrs::EventType::ButtonChanged(_, val, _) => val > 0.45,
+        gilrs::EventType::AxisChanged(axis, val, _) => match axis {
+            Axis::LeftStickX | Axis::LeftStickY | Axis::RightStickX | Axis::RightStickY => {
+                val.abs() > 0.5
+            }
+            Axis::LeftZ | Axis::RightZ => val > 0.45,
+            Axis::DPadX | Axis::DPadY => val.abs() > 0.5,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_any_connected_gamepad_active(g: &Gilrs) -> bool {
+    g.gamepads()
+        .filter(|(_, gp)| gp.is_connected())
+        .any(|(_, gp)| {
+            [
+                Button::South,
+                Button::East,
+                Button::West,
+                Button::North,
+                Button::Start,
+                Button::Select,
+                Button::Mode,
+                Button::LeftTrigger,
+                Button::RightTrigger,
+                Button::LeftTrigger2,
+                Button::RightTrigger2,
+                Button::LeftThumb,
+                Button::RightThumb,
+                Button::DPadUp,
+                Button::DPadDown,
+                Button::DPadLeft,
+                Button::DPadRight,
+            ]
+            .iter()
+            .any(|&b| gp.is_pressed(b))
+                || gp.value(Axis::LeftStickX).abs() > 0.5
+                || gp.value(Axis::LeftStickY).abs() > 0.5
+                || gp.axis_data(Axis::LeftZ).is_some_and(|d| d.value() > 0.45)
+                || gp.axis_data(Axis::RightZ).is_some_and(|d| d.value() > 0.45)
+        })
+}
+
+fn next_input_prompt_mode(
+    current: InputPromptMode,
+    gamepad_active: bool,
+    keyboard_active: bool,
+) -> InputPromptMode {
+    if gamepad_active {
+        InputPromptMode::Gamepad
+    } else if keyboard_active {
+        InputPromptMode::Keyboard
+    } else {
+        current
+    }
+}
+
+fn sync_input_settings_state_for_mode(state: &mut InputSettingsState, mode: InputPromptMode) {
+    if state.waiting_for_input {
+        return;
+    }
+    match mode {
+        InputPromptMode::Gamepad if state.tab < 2 => {
+            state.tab = if state.tab == 1 { 3 } else { 2 };
+            state.selected = state.selected.min(9);
+        }
+        InputPromptMode::Keyboard if state.tab >= 2 => {
+            state.tab = if state.tab == 3 { 1 } else { 0 };
+            state.selected = state.selected.min(12);
+        }
+        _ => {}
+    }
+}
+
+fn sync_menu_input_settings_for_mode(menu: &mut MenuState, mode: InputPromptMode) {
+    if let Some(SubMenu::InputSettings(ref mut state)) = menu.submenu {
+        sync_input_settings_state_for_mode(state, mode);
+    }
+}
+
+fn sync_pause_input_settings_for_mode(game_ui: &mut GameUiState, mode: InputPromptMode) {
+    if let PauseSubMenu::Settings(PauseSettingsScreen::Input(ref mut state)) = game_ui.submenu {
+        sync_input_settings_state_for_mode(state, mode);
+    }
+}
+
+fn sync_open_input_settings_tab_for_mode(
+    emulator_state: &mut EmulatorState,
+    game_ui: &mut GameUiState,
+    mode: InputPromptMode,
+) {
+    match emulator_state {
+        EmulatorState::Menu(menu) => sync_menu_input_settings_for_mode(menu, mode),
+        EmulatorState::Game => sync_pause_input_settings_for_mode(game_ui, mode),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -21319,22 +21817,29 @@ fn handle_input(
     let mut l2_held = false;
     let mut r2_held = false;
     let mut guide_held = false;
+    let mut any_activity = false;
 
     // Controllers - Poll gamepad events and read state
     if let Some(ref mut g) = gilrs {
         // Process pending events (required by gilrs)
-        while let Some(_event) = g.next_event() {}
+        while let Some(event) = g.next_event() {
+            if is_gilrs_event_activity(&event.event) {
+                any_activity = true;
+            }
+        }
 
         // Get all connected gamepads
         let mut gp_iter = g.gamepads().filter(|(_, gp)| gp.is_connected());
 
         // Player 1 controller
         if let Some((_, gamepad)) = gp_iter.next() {
+            let stick_x = gamepad.value(Axis::LeftStickX);
+            let stick_y = gamepad.value(Axis::LeftStickY);
             let polled = input_bindings.poll_controller(
                 false,
                 |button| gamepad.is_pressed(button),
-                gamepad.value(Axis::LeftStickX),
-                gamepad.value(Axis::LeftStickY),
+                stick_x,
+                stick_y,
                 stick_state_p1,
                 turbo_active,
             );
@@ -21354,19 +21859,58 @@ fn handle_input(
                 &mut l2_held,
                 &mut r2_held,
             );
+            let p1_btn = polled.state.a
+                || polled.state.b
+                || polled.state.start
+                || polled.state.select
+                || polled.state.up
+                || polled.state.down
+                || polled.state.left
+                || polled.state.right;
+            if p1_btn
+                || guide_held
+                || l1_held
+                || r1_held
+                || l2_held
+                || r2_held
+                || stick_x.abs() > 0.5
+                || stick_y.abs() > 0.5
+            {
+                any_activity = true;
+            }
         }
 
         // Player 2 controller
         if let Some((_, gamepad)) = gp_iter.next() {
+            let stick_x = gamepad.value(Axis::LeftStickX);
+            let stick_y = gamepad.value(Axis::LeftStickY);
             let polled = input_bindings.poll_controller(
                 true,
                 |button| gamepad.is_pressed(button),
-                gamepad.value(Axis::LeftStickX),
-                gamepad.value(Axis::LeftStickY),
+                stick_x,
+                stick_y,
                 stick_state_p2,
                 turbo_active,
             );
             input_pair.p2.merge(polled.state);
+            let p2_btn = polled.state.a
+                || polled.state.b
+                || polled.state.start
+                || polled.state.select
+                || polled.state.up
+                || polled.state.down
+                || polled.state.left
+                || polled.state.right;
+            if p2_btn
+                || polled.left_bumper
+                || polled.right_bumper
+                || polled.left_trigger2
+                || polled.right_trigger2
+                || stick_x.abs() > 0.5
+                || stick_y.abs() > 0.5
+            {
+                any_activity = true;
+            }
         }
     }
 
@@ -21381,6 +21925,7 @@ fn handle_input(
         l2_held,
         r2_held,
         guide_held,
+        any_activity,
     }
 }
 
@@ -24010,13 +24555,15 @@ mod tests {
                 conflict_message: Some("CONFLICT DETECTED!".to_string()),
                 conflict_timer: 60,
             };
+            let pad_prompts = MenuPromptLabels::for_config(&empty_cfg, InputPromptMode::Gamepad);
             for tab in 0..4u8 {
                 input_state.tab = tab;
+                let tab_prompts = if tab < 2 { &prompts } else { &pad_prompts };
                 let max_sel = if tab < 2 { 12 } else { 9 };
                 for sel in 0..=max_sel {
                     input_state.selected = sel;
                     input_state.waiting_for_input = sel == 1 && tab % 2 == 1;
-                    render_input_settings(&mut fb, &input_state, true, false, &prompts);
+                    render_input_settings(&mut fb, &input_state, true, false, tab_prompts);
                     assert_fullscreen_frame_intact(&fb, &format!("InputSettings[tab={tab}:{sel}]"));
                 }
             }
@@ -26852,6 +27399,7 @@ mod tests {
                 false,
                 false,
                 true,
+                InputPromptMode::Keyboard,
                 &mut rebind_mi,
             );
             assert!(rebind_mi.back);
@@ -27938,12 +28486,26 @@ mod tests {
                 right: true,
                 ..Default::default()
             };
-            let _ = step_input_settings_nav(&mut st, &right, &mut cfg, None, false);
+            let _ = step_input_settings_nav(
+                &mut st,
+                &right,
+                &mut cfg,
+                None,
+                false,
+                InputPromptMode::Keyboard,
+            );
             assert_eq!(
                 st.bindings.keyboard_p1.p1_layout_preset(),
                 KeyboardLayoutPreset::ArrowsZx
             );
-            let _ = step_input_settings_nav(&mut st, &right, &mut cfg, None, false);
+            let _ = step_input_settings_nav(
+                &mut st,
+                &right,
+                &mut cfg,
+                None,
+                false,
+                InputPromptMode::Keyboard,
+            );
             assert_eq!(
                 st.bindings.keyboard_p1.p1_layout_preset(),
                 KeyboardLayoutPreset::WasdJk
@@ -27955,10 +28517,24 @@ mod tests {
                 page_down: true,
                 ..Default::default()
             };
-            let _ = step_input_settings_nav(&mut st, &pd, &mut cfg, None, false);
+            let _ = step_input_settings_nav(
+                &mut st,
+                &pd,
+                &mut cfg,
+                None,
+                false,
+                InputPromptMode::Keyboard,
+            );
             assert_eq!(st.tab, 1);
             assert_eq!(st.selected, 0);
-            let _ = step_input_settings_nav(&mut st, &right, &mut cfg, None, false);
+            let _ = step_input_settings_nav(
+                &mut st,
+                &right,
+                &mut cfg,
+                None,
+                false,
+                InputPromptMode::Keyboard,
+            );
             assert_eq!(
                 st.bindings.keyboard_p2.p2_layout_preset(),
                 KeyboardP2LayoutPreset::IjklPeriodComma
@@ -27970,7 +28546,14 @@ mod tests {
                 page_up: true,
                 ..Default::default()
             };
-            let _ = step_input_settings_nav(&mut st, &pu, &mut cfg, None, false);
+            let _ = step_input_settings_nav(
+                &mut st,
+                &pu,
+                &mut cfg,
+                None,
+                false,
+                InputPromptMode::Keyboard,
+            );
             assert_eq!(st.tab, 0);
             assert_eq!(st.selected, 0);
 
@@ -27989,6 +28572,381 @@ mod tests {
             ));
             assert!(!st.waiting_for_input);
             assert_eq!(st.capture_timer, 0);
+        }
+
+        #[test]
+        fn first_press_controller_detection_ignores_os_modifiers_and_syncs_input_tabs() {
+            // Pure modifiers and OS screenshot chords (e.g., Cmd+Shift+4) must not flip to Keyboard.
+            assert!(is_pure_modifier_key(Key::LeftSuper));
+            assert!(is_pure_modifier_key(Key::LeftShift));
+            assert!(is_pure_modifier_key(Key::LeftCtrl));
+            assert!(!has_non_modifier_keyboard_input(&[Key::LeftSuper]));
+            assert!(!has_non_modifier_keyboard_input(&[
+                Key::LeftSuper,
+                Key::LeftShift,
+                Key::Key4,
+            ]));
+            assert!(!has_non_modifier_keyboard_input(&[Key::LeftAlt, Key::Tab,]));
+            assert!(!has_non_modifier_keyboard_input(&[
+                Key::LeftCtrl,
+                Key::Key1,
+            ]));
+            assert!(!has_non_modifier_keyboard_input(&[Key::RightCtrl, Key::E,]));
+            assert!(has_non_modifier_keyboard_input(&[Key::W]));
+            assert!(has_non_modifier_keyboard_input(&[Key::LeftShift, Key::F1]));
+
+            // Prompt mode switches only on real activity.
+            assert_eq!(
+                next_input_prompt_mode(InputPromptMode::Keyboard, false, false),
+                InputPromptMode::Keyboard
+            );
+            assert_eq!(
+                next_input_prompt_mode(InputPromptMode::Keyboard, true, false),
+                InputPromptMode::Gamepad
+            );
+            assert_eq!(
+                next_input_prompt_mode(InputPromptMode::Gamepad, false, false),
+                InputPromptMode::Gamepad
+            );
+            assert_eq!(
+                next_input_prompt_mode(InputPromptMode::Gamepad, false, true),
+                InputPromptMode::Keyboard
+            );
+            assert_eq!(
+                next_input_prompt_mode(InputPromptMode::Keyboard, true, true),
+                InputPromptMode::Gamepad
+            );
+
+            // Gilrs event filtering ignores neutral axis/release noise.
+            let dummy_code = Button::South.to_nec().expect("Button::South NEC code");
+            assert!(is_gilrs_event_activity(&gilrs::EventType::ButtonPressed(
+                Button::South,
+                dummy_code,
+            )));
+            assert!(!is_gilrs_event_activity(&gilrs::EventType::ButtonChanged(
+                Button::RightTrigger2,
+                0.10,
+                dummy_code,
+            )));
+            assert!(is_gilrs_event_activity(&gilrs::EventType::ButtonChanged(
+                Button::RightTrigger2,
+                0.80,
+                dummy_code,
+            )));
+            assert!(!is_gilrs_event_activity(&gilrs::EventType::AxisChanged(
+                Axis::LeftStickX,
+                0.20,
+                dummy_code,
+            )));
+            assert!(is_gilrs_event_activity(&gilrs::EventType::AxisChanged(
+                Axis::LeftStickX,
+                -0.85,
+                dummy_code,
+            )));
+            assert!(is_gilrs_event_activity(&gilrs::EventType::AxisChanged(
+                Axis::LeftZ,
+                0.70,
+                dummy_code,
+            )));
+
+            // Open InputSettings syncs P1/P2 across device flip, clamps selected, skips while rebinding.
+            let mut menu = MenuState::new();
+            menu.submenu = Some(SubMenu::InputSettings(InputSettingsState {
+                tab: 1,
+                selected: 12,
+                waiting_for_input: false,
+                capture_timer: 0,
+                bindings: InputBindings::default(),
+                conflict_message: None,
+                conflict_timer: 0,
+            }));
+            let mut emu = EmulatorState::Menu(menu);
+            let mut ui = GameUiState::new();
+            sync_open_input_settings_tab_for_mode(&mut emu, &mut ui, InputPromptMode::Gamepad);
+            if let EmulatorState::Menu(ref m) = emu {
+                if let Some(SubMenu::InputSettings(ref st)) = m.submenu {
+                    assert_eq!(st.tab, 3);
+                    assert_eq!(st.selected, 9);
+                } else {
+                    panic!("expected InputSettings submenu");
+                }
+            }
+
+            // Waiting for input must not swap tabs mid-rebind.
+            if let EmulatorState::Menu(ref mut m) = emu {
+                if let Some(SubMenu::InputSettings(ref mut st)) = m.submenu {
+                    st.waiting_for_input = true;
+                }
+            }
+            sync_open_input_settings_tab_for_mode(&mut emu, &mut ui, InputPromptMode::Keyboard);
+            if let EmulatorState::Menu(ref m) = emu {
+                if let Some(SubMenu::InputSettings(ref st)) = m.submenu {
+                    assert_eq!(st.tab, 3);
+                    let cfg = EmulatorConfig::default();
+                    let kb_prompts = MenuPromptLabels::for_config(&cfg, InputPromptMode::Keyboard);
+                    let gp_prompts = MenuPromptLabels::for_config(&cfg, InputPromptMode::Gamepad);
+                    let mut fb_mismatch = vec![0u32; 256 * 240];
+                    let mut fb_gp = vec![0u32; 256 * 240];
+                    render_input_settings(&mut fb_mismatch, st, true, false, &kb_prompts);
+                    render_input_settings(&mut fb_gp, st, true, false, &gp_prompts);
+                    assert_eq!(fb_mismatch, fb_gp);
+                } else {
+                    panic!("expected InputSettings submenu");
+                }
+            }
+        }
+
+        #[test]
+        fn input_settings_and_pause_views_isolate_controller_vs_keyboard_mappings() {
+            let mut cfg = EmulatorConfig::default();
+            let kb_prompts = MenuPromptLabels::for_config(&cfg, InputPromptMode::Keyboard);
+            let gp_prompts = MenuPromptLabels::for_config(&cfg, InputPromptMode::Gamepad);
+
+            assert_eq!(kb_prompts.mode, InputPromptMode::Keyboard);
+            assert_eq!(gp_prompts.mode, InputPromptMode::Gamepad);
+            assert!(kb_prompts.pause_footer.contains("ESC"));
+            assert!(!kb_prompts.pause_footer.contains("L1"));
+            assert!(gp_prompts.pause_footer.contains("L1/R1"));
+            assert!(!gp_prompts.pause_footer.contains("ESC"));
+            assert!(!gp_prompts.pause_footer.contains("F5"));
+            assert_eq!(
+                reset_undo_toast(InputPromptMode::Gamepad),
+                "GAME RESET (L2/L1+R1:UNDO)"
+            );
+            assert_eq!(
+                reset_undo_toast(InputPromptMode::Keyboard),
+                "GAME RESET (BKSP:UNDO)"
+            );
+            assert_eq!(
+                short_pad_label_with_face("East", ControllerLayoutPreset::DirectAb),
+                "A/EAST"
+            );
+            assert_eq!(
+                short_pad_label_with_face("South", ControllerLayoutPreset::AltBy),
+                "A/SOUTH"
+            );
+
+            // Navigation stays strictly within the 2 tabs of the active device mode.
+            let mut st = InputSettingsState {
+                tab: 2,
+                selected: 5,
+                waiting_for_input: false,
+                capture_timer: 0,
+                bindings: cfg.input_bindings.clone(),
+                conflict_message: None,
+                conflict_timer: 0,
+            };
+            let right = MenuInput {
+                right: true,
+                ..Default::default()
+            };
+            let left = MenuInput {
+                left: true,
+                ..Default::default()
+            };
+            let pd = MenuInput {
+                page_down: true,
+                ..Default::default()
+            };
+            let _ = step_input_settings_nav(
+                &mut st,
+                &right,
+                &mut cfg,
+                None,
+                false,
+                InputPromptMode::Gamepad,
+            );
+            assert_eq!(st.tab, 3);
+            let _ = step_input_settings_nav(
+                &mut st,
+                &pd,
+                &mut cfg,
+                None,
+                false,
+                InputPromptMode::Gamepad,
+            );
+            assert_eq!(st.tab, 2);
+            let _ = step_input_settings_nav(
+                &mut st,
+                &left,
+                &mut cfg,
+                None,
+                false,
+                InputPromptMode::Gamepad,
+            );
+            assert_eq!(st.tab, 2);
+
+            // Mouse row-4 click zones map to only the active device's 2 tabs.
+            let mut mi = MenuInput::default();
+            apply_input_settings_mouse_interaction(
+                &mut st,
+                8,
+                4,
+                false,
+                true,
+                false,
+                InputPromptMode::Gamepad,
+                &mut mi,
+            );
+            assert_eq!(st.tab, 2);
+            apply_input_settings_mouse_interaction(
+                &mut st,
+                22,
+                4,
+                false,
+                true,
+                false,
+                InputPromptMode::Gamepad,
+                &mut mi,
+            );
+            assert_eq!(st.tab, 3);
+            apply_input_settings_mouse_interaction(
+                &mut st,
+                8,
+                4,
+                false,
+                true,
+                false,
+                InputPromptMode::Keyboard,
+                &mut mi,
+            );
+            assert_eq!(st.tab, 0);
+            apply_input_settings_mouse_interaction(
+                &mut st,
+                22,
+                4,
+                false,
+                true,
+                false,
+                InputPromptMode::Keyboard,
+                &mut mi,
+            );
+            assert_eq!(st.tab, 1);
+
+            // Rendered Pause, Pause Controls, InputSettings, and Help overlay differ cleanly by mode.
+            let mut fb_kb = vec![0u32; 256 * 240];
+            let mut fb_gp = vec![0u32; 256 * 240];
+            let game_frame = vec![0x00102030u32; 256 * 240];
+            let netplay = NetplaySession::new();
+            let ach = AchievementEngine::new();
+            let recorder = InputRecording::new([0u8; 32]);
+            let mut ui = GameUiState::new();
+            ui.paused = true;
+            ui.pause_selected = PauseMainItem::EjectCartridge as usize;
+            let proof_dir = std::env::var_os("OXIDENES_UI_PROOF_DIR").map(PathBuf::from);
+            let maybe_dump = |name: &str, fb: &[u32]| {
+                if let Some(ref dir) = proof_dir {
+                    oxidenes::png::write_png_rgb(&dir.join(name), fb, 256, 240)
+                        .expect("write UI proof PNG");
+                }
+            };
+
+            render_pause_ui_to_fb(
+                &mut fb_kb,
+                &game_frame,
+                &mut ui,
+                &cfg,
+                &[],
+                &netplay,
+                None,
+                &ach,
+                &recorder,
+                "7777",
+                "127.0.0.1:7777",
+                "CONTRA",
+                "/tmp/contra.nes",
+                &kb_prompts,
+            );
+            render_pause_ui_to_fb(
+                &mut fb_gp,
+                &game_frame,
+                &mut ui,
+                &cfg,
+                &[],
+                &netplay,
+                None,
+                &ach,
+                &recorder,
+                "7777",
+                "127.0.0.1:7777",
+                "CONTRA",
+                "/tmp/contra.nes",
+                &gp_prompts,
+            );
+            assert_ne!(fb_kb, fb_gp);
+            maybe_dump("pause_main_kb.png", &fb_kb);
+            maybe_dump("pause_main_gp.png", &fb_gp);
+
+            ui.submenu = PauseSubMenu::Controls;
+            render_pause_ui_to_fb(
+                &mut fb_kb,
+                &game_frame,
+                &mut ui,
+                &cfg,
+                &[],
+                &netplay,
+                None,
+                &ach,
+                &recorder,
+                "7777",
+                "127.0.0.1:7777",
+                "CONTRA",
+                "/tmp/contra.nes",
+                &kb_prompts,
+            );
+            render_pause_ui_to_fb(
+                &mut fb_gp,
+                &game_frame,
+                &mut ui,
+                &cfg,
+                &[],
+                &netplay,
+                None,
+                &ach,
+                &recorder,
+                "7777",
+                "127.0.0.1:7777",
+                "CONTRA",
+                "/tmp/contra.nes",
+                &gp_prompts,
+            );
+            assert_ne!(fb_kb, fb_gp);
+            maybe_dump("pause_controls_kb.png", &fb_kb);
+            maybe_dump("pause_controls_gp.png", &fb_gp);
+
+            let mut comp_kb = vec![0u32; WINDOW_WIDTH * WINDOW_HEIGHT];
+            let mut comp_gp = vec![0u32; WINDOW_WIDTH * WINDOW_HEIGHT];
+            render_help_overlay_on_composite(&mut comp_kb, &cfg, InputPromptMode::Keyboard);
+            render_help_overlay_on_composite(&mut comp_gp, &cfg, InputPromptMode::Gamepad);
+            assert_ne!(comp_kb, comp_gp);
+
+            st.tab = 0;
+            st.selected = 0;
+            render_input_settings(&mut fb_kb, &st, true, false, &kb_prompts);
+            st.tab = 2;
+            st.selected = 0;
+            render_input_settings(&mut fb_gp, &st, true, false, &gp_prompts);
+            assert_ne!(fb_kb, fb_gp);
+
+            let mut osd_kb = vec![0u32; WINDOW_WIDTH * WINDOW_HEIGHT];
+            let mut osd_gp = vec![0u32; WINDOW_WIDTH * WINDOW_HEIGHT];
+            let mut t1 = 110;
+            let mut t2 = 110;
+            render_90s_tv_osd(
+                &mut osd_kb,
+                OsdType::ChannelBoot { gamepad: false },
+                0,
+                &mut t1,
+            );
+            render_90s_tv_osd(
+                &mut osd_gp,
+                OsdType::ChannelBoot { gamepad: true },
+                0,
+                &mut t2,
+            );
+            assert_ne!(osd_kb, osd_gp);
+            maybe_dump("input_settings_kb.png", &fb_kb);
+            maybe_dump("input_settings_gp.png", &fb_gp);
         }
     }
 }
