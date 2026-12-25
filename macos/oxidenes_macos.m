@@ -2,7 +2,6 @@
 
 #import <Cocoa/Cocoa.h>
 #import <CoreServices/CoreServices.h>
-#import <GameController/GameController.h>
 #import <MetalKit/MetalKit.h>
 #import <QuartzCore/QuartzCore.h>
 #include <limits.h>
@@ -57,9 +56,6 @@ static bool g_initialized = false;
 static id g_activity_token = nil;
 static id g_menu_target = nil;
 static int g_pending_native_events = 0;
-static NSMutableArray<GCController *> *g_gc_controllers = nil;
-static int g_has_gc_controllers = 0;
-static int g_app_is_active = 0;
 
 static void push_menu_action(int action) {
     if (action <= 0) {
@@ -172,53 +168,10 @@ static void attach_drop_methods_to_class(Class cls) {
     );
 }
 
-static void disable_button_system_gesture(GCControllerButtonInput *btn) {
-    if (!btn) {
-        return;
-    }
-    if (@available(macOS 11.0, *)) {
-        if ([btn respondsToSelector:@selector(setPreferredSystemGestureState:)]) {
-            [btn setPreferredSystemGestureState:GCSystemGestureStateDisabled];
-        }
-    }
-}
-
-static void configure_gc_controller_system_gestures(GCController *controller) {
-    if (!controller) {
-        return;
-    }
-    if (@available(macOS 11.0, *)) {
-        GCPhysicalInputProfile *profile = [controller physicalInputProfile];
-        if (profile) {
-            NSDictionary<NSString *, GCControllerButtonInput *> *buttons = [profile buttons];
-            for (GCControllerButtonInput *btn in [buttons allValues]) {
-                disable_button_system_gesture(btn);
-            }
-        }
-    }
-    GCExtendedGamepad *ext = [controller extendedGamepad];
-    if (ext) {
-        disable_button_system_gesture([ext buttonMenu]);
-        if ([ext respondsToSelector:@selector(buttonOptions)]) {
-            disable_button_system_gesture([ext buttonOptions]);
-        }
-        if (@available(macOS 11.0, *)) {
-            if ([ext respondsToSelector:@selector(buttonHome)]) {
-                disable_button_system_gesture([ext buttonHome]);
-            }
-        }
-    }
-}
-
-static void refresh_gc_controllers_on_main(void);
-
 @interface OxideNESMenuTarget : NSObject
 - (void)handleMenuAction:(NSMenuItem *)sender;
 - (void)handleOpenDocumentEvent:(NSAppleEventDescriptor *)event
                  withReplyEvent:(NSAppleEventDescriptor *)replyEvent;
-- (void)refreshControllersOnMain;
-- (void)handleControllerNotification:(NSNotification *)note;
-- (void)handleAppDidBecomeActive:(NSNotification *)note;
 - (void)handleAppDidResignActive:(NSNotification *)note;
 @end
 
@@ -268,54 +221,11 @@ static void refresh_gc_controllers_on_main(void);
     }
 }
 
-- (void)refreshControllersOnMain {
-    refresh_gc_controllers_on_main();
-}
-
-- (void)handleControllerNotification:(NSNotification *)note {
-    (void)note;
-    refresh_gc_controllers_on_main();
-}
-
-- (void)handleAppDidBecomeActive:(NSNotification *)note {
-    (void)note;
-    __atomic_store_n(&g_app_is_active, 1, __ATOMIC_RELEASE);
-    refresh_gc_controllers_on_main();
-}
-
 - (void)handleAppDidResignActive:(NSNotification *)note {
     (void)note;
-    __atomic_store_n(&g_app_is_active, 0, __ATOMIC_RELEASE);
     push_menu_action(OXIDE_ACTION_APP_DEACTIVATED);
 }
 @end
-
-static void refresh_gc_controllers_on_main(void) {
-    if (![NSThread isMainThread]) {
-        if (g_menu_target) {
-            [g_menu_target performSelectorOnMainThread:@selector(refreshControllersOnMain)
-                                            withObject:nil
-                                         waitUntilDone:NO];
-        }
-        return;
-    }
-    @autoreleasepool {
-        if (!g_gc_controllers) {
-            g_gc_controllers = [[NSMutableArray alloc] init];
-        }
-        [g_gc_controllers removeAllObjects];
-        NSArray<GCController *> *connected = [GCController controllers];
-        for (GCController *controller in connected) {
-            configure_gc_controller_system_gestures(controller);
-            [g_gc_controllers addObject:controller];
-        }
-        __atomic_store_n(
-            &g_has_gc_controllers,
-            ([g_gc_controllers count] > 0) ? 1 : 0,
-            __ATOMIC_RELEASE
-        );
-    }
-}
 
 static NSMenuItem *make_action_item(
     NSString *title,
@@ -397,27 +307,9 @@ void oxidenes_macos_init_after_window(const char *version_utf8) {
               forEventClass:kCoreEventClass
                  andEventID:kAEOpenDocuments];
 
-        // Observe controller changes and app focus transitions without replacing NSApp delegate.
-        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
-        [nc addObserver:g_menu_target
-               selector:@selector(handleControllerNotification:)
-                   name:GCControllerDidConnectNotification
-                 object:nil];
-        [nc addObserver:g_menu_target
-               selector:@selector(handleControllerNotification:)
-                   name:GCControllerDidDisconnectNotification
-                 object:nil];
-        if (@available(macOS 11.0, *)) {
-            [nc addObserver:g_menu_target
-                   selector:@selector(handleControllerNotification:)
-                       name:GCControllerDidBecomeCurrentNotification
-                     object:nil];
-        }
-        [nc addObserver:g_menu_target
-               selector:@selector(handleAppDidBecomeActive:)
-                   name:NSApplicationDidBecomeActiveNotification
-                 object:nil];
-        [nc addObserver:g_menu_target
+        // Observe app deactivation for single-player auto-pause without replacing NSApp delegate.
+        [[NSNotificationCenter defaultCenter]
+            addObserver:g_menu_target
                selector:@selector(handleAppDidResignActive:)
                    name:NSApplicationDidResignActiveNotification
                  object:nil];
@@ -560,8 +452,6 @@ void oxidenes_macos_init_after_window(const char *version_utf8) {
 
         [app setMainMenu:mainMenu];
         [app activateIgnoringOtherApps:YES];
-        __atomic_store_n(&g_app_is_active, [app isActive] ? 1 : 0, __ATOMIC_RELEASE);
-        refresh_gc_controllers_on_main();
     }
 }
 
@@ -590,35 +480,6 @@ void oxidenes_macos_attach_window_drop(void *ns_window_ptr) {
 
 bool oxidenes_macos_has_pending_events(void) {
     return __atomic_load_n(&g_pending_native_events, __ATOMIC_ACQUIRE) > 0;
-}
-
-bool oxidenes_macos_is_controller_home_down(void) {
-    if (__atomic_load_n(&g_app_is_active, __ATOMIC_ACQUIRE) == 0) {
-        return false;
-    }
-    if (__atomic_load_n(&g_has_gc_controllers, __ATOMIC_ACQUIRE) == 0) {
-        return false;
-    }
-    if (![NSThread isMainThread]) {
-        return false;
-    }
-    @autoreleasepool {
-        if (@available(macOS 11.0, *)) {
-            for (GCController *controller in g_gc_controllers) {
-                GCExtendedGamepad *ext = [controller extendedGamepad];
-                if (!ext) {
-                    continue;
-                }
-                if ([ext respondsToSelector:@selector(buttonHome)]) {
-                    GCControllerButtonInput *home = [ext buttonHome];
-                    if (home && [home isPressed]) {
-                        return true;
-                    }
-                }
-            }
-        }
-        return false;
-    }
 }
 
 int oxidenes_macos_pop_menu_action(void) {

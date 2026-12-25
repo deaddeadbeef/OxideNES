@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.3.78] - 2026-12-25
+
+### Fixed
+- **macOS Game Mode & `GameController.framework` Performance Regression**: Opted `OxideNES.app` out of macOS `gamepolicyd` Game Mode (`LSApplicationCategoryType = public.app-category.entertainment`, `LSSupportsGameMode = false`, `GCSupportsGameMode = false`, removing `GCSupportsControllerUserInteraction` and `GCSupportedGameControllers`) to prevent windowed CPU spikes, CoreAudio IO overloads, and Apple Silicon GPU clock pinning, and removed `GameController.framework` linkage, `GCController` observers, and per-frame `oxidenes_macos_is_controller_home_down()` polling from `macos/oxidenes_macos.m` and `src/macos_app.rs` while preserving `NSApplicationDidResignActiveNotification` focus-loss auto-pause (`AppDeactivated`) and conflict-free `R3` / `Start+Select` Pause.
+
+### Changed
+- **Lazy Steady-State Input Prompt Mode Polling**: Short-circuited pre-frame `prompt_mode` scans in `src/main.rs` so `non_modifier_keyboard_active` is skipped while in `Keyboard` mode and `is_any_connected_gamepad_active` is skipped while in `Gamepad` mode unless a non-modifier key is down, preserving identical behavior with zero visual change.
+
 ## [0.3.77] - 2026-12-25
 
 ### Fixed

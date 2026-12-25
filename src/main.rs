@@ -37,9 +37,9 @@ use oxidenes::input_mapping::{
 };
 use oxidenes::joypad::JoypadButton;
 use oxidenes::macos_app::{
-    attach_window_file_drop, configure_window_presenter, init_platform_app,
-    is_controller_home_down, open_external_url, poll_platform_events_into, present_platform_frame,
-    primary_screen_size, reveal_local_folder, DesktopMenuAction,
+    attach_window_file_drop, configure_window_presenter, init_platform_app, open_external_url,
+    poll_platform_events_into, present_platform_frame, primary_screen_size, reveal_local_folder,
+    DesktopMenuAction,
 };
 use oxidenes::metaos::{
     discover_folder_bookmarks, discover_save_slots, filter_shelf_entries,
@@ -15739,7 +15739,6 @@ fn step_input_rebind_capture(
     explicit_config_path: Option<&Path>,
     save_default_config: bool,
     cancel_capture: bool,
-    native_home_pressed: bool,
     gamepad_event_seen: &mut bool,
 ) -> Option<MenuSound> {
     let mut captured = false;
@@ -15792,17 +15791,6 @@ fn step_input_rebind_capture(
             }
         }
     } else {
-        if native_home_pressed {
-            *gamepad_event_seen = true;
-            if let Some(ref mut g) = gilrs {
-                while g.next_event().is_some() {}
-            }
-            state.waiting_for_input = false;
-            state.capture_timer = 0;
-            state.conflict_message = Some("REBIND CANCELED".to_string());
-            state.conflict_timer = 60;
-            return Some(MenuSound::Back);
-        }
         let bind_idx = state.selected.saturating_sub(1).min(5);
         if let Some(ref mut g) = gilrs {
             let start_btn = gilrs_button_from_binding_name(&state.bindings.controller_p1.start)
@@ -16194,7 +16182,6 @@ fn main() {
     let mut tv_ch_hold_frames: u32 = 0;
     let mut f7_reset_arm_timer: u32 = 0;
     let mut prompt_mode = InputPromptMode::Keyboard;
-    let mut prev_native_home_down = false;
     let mut mouse_scroll_accum: f32 = 0.0;
     let mut mouse_hud_wake_timer: u32 = 0;
     let mut last_mouse_frame_pos: Option<(usize, usize)> = None;
@@ -16709,12 +16696,18 @@ fn main() {
 
         f7_reset_arm_timer = f7_reset_arm_timer.saturating_sub(1);
         let mut gamepad_event_seen = false;
-        let kb_active_now = non_modifier_keyboard_active(&window);
-        let native_home_down = is_controller_home_down();
-        let native_home_pressed = native_home_down && !prev_native_home_down;
-        prev_native_home_down = native_home_down;
-        let gp_active_now =
-            native_home_down || gilrs.as_ref().is_some_and(is_any_connected_gamepad_active);
+        let prev_prompt_mode = prompt_mode;
+        let (gp_active_now, kb_active_now) = match prompt_mode {
+            InputPromptMode::Keyboard => (
+                gilrs.as_ref().is_some_and(is_any_connected_gamepad_active),
+                false,
+            ),
+            InputPromptMode::Gamepad => {
+                let kb = non_modifier_keyboard_active(&window);
+                let gp = kb && gilrs.as_ref().is_some_and(is_any_connected_gamepad_active);
+                (gp, kb)
+            }
+        };
         prompt_mode = next_input_prompt_mode(prompt_mode, gp_active_now, kb_active_now);
         sync_open_input_settings_tab_for_mode(&mut emulator_state, &mut game_ui, prompt_mode);
         game_ui.active_prompt_mode = prompt_mode;
@@ -18247,7 +18240,6 @@ fn main() {
                                 explicit_config_path_buf.as_deref(),
                                 save_default_config,
                                 input.back,
-                                native_home_pressed,
                                 &mut gamepad_event_seen,
                             ) {
                                 play_menu_sound(
@@ -18908,8 +18900,14 @@ fn main() {
                         );
                         standby_led_dirty = false;
                     }
-                    prompt_mode =
-                        next_input_prompt_mode(prompt_mode, gamepad_event_seen, kb_active_now);
+                    prompt_mode = resolve_followup_prompt_mode_with(
+                        prompt_mode,
+                        prev_prompt_mode,
+                        gp_active_now,
+                        kb_active_now,
+                        gamepad_event_seen,
+                        || non_modifier_keyboard_active(&window),
+                    );
                     sync_menu_input_settings_for_mode(menu, prompt_mode);
                     game_ui.active_prompt_mode = prompt_mode;
                     let prompts = MenuPromptLabels::for_config(&config, prompt_mode);
@@ -19643,14 +19641,13 @@ fn main() {
                                             gp.is_pressed(Button::Mode),
                                             gp.is_pressed(Button::RightThumb),
                                             compiled_bindings.controller_p1.unbound_r3,
-                                            native_home_down,
                                         );
                                         (pause_btn, st, sel)
                                     } else {
-                                        (native_home_down, false, false)
+                                        (false, false, false)
                                     }
                                 } else {
-                                    (native_home_down, false, false)
+                                    (false, false, false)
                                 };
                             game_ui.prev_pad_l_held = pad_l1_held;
                             game_ui.prev_pad_r_held = pad_r1_held;
@@ -19852,7 +19849,6 @@ fn main() {
                                             explicit_config_path_buf.as_deref(),
                                             save_default_config,
                                             mouse_input.back,
-                                            native_home_pressed,
                                             &mut gamepad_event_seen,
                                         );
                                         if gamepad_event_seen {
@@ -20158,10 +20154,6 @@ fn main() {
                             let mut help_dismissed_this_frame = false;
                             let mut gamepad_help_dismiss = false;
                             if game_ui.show_help && !toggled_help_via_menu {
-                                if native_home_pressed {
-                                    gamepad_event_seen = true;
-                                    gamepad_help_dismiss = true;
-                                }
                                 if let Some(ref mut g) = gilrs {
                                     while let Some(ev) = g.next_event() {
                                         if is_gilrs_event_activity(&ev.event) {
@@ -20221,10 +20213,13 @@ fn main() {
                                 netplay.is_connected(),
                             );
                             gamepad_event_seen |= pad.any_activity;
-                            prompt_mode = next_input_prompt_mode(
+                            prompt_mode = resolve_followup_prompt_mode_with(
                                 prompt_mode,
-                                gamepad_event_seen,
+                                prev_prompt_mode,
+                                gp_active_now,
                                 kb_active_now,
+                                gamepad_event_seen,
+                                || non_modifier_keyboard_active(&window),
                             );
                             game_ui.active_prompt_mode = prompt_mode;
                             if help_dismissed_this_frame {
@@ -21727,9 +21722,8 @@ fn controller_pause_button_held(
     mode_pressed: bool,
     right_thumb_pressed: bool,
     unbound_r3: bool,
-    native_home_down: bool,
 ) -> bool {
-    native_home_down || mode_pressed || (unbound_r3 && right_thumb_pressed)
+    mode_pressed || (unbound_r3 && right_thumb_pressed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -21803,6 +21797,23 @@ fn next_input_prompt_mode(
     } else {
         current
     }
+}
+
+#[inline]
+fn resolve_followup_prompt_mode_with<F: FnOnce() -> bool>(
+    current: InputPromptMode,
+    prev_mode: InputPromptMode,
+    gp_active_now: bool,
+    cached_kb_active: bool,
+    gamepad_event_seen: bool,
+    check_kb_active: F,
+) -> InputPromptMode {
+    let kb = if !gamepad_event_seen && prev_mode == InputPromptMode::Keyboard && gp_active_now {
+        check_kb_active()
+    } else {
+        cached_kb_active
+    };
+    next_input_prompt_mode(current, gamepad_event_seen, kb)
 }
 
 fn sync_input_settings_state_for_mode(state: &mut InputSettingsState, mode: InputPromptMode) {
@@ -21914,13 +21925,12 @@ fn handle_input(
         p2_keyboard_active,
         netplay_connected,
     );
-    let native_home_down = is_controller_home_down();
     let mut l1_held = false;
     let mut r1_held = false;
     let mut l2_held = false;
     let mut r2_held = false;
-    let mut guide_held = native_home_down;
-    let mut any_activity = native_home_down;
+    let mut guide_held = false;
+    let mut any_activity = false;
 
     // Controllers - Poll gamepad events and read state
     if let Some(ref mut g) = gilrs {
@@ -21950,7 +21960,6 @@ fn handle_input(
                 gamepad.is_pressed(Button::Mode),
                 gamepad.is_pressed(Button::RightThumb),
                 input_bindings.controller_p1.unbound_r3,
-                native_home_down,
             );
             input_pair.p1.merge(polled.state);
             l1_held |= polled.left_bumper;
@@ -29058,12 +29067,43 @@ mod tests {
         }
 
         #[test]
-        fn controller_pause_button_held_handles_mode_native_home_and_unbound_r3() {
-            assert!(!controller_pause_button_held(false, false, true, false));
-            assert!(controller_pause_button_held(true, false, false, false));
-            assert!(controller_pause_button_held(false, false, false, true));
-            assert!(controller_pause_button_held(false, true, true, false));
-            assert!(!controller_pause_button_held(false, true, false, false));
+        fn controller_pause_button_held_handles_mode_and_unbound_r3() {
+            assert!(!controller_pause_button_held(false, false, true));
+            assert!(controller_pause_button_held(true, false, false));
+            assert!(controller_pause_button_held(false, true, true));
+            assert!(!controller_pause_button_held(false, true, false));
+        }
+
+        #[test]
+        fn lazy_prompt_mode_polling_matches_full_evaluation() {
+            for prev_mode in [InputPromptMode::Keyboard, InputPromptMode::Gamepad] {
+                for gp in [false, true] {
+                    for kb in [false, true] {
+                        let eager_1 = next_input_prompt_mode(prev_mode, gp, kb);
+                        let (lazy_gp, lazy_kb) = match prev_mode {
+                            InputPromptMode::Keyboard => (gp, false),
+                            InputPromptMode::Gamepad => (kb && gp, kb),
+                        };
+                        let lazy_1 = next_input_prompt_mode(prev_mode, lazy_gp, lazy_kb);
+                        assert_eq!(lazy_1, eager_1, "step1 prev={prev_mode:?} gp={gp} kb={kb}");
+                        for ev in [false, true] {
+                            let eager_2 = next_input_prompt_mode(eager_1, ev, kb);
+                            let lazy_2 = resolve_followup_prompt_mode_with(
+                                lazy_1,
+                                prev_mode,
+                                lazy_gp,
+                                lazy_kb,
+                                ev,
+                                || kb,
+                            );
+                            assert_eq!(
+                                lazy_2, eager_2,
+                                "step2 prev={prev_mode:?} gp={gp} kb={kb} ev={ev}"
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         #[test]
