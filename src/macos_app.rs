@@ -25,6 +25,7 @@ pub enum DesktopMenuAction {
     QuickLoadLastState = 16,
     PlayOxide3d = 17,
     ToggleTvPower = 18,
+    AppDeactivated = 19,
 }
 
 impl DesktopMenuAction {
@@ -48,6 +49,7 @@ impl DesktopMenuAction {
             16 => Some(Self::QuickLoadLastState),
             17 => Some(Self::PlayOxide3d),
             18 => Some(Self::ToggleTvPower),
+            19 => Some(Self::AppDeactivated),
             _ => None,
         }
     }
@@ -107,6 +109,7 @@ mod imp {
         fn oxidenes_macos_configure_window_presenter(ns_window_ptr: *mut c_void);
         fn oxidenes_macos_present_window_frame(ns_window_ptr: *mut c_void);
         fn oxidenes_macos_set_background_thread_qos();
+        fn oxidenes_macos_is_controller_home_down() -> bool;
     }
 
     pub fn init_platform_app(version: &str) {
@@ -136,6 +139,11 @@ mod imp {
 
     pub fn set_background_worker_qos() {
         unsafe { oxidenes_macos_set_background_thread_qos() };
+    }
+
+    #[inline]
+    pub fn is_controller_home_down() -> bool {
+        unsafe { oxidenes_macos_is_controller_home_down() }
     }
 
     pub fn drain_native_events(out: &mut Vec<DesktopMenuAction>) {
@@ -354,6 +362,11 @@ mod imp {
 
     pub fn set_background_worker_qos() {}
 
+    #[inline]
+    pub fn is_controller_home_down() -> bool {
+        false
+    }
+
     pub fn drain_native_events(_out: &mut Vec<DesktopMenuAction>) {}
 
     pub fn primary_screen_size() -> Option<(usize, usize)> {
@@ -396,6 +409,11 @@ mod imp {
     pub fn present_platform_frame(_window_handle: *mut c_void) {}
 
     pub fn set_background_worker_qos() {}
+
+    #[inline]
+    pub fn is_controller_home_down() -> bool {
+        false
+    }
 
     pub fn drain_native_events(_out: &mut Vec<DesktopMenuAction>) {}
 
@@ -442,6 +460,11 @@ pub fn present_platform_frame(window_handle: *mut c_void) {
 
 pub fn set_background_worker_qos() {
     imp::set_background_worker_qos();
+}
+
+#[inline]
+pub fn is_controller_home_down() -> bool {
+    imp::is_controller_home_down()
 }
 
 pub fn poll_platform_events_into(actions: &mut Vec<DesktopMenuAction>) {
@@ -532,7 +555,12 @@ mod tests {
             DesktopMenuAction::from_tag(18),
             Some(DesktopMenuAction::ToggleTvPower)
         );
+        assert_eq!(
+            DesktopMenuAction::from_tag(19),
+            Some(DesktopMenuAction::AppDeactivated)
+        );
         assert_eq!(DesktopMenuAction::from_tag(999), None);
+        assert!(!is_controller_home_down());
 
         enqueue_desktop_action(DesktopMenuAction::PlayOxideRunner);
         enqueue_desktop_action(DesktopMenuAction::PlayOxide3d);
