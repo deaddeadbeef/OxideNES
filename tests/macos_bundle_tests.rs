@@ -73,7 +73,9 @@ fn build_macos_bundle_script_assembles_verifies_and_executes_app_bundle() {
     assert!(icns_path.is_file());
     assert!(zip_path.is_file());
 
-    let plist_text = fs::read_to_string(&plist_path).unwrap();
+    let plist_text = fs::read_to_string(&plist_path)
+        .unwrap()
+        .replace("\r\n", "\n");
     assert!(plist_text.contains("io.github.deaddeadbeef.oxidenes"));
     assert!(plist_text.contains(env!("CARGO_PKG_VERSION")));
     assert!(!plist_text.contains("@VERSION@"));
