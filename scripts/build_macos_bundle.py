@@ -535,14 +535,11 @@ def verify_bundle(app_dir: Path, zip_path: Path, expected_version: str, source_b
     assert plist.get("CFBundleIconFile") == "OxideNES"
     assert plist.get("CFBundleShortVersionString") == expected_version
     assert plist.get("NSHighResolutionCapable") is True
-    assert plist.get("LSApplicationCategoryType") == "public.app-category.games"
-    assert plist.get("LSSupportsGameMode") is True
-    assert plist.get("GCSupportsControllerUserInteraction") is True
-    gc_profiles = plist.get("GCSupportedGameControllers") or []
-    assert any(
-        isinstance(entry, dict) and entry.get("ProfileName") == "ExtendedGamepad"
-        for entry in gc_profiles
-    ), f"Expected ExtendedGamepad in GCSupportedGameControllers, got {gc_profiles!r}"
+    assert plist.get("LSApplicationCategoryType") == "public.app-category.entertainment"
+    assert plist.get("LSSupportsGameMode") is False
+    assert plist.get("GCSupportsGameMode") is False
+    assert "GCSupportsControllerUserInteraction" not in plist
+    assert "GCSupportedGameControllers" not in plist
     doc_types = plist.get("CFBundleDocumentTypes") or []
     exts = {ext.lower() for dt in doc_types for ext in dt.get("CFBundleTypeExtensions", [])}
     assert "nes" in exts, f"Expected .nes in CFBundleDocumentTypes, got {doc_types!r}"

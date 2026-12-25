@@ -79,10 +79,11 @@ fn build_macos_bundle_script_assembles_verifies_and_executes_app_bundle() {
     assert!(!plist_text.contains("@VERSION@"));
     assert!(plist_text.contains("<string>nes</string>"));
     assert!(plist_text.contains("<string>zip</string>"));
-    assert!(plist_text.contains("LSSupportsGameMode"));
-    assert!(plist_text.contains("GCSupportsControllerUserInteraction"));
-    assert!(plist_text.contains("GCSupportedGameControllers"));
-    assert!(plist_text.contains("ExtendedGamepad"));
+    assert!(plist_text.contains("public.app-category.entertainment"));
+    assert!(plist_text.contains("<key>LSSupportsGameMode</key>\n    <false/>"));
+    assert!(plist_text.contains("<key>GCSupportsGameMode</key>\n    <false/>"));
+    assert!(!plist_text.contains("GCSupportsControllerUserInteraction"));
+    assert!(!plist_text.contains("GCSupportedGameControllers"));
     assert_eq!(fs::read(&pkginfo_path).unwrap(), b"APPL????");
 
     let icns = fs::read(&icns_path).unwrap();
@@ -177,7 +178,7 @@ fn macos_bundle_defines_quick_save_load_actions_and_shortcuts() {
 }
 
 #[test]
-fn macos_bundle_suppresses_controller_system_gestures_and_tracks_deactivation() {
+fn macos_bundle_opts_out_of_gamemode_and_tracks_deactivation_without_gamecontroller() {
     assert_eq!(
         DesktopMenuAction::from_tag(19),
         Some(DesktopMenuAction::AppDeactivated)
@@ -188,8 +189,7 @@ fn macos_bundle_suppresses_controller_system_gestures_and_tracks_deactivation() 
         "/macos/oxidenes_macos.m"
     ))
     .expect("read oxidenes_macos.m");
-    assert!(objc.contains("GCSystemGestureStateDisabled"));
     assert!(objc.contains("OXIDE_ACTION_APP_DEACTIVATED"));
     assert!(objc.contains("NSApplicationDidResignActiveNotification"));
-    assert!(objc.contains("oxidenes_macos_is_controller_home_down"));
+    assert!(!objc.contains("GameController/GameController.h"));
 }
