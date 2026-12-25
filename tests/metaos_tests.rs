@@ -1750,7 +1750,7 @@ fn headless_home_launches_oxide_3d_directly_and_lr_saves_loads_anytime() {
         ])
         .arg(&lr_report_path)
         .output()
-        .expect("run R save + Pause + L load anytime test");
+        .expect("run R save + Pause + L load test");
     assert!(
         out_lr.status.success(),
         "R save + L load while paused failed: {}",
@@ -1768,8 +1768,42 @@ fn headless_home_launches_oxide_3d_directly_and_lr_saves_loads_anytime() {
         "expected 0x0010 restored to early saved count (~5..8) instead of ~32, got {counter_val}"
     );
 
-    // 3. Verify `tap:menu:l` also works directly as QuickLoad in gameplay (when L is unbound)
-    //    AND preserves backwards-compatible ROM linking inside SubMenu::FileBrowser!
+    // 3. Verify unpaused `tap:menu:pad_l` and `tap:menu:l` are inert during live gameplay
+    //    (pause-only load state), while SubMenu::FileBrowser still links ROMs with `l`.
+    let pad_l_unpaused_report = root.join("pad_l_unpaused_report.json");
+    let out_pad_l_unpaused = Command::new(oxidenes_binary())
+        .env("OXIDENES_SAVES_DIR", &saves_dir)
+        .env("OXIDENES_LIBRARY_DIR", &vault)
+        .env("OXIDENES_DISCOVERY_ROOTS", &empty_roots)
+        .arg("--headless")
+        .arg(&counter_path)
+        .arg("--config")
+        .arg(&cfg_path)
+        .args([
+            "--frames",
+            "28",
+            "--input-script",
+            "wait:24; tap:menu:pad_l; wait:2",
+            "--watch-ram",
+            "0x0010",
+            "--report-json",
+        ])
+        .arg(&pad_l_unpaused_report)
+        .output()
+        .expect("run unpaused menu:pad_l safety test");
+    assert!(out_pad_l_unpaused.status.success());
+    let rep_pad_l_unpaused: HeadlessRunReport =
+        serde_json::from_str(&fs::read_to_string(&pad_l_unpaused_report).unwrap()).unwrap();
+    assert_eq!(rep_pad_l_unpaused.final_ui_state, "game");
+    let pad_l_unpaused_val = *rep_pad_l_unpaused
+        .watched_memory
+        .get("0x0010")
+        .expect("watched 0x0010");
+    assert!(
+        pad_l_unpaused_val >= 20,
+        "expected unpaused menu:pad_l to stay inert and keep counter advancing, got {pad_l_unpaused_val}"
+    );
+
     let menu_l_game_report = root.join("menu_l_game_report.json");
     let out_menu_l_game = Command::new(oxidenes_binary())
         .env("OXIDENES_SAVES_DIR", &saves_dir)
@@ -1790,17 +1824,18 @@ fn headless_home_launches_oxide_3d_directly_and_lr_saves_loads_anytime() {
         ])
         .arg(&menu_l_game_report)
         .output()
-        .expect("run menu:l QuickLoad in gameplay");
+        .expect("run unpaused menu:l safety test");
     assert!(out_menu_l_game.status.success());
     let rep_l_game: HeadlessRunReport =
         serde_json::from_str(&fs::read_to_string(&menu_l_game_report).unwrap()).unwrap();
+    assert_eq!(rep_l_game.final_ui_state, "game");
     let l_game_val = *rep_l_game
         .watched_memory
         .get("0x0010")
         .expect("watched 0x0010");
     assert!(
-        (3..=12).contains(&l_game_val),
-        "expected menu:l in gameplay to load saved state (~5..8), got {l_game_val}"
+        l_game_val >= 20,
+        "expected unpaused menu:l to stay inert and keep counter advancing, got {l_game_val}"
     );
 
     let browse_dir = root.join("browse_roms");

@@ -20,8 +20,8 @@ use oxidenes::cartridge::Cartridge;
 use oxidenes::config::{
     add_recent_game, config_dir, is_favorite, load_config, load_config_from_path,
     promote_rom_reference, save_config, save_config_to_path, toggle_favorite, ControllerBindings,
-    ControllerLayoutPreset, CrtScreenPreset, EmulatorConfig, InputBindings, TvCabinetTheme,
-    VideoFilterPreset,
+    ControllerLayoutPreset, CrtScreenPreset, EmulatorConfig, InputBindings, KeyboardLayoutPreset,
+    KeyboardP2LayoutPreset, TvCabinetTheme, VideoFilterPreset,
 };
 use oxidenes::cpu::Cpu;
 use oxidenes::file_browser::FileBrowser;
@@ -31,8 +31,9 @@ use oxidenes::headless::{
     HeadlessRenderMode, HeadlessRunReport, HeadlessScreenshotRecord,
 };
 use oxidenes::input_mapping::{
-    analog_stick_to_dpad, format_controller_button_label, gilrs_button_from_binding_name,
-    minifb_key_from_binding_name, AnalogStickState, CompiledInputBindings, DirectionalInput,
+    analog_stick_to_dpad, apply_analog_trigger_axes, format_controller_button_label,
+    gilrs_button_from_binding_name, is_controller_button_bound, minifb_key_from_binding_name,
+    unbound_controller_shoulders, AnalogStickState, CompiledInputBindings, DirectionalInput,
 };
 use oxidenes::joypad::JoypadButton;
 use oxidenes::macos_app::{
@@ -610,7 +611,7 @@ impl RewindBuffer {
         self.pending_audio.extend_from_slice(samples);
     }
 
-    fn push_snapshot(&mut self, bus: &Bus, cpu: &Cpu) {
+    fn capture_snapshot(&mut self, bus: &Bus, cpu: &Cpu) -> Vec<u8> {
         let estimated_size = 16 * 1024 + bus.ppu.frame_data.len() * 4;
         let mut snapshot = match self.recycle_pool.pop() {
             Some(mut reused) => {
@@ -628,7 +629,10 @@ impl RewindBuffer {
         let frame_bytes: &[u8] =
             unsafe { std::slice::from_raw_parts(frame.as_ptr() as *const u8, frame.len() * 4) };
         snapshot.extend_from_slice(frame_bytes);
+        snapshot
+    }
 
+    fn commit_snapshot(&mut self, snapshot: Vec<u8>) {
         self.total_bytes += snapshot.len();
         self.snapshots.push_back(snapshot);
         let next_pending = match self.audio_recycle.pop() {
@@ -653,6 +657,11 @@ impl RewindBuffer {
                 break;
             }
         }
+    }
+
+    fn push_snapshot(&mut self, bus: &Bus, cpu: &Cpu) {
+        let snapshot = self.capture_snapshot(bus, cpu);
+        self.commit_snapshot(snapshot);
     }
 
     fn push_frame(&mut self, bus: &Bus, cpu: &Cpu) {
@@ -891,7 +900,11 @@ impl MenuState {
 
     fn input_context(&self) -> MenuInputContext {
         match &self.submenu {
-            Some(SubMenu::RomShelf(_)) => MenuInputContext::LiveSearch,
+            Some(SubMenu::RomShelf(shelf))
+                if shelf.search_focused || shelf.vkb.open || !shelf.query.is_empty() =>
+            {
+                MenuInputContext::LiveSearch
+            }
             Some(
                 SubMenu::FileBrowser(_) | SubMenu::FolderSetup { .. } | SubMenu::RomImport { .. },
             ) => MenuInputContext::FolderBrowser,
@@ -978,6 +991,8 @@ struct MenuPromptLabels {
     folder_use_hint: &'static str,
     import_use_hint: &'static str,
     pause_footer: &'static str,
+    vkb_search_footer: &'static str,
+    vkb_modal_footer: &'static str,
 }
 
 impl MenuPromptLabels {
@@ -988,21 +1003,21 @@ impl MenuPromptLabels {
                 back: "ESC",
                 fav: "F",
                 next: "TAB",
-                search: "SEARCH: TYPE OR CLICK",
+                search: "SEARCH: / OR CLICK",
                 search_active: "SEARCH: TYPE / ENT:KEYS",
                 home_footer_1: "ENT:PLAY  TAB:NEXT  F:FAV",
                 home_footer_2: "RIGHT:INFO  F5:FIND GAMES",
                 home_footer_3: "IN GAME: ESC = PAUSE MENU",
                 shelf_footer_1: "ENT:PLAY   ESC:BACK",
                 shelf_footer_2: "RIGHT:INFO  TAB:NEXT F:FAV",
-                shelf_footer_3: "TYPE:SEARCH  DROP:ADD GAME",
+                shelf_footer_3: "/:SEARCH   DROP:ADD GAME",
                 insp_footer_1: "ENT:OK   L/R/PG:SAVE SLOT",
                 insp_footer_2: "ESC:BACK     F:FAVORITE",
                 settings_footer_1: "ENT/L/R:CHANGE  TAB:NEXT",
                 settings_footer_2: "ESC OR BACK TO RETURN",
                 crt_footer_1: "LEFT/RIGHT:ADJUST  ENT:GO",
                 crt_footer_2: "ESC OR BACK TO RETURN",
-                input_footer_1: "ENT:REBIND  TAB:NEXT TAB",
+                input_footer_1: "ENT:EDIT  [/]/TAB:TAB",
                 input_footer_2: "ESC OR BACK: SAVE & EXIT",
                 lib_footer_1: "ENT:SELECT  DEL:CLR WATCH",
                 lib_footer_2: "CMD/CTRL+SHIFT+R: SCAN",
@@ -1012,7 +1027,9 @@ impl MenuPromptLabels {
                 folder_nav_hint: "ENT:OPEN   BS/ESC:UP/BACK",
                 folder_use_hint: "[ USE THIS FOLDER (TAB) ]",
                 import_use_hint: "[ IMPORT FOLDER (TAB) ]",
-                pause_footer: "ENT:OK ESC:PLAY R/L:SAVE",
+                pause_footer: "ENT:OK ESC:PLAY R/F5:SAV",
+                vkb_search_footer: "ARROWS:MOVE  ENT:KEY  BS:RUB  SPC:SPACE  ESC:CLOSE",
+                vkb_modal_footer: "ARROWS:MOVE  ENT:KEY  BS:RUB  ESC:DONE",
             },
             InputPromptMode::Gamepad => {
                 let is_modern = matches!(
@@ -1039,17 +1056,19 @@ impl MenuPromptLabels {
                         settings_footer_2: "B OR BACK TO RETURN",
                         crt_footer_1: "LEFT/RIGHT:ADJUST   A:GO",
                         crt_footer_2: "B OR BACK TO RETURN",
-                        input_footer_1: "A:REBIND    SEL:NEXT TAB",
+                        input_footer_1: "A:EDIT   L1/R1/SEL:TAB",
                         input_footer_2: "B OR BACK: SAVE & EXIT",
-                        lib_footer_1: "A:SELECT    DEL:CLR WATCH",
-                        lib_footer_2: "F5/SCAN: CHECK FOLDERS",
+                        lib_footer_1: "A:SELECT   X:CLEAR WATCH",
+                        lib_footer_2: "Y:SCAN FOLDERS NOW",
                         lib_footer_3: "B: BACK",
-                        browser_footer_1: "A:OPEN   B:BACK   L:LINK",
+                        browser_footer_1: "A:OPEN  B:UP/BACK  Y:LINK",
                         browser_footer_2: "X:FAV   SEL:NEXT FOLDER",
                         folder_nav_hint: "A:OPEN    B:UP / GO BACK",
                         folder_use_hint: "[ USE THIS FOLDER (SEL) ]",
                         import_use_hint: "[ IMPORT FOLDER (SEL) ]",
-                        pause_footer: "A:OK  B:PLAY  R/L:SAVE",
+                        pause_footer: "A:OK  B:PLAY  L1/R1:SLOT",
+                        vkb_search_footer: "A:KEY  B:RUB  Y:SPC  START:DONE",
+                        vkb_modal_footer: "A:KEY  B:RUB  START:OK",
                     }
                 } else {
                     Self {
@@ -1071,17 +1090,19 @@ impl MenuPromptLabels {
                         settings_footer_2: "B OR BACK TO RETURN",
                         crt_footer_1: "LEFT/RIGHT:ADJUST   A:GO",
                         crt_footer_2: "B OR BACK TO RETURN",
-                        input_footer_1: "A:REBIND    SEL:NEXT TAB",
+                        input_footer_1: "A:EDIT   L1/R1/SEL:TAB",
                         input_footer_2: "B OR BACK: SAVE & EXIT",
-                        lib_footer_1: "A:SELECT    DEL:CLR WATCH",
-                        lib_footer_2: "F5/SCAN: CHECK FOLDERS",
+                        lib_footer_1: "A:SELECT   Y:CLEAR WATCH",
+                        lib_footer_2: "X:SCAN FOLDERS NOW",
                         lib_footer_3: "B: BACK",
-                        browser_footer_1: "A:OPEN   B:BACK   L:LINK",
+                        browser_footer_1: "A:OPEN  B:UP/BACK  X:LINK",
                         browser_footer_2: "Y:FAV   SEL:NEXT FOLDER",
                         folder_nav_hint: "A:OPEN    B:UP / GO BACK",
                         folder_use_hint: "[ USE THIS FOLDER (SEL) ]",
                         import_use_hint: "[ IMPORT FOLDER (SEL) ]",
-                        pause_footer: "A:OK  B:PLAY  R/L:SAVE",
+                        pause_footer: "A:OK  B:PLAY  L1/R1:SLOT",
+                        vkb_search_footer: "A:KEY  B:RUB  X:SPC  START:DONE",
+                        vkb_modal_footer: "A:KEY  B:RUB  START:OK",
                     }
                 }
             }
@@ -1410,6 +1431,7 @@ struct InputSettingsState {
     tab: u8, // 0=KB P1, 1=KB P2, 2=Ctrl P1, 3=Ctrl P2
     selected: usize,
     waiting_for_input: bool,
+    capture_timer: u16,
     bindings: InputBindings, // working copy
     conflict_message: Option<String>,
     conflict_timer: u32,
@@ -1573,7 +1595,6 @@ struct PauseUiStepResult {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InGameStateHotkey {
-    LoadState,
     SaveState,
 }
 
@@ -1599,56 +1620,27 @@ fn is_key_bound_to_any_joypad(bindings: &InputBindings, target: Key) -> bool {
         || is_key_bound_to_keyboard_player(&bindings.keyboard_p2, target)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn resolve_in_game_lr_state_action(
-    pad_l_held: bool,
-    pad_r_held: bool,
-    prev_pad_l_held: bool,
-    prev_pad_r_held: bool,
-    key_l_pressed: bool,
-    key_r_pressed: bool,
-    mod_held: bool,
-    shift_held: bool,
-    alt_held: bool,
-    text_entry_active: bool,
-    bindings: &InputBindings,
-) -> Option<InGameStateHotkey> {
-    let pad_load = pad_l_held && !prev_pad_l_held;
-    let pad_save = pad_r_held && !prev_pad_r_held;
-    if pad_load && pad_save {
-        return None;
-    }
-    if text_entry_active {
-        return None;
-    }
-    let allow_kb = !mod_held && !shift_held && !alt_held;
-    let kb_load = allow_kb && key_l_pressed && !is_key_bound_to_any_joypad(bindings, Key::L);
-    let kb_save = allow_kb && key_r_pressed && !is_key_bound_to_any_joypad(bindings, Key::R);
-    let want_load = pad_load || kb_load;
-    let want_save = pad_save || kb_save;
-    match (want_load, want_save) {
-        (true, false) => Some(InGameStateHotkey::LoadState),
-        (false, true) => Some(InGameStateHotkey::SaveState),
-        _ => None,
-    }
-}
-
-fn poll_connected_gamepad_lr(
+fn poll_connected_gamepad_shoulders(
     gilrs: &mut Option<Gilrs>,
-    ctrl_p1: &oxidenes::config::ControllerBindings,
+    ctrl_p1: &ControllerBindings,
     drain_events: bool,
-) -> (bool, bool) {
+) -> (bool, bool, bool, bool) {
     if let Some(ref mut g) = gilrs {
         if drain_events {
             while g.next_event().is_some() {}
         }
         if let Some((_, gamepad)) = g.gamepads().find(|(_, gp)| gp.is_connected()) {
-            return oxidenes::input_mapping::unbound_controller_lr_triggers(ctrl_p1, |btn| {
-                gamepad.is_pressed(btn)
-            });
+            let (l1, r1, mut l2, mut r2) =
+                unbound_controller_shoulders(ctrl_p1, |btn| gamepad.is_pressed(btn));
+            let left_z = gamepad.axis_data(Axis::LeftZ).map_or(0.0, |d| d.value());
+            let right_z = gamepad.axis_data(Axis::RightZ).map_or(0.0, |d| d.value());
+            let unbound_lt2 = !is_controller_button_bound(ctrl_p1, Button::LeftTrigger2);
+            let unbound_rt2 = !is_controller_button_bound(ctrl_p1, Button::RightTrigger2);
+            apply_analog_trigger_axes(left_z, right_z, unbound_lt2, unbound_rt2, &mut l2, &mut r2);
+            return (l1, r1, l2, r2);
         }
     }
-    (false, false)
+    (false, false, false, false)
 }
 
 const SHOULDER_CHORD_WINDOW_FRAMES: u8 = 5;
@@ -1657,7 +1649,7 @@ const SHOULDER_CHORD_WINDOW_FRAMES: u8 = 5;
 enum GamepadShoulderPhase {
     #[default]
     Idle,
-    PendingLoad(u8),
+    PendingChordL(u8),
     PendingSave(u8),
     SingleLatched,
     Rewinding,
@@ -1686,7 +1678,8 @@ impl GamepadShoulderState {
                     (true, None)
                 }
                 (true, false) => {
-                    self.phase = GamepadShoulderPhase::PendingLoad(1);
+                    // Single L1 never loads a checkpoint during live play; it only arms the L1+R1 rewind chord window.
+                    self.phase = GamepadShoulderPhase::PendingChordL(1);
                     (false, None)
                 }
                 (false, true) => {
@@ -1695,27 +1688,26 @@ impl GamepadShoulderState {
                 }
                 (false, false) => (false, None),
             },
-            GamepadShoulderPhase::PendingLoad(n) => match (pad_l_held, pad_r_held) {
+            GamepadShoulderPhase::PendingChordL(n) => match (pad_l_held, pad_r_held) {
                 (true, true) => {
                     self.phase = GamepadShoulderPhase::Rewinding;
                     (true, None)
                 }
                 (false, false) => {
                     self.phase = GamepadShoulderPhase::Idle;
-                    (false, Some(InGameStateHotkey::LoadState))
+                    (false, None)
                 }
                 (true, false) => {
                     if n.saturating_add(1) >= SHOULDER_CHORD_WINDOW_FRAMES {
                         self.phase = GamepadShoulderPhase::SingleLatched;
-                        (false, Some(InGameStateHotkey::LoadState))
                     } else {
-                        self.phase = GamepadShoulderPhase::PendingLoad(n + 1);
-                        (false, None)
+                        self.phase = GamepadShoulderPhase::PendingChordL(n + 1);
                     }
+                    (false, None)
                 }
                 (false, true) => {
-                    self.phase = GamepadShoulderPhase::SingleLatched;
-                    (false, Some(InGameStateHotkey::LoadState))
+                    self.phase = GamepadShoulderPhase::PendingSave(1);
+                    (false, None)
                 }
             },
             GamepadShoulderPhase::PendingSave(n) => match (pad_l_held, pad_r_held) {
@@ -1788,11 +1780,15 @@ struct GameUiState {
     prev_pad_r_held: bool,
     shoulder_state: GamepadShoulderState,
     prev_pad_pause_combo: bool,
+    pause_guide_latched: bool,
+    pause_start_select_latched: bool,
+    active_prompt_mode: InputPromptMode,
     game_left_column_blanked: bool,
     current_save_slot: u8,
     last_saved_slot: Option<u8>,
     thumbnail_cache: [Option<Vec<u8>>; 5],
     p2_keyboard_active: bool,
+    p2_idle_frames: u16,
 }
 
 impl GameUiState {
@@ -1812,11 +1808,15 @@ impl GameUiState {
             prev_pad_r_held: false,
             shoulder_state: GamepadShoulderState::default(),
             prev_pad_pause_combo: false,
+            pause_guide_latched: false,
+            pause_start_select_latched: false,
+            active_prompt_mode: InputPromptMode::Keyboard,
             game_left_column_blanked: false,
             current_save_slot: 1,
             last_saved_slot: None,
             thumbnail_cache: [None, None, None, None, None],
             p2_keyboard_active: false,
+            p2_idle_frames: 0,
         }
     }
 
@@ -1835,10 +1835,13 @@ impl GameUiState {
         self.prev_pad_r_held = false;
         self.shoulder_state = GamepadShoulderState::default();
         self.prev_pad_pause_combo = false;
+        self.pause_guide_latched = false;
+        self.pause_start_select_latched = false;
         self.game_left_column_blanked = false;
         self.last_saved_slot = None;
         self.thumbnail_cache = [None, None, None, None, None];
         self.p2_keyboard_active = false;
+        self.p2_idle_frames = 0;
     }
 
     fn sync_slots_for_loaded_rom(
@@ -5276,9 +5279,12 @@ fn render_rom_shelf(
     draw_text_centered_8x8(fb, prompts.shelf_footer_2, 26, MENU_DARK_GRAY);
     draw_text_centered_8x8(fb, prompts.shelf_footer_3, 27, MENU_DARK_GRAY);
 
-    shelf
-        .vkb
-        .render(fb, &shelf.query, Some(shelf.filtered.len()));
+    shelf.vkb.render_with_footer(
+        fb,
+        &shelf.query,
+        Some(shelf.filtered.len()),
+        Some(prompts.vkb_search_footer),
+    );
 }
 
 fn render_cartridge_inspector(
@@ -5914,26 +5920,33 @@ fn render_input_settings(
 
     match state.tab {
         0 | 1 => {
-            // Keyboard bindings
+            // Keyboard bindings with uniform LAYOUT preset row at index 0
             let bindings = if state.tab == 0 {
                 &state.bindings.keyboard_p1
             } else {
                 &state.bindings.keyboard_p2
             };
+            let preset_badge = if state.tab == 0 {
+                bindings.p1_layout_preset().badge_label()
+            } else {
+                bindings.p2_layout_preset().badge_label()
+            };
             let binding_names = [
-                "UP", "DOWN", "LEFT", "RIGHT", "A", "B", "START", "SELECT", "TURBO A", "TURBO B",
+                "LAYOUT", "UP", "DOWN", "LEFT", "RIGHT", "A", "B", "START", "SELECT", "TURBO A",
+                "TURBO B",
             ];
             let binding_values = [
-                &bindings.up,
-                &bindings.down,
-                &bindings.left,
-                &bindings.right,
-                &bindings.a,
-                &bindings.b,
-                &bindings.start,
-                &bindings.select,
-                &bindings.turbo_a,
-                &bindings.turbo_b,
+                preset_badge,
+                bindings.up.as_str(),
+                bindings.down.as_str(),
+                bindings.left.as_str(),
+                bindings.right.as_str(),
+                bindings.a.as_str(),
+                bindings.b.as_str(),
+                bindings.start.as_str(),
+                bindings.select.as_str(),
+                bindings.turbo_a.as_str(),
+                bindings.turbo_b.as_str(),
             ];
 
             for (i, (name, value)) in binding_names.iter().zip(binding_values.iter()).enumerate() {
@@ -5952,16 +5965,28 @@ fn render_input_settings(
                 }
 
                 draw_text_8x8(fb, &format!("{}:", name), 5, row, color);
-                if state.waiting_for_input && i == state.selected {
-                    draw_text_8x8(fb, "PRESS KEY...", 16, row, MENU_GOLD);
+                if i == 0 {
+                    let badge_col = if state.selected == 0 {
+                        MENU_GOLD
+                    } else {
+                        MENU_LIGHT_BLUE
+                    };
+                    draw_text_8x8(fb, value, 14, row, badge_col);
+                } else if state.waiting_for_input && i == state.selected {
+                    let wait_label = if state.capture_timer > 0 {
+                        format!("PRESS..({}S)", state.capture_timer.div_ceil(60).max(1))
+                    } else {
+                        "PRESS KEY...".to_string()
+                    };
+                    draw_text_8x8(fb, &wait_label, 16, row, MENU_GOLD);
                 } else {
                     let disp = truncate_with_ellipsis_chars(value, 12);
                     draw_text_8x8(fb, &disp, 16, row, color);
                 }
             }
 
-            let reset_row = current_row + 10;
-            let reset_sel = state.selected == 10;
+            let reset_row = current_row + 11;
+            let reset_sel = state.selected == 11;
             if reset_sel {
                 draw_menu_selection(fb, reset_row, 28, 232);
                 if cursor_visible {
@@ -5980,8 +6005,8 @@ fn render_input_settings(
                 },
             );
 
-            let back_row = current_row + 11;
-            let back_sel = state.selected == 11;
+            let back_row = current_row + 12;
+            let back_sel = state.selected == 12;
             if back_sel {
                 draw_menu_selection(fb, back_row, 28, 232);
                 if cursor_visible {
@@ -5995,6 +6020,8 @@ fn render_input_settings(
                 back_row,
                 if back_sel { MENU_WHITE } else { MENU_GRAY },
             );
+
+            draw_text_centered_8x8(fb, "R:SAVE  BKSP:REW  TAB:FF", 21, MENU_GOLD);
         }
         2 | 3 => {
             // Controller bindings
@@ -6045,7 +6072,12 @@ fn render_input_settings(
                 } else if i == 7 {
                     draw_text_8x8(fb, &format!("{:.2}", bindings.deadzone), 16, row, color);
                 } else if state.waiting_for_input && i == state.selected {
-                    draw_text_8x8(fb, "PRESS BTN...", 16, row, MENU_GOLD);
+                    let wait_label = if state.capture_timer > 0 {
+                        format!("PRESS..({}S)", state.capture_timer.div_ceil(60).max(1))
+                    } else {
+                        "PRESS BTN...".to_string()
+                    };
+                    draw_text_8x8(fb, &wait_label, 16, row, MENU_GOLD);
                 } else {
                     let disp = truncate_with_ellipsis_chars(value, 12);
                     draw_text_8x8(fb, &disp, 16, row, color);
@@ -6095,7 +6127,7 @@ fn render_input_settings(
                 ControllerLayoutPreset::Custom => "GAME: CUSTOM BINDINGS",
             };
             draw_text_centered_8x8(fb, game_legend, 19, MENU_DARK_GRAY);
-            draw_text_centered_8x8(fb, "L:LOAD  R:SAVE  L+R:REW", 20, MENU_GOLD);
+            draw_text_centered_8x8(fb, "R1:SAVE  L2/L+R:REW  R2:FF", 20, MENU_GOLD);
         }
         _ => {}
     }
@@ -6103,7 +6135,7 @@ fn render_input_settings(
     // Conflict message
     if let Some(ref message) = state.conflict_message {
         let disp = truncate_with_ellipsis_chars(message, 26);
-        draw_text_centered_8x8(fb, &disp, 21, 0xFF4444);
+        draw_text_centered_8x8(fb, &disp, 22, 0xFF4444);
     }
 
     draw_separator_line(fb, 24);
@@ -6736,6 +6768,7 @@ enum MenuGamepadAction {
     Confirm,
     Back,
     Favorite,
+    LinkRom,
     Backspace,
     ToggleVkb,
     VkbSpace,
@@ -6748,6 +6781,7 @@ enum MenuGamepadAction {
 fn map_menu_gamepad_button(
     btn: Button,
     ctrl_p1: &ControllerBindings,
+    context: MenuInputContext,
     vkb_open: bool,
 ) -> MenuGamepadAction {
     let (confirm_btn, back_btn) = match ctrl_p1.layout_preset() {
@@ -6783,7 +6817,13 @@ fn map_menu_gamepad_button(
             return MenuGamepadAction::Back;
         }
         match btn {
-            Button::North => MenuGamepadAction::ToggleVkb,
+            Button::North => {
+                if context == MenuInputContext::FolderBrowser {
+                    MenuGamepadAction::LinkRom
+                } else {
+                    MenuGamepadAction::ToggleVkb
+                }
+            }
             Button::West => MenuGamepadAction::Favorite,
             Button::Select => MenuGamepadAction::Select,
             Button::LeftTrigger | Button::LeftTrigger2 => MenuGamepadAction::PageUp,
@@ -6811,6 +6851,8 @@ struct MenuInput {
     open_dialog: bool,
     scan_library: bool,
     toggle_vkb: bool,
+    vkb_cancel: bool,
+    focus_search: bool,
     vkb_space: bool,
     vkb_submit: bool,
     slider_set_pct: Option<u8>,
@@ -6918,6 +6960,8 @@ impl MenuInput {
         self.open_dialog |= other.open_dialog;
         self.scan_library |= other.scan_library;
         self.toggle_vkb |= other.toggle_vkb;
+        self.vkb_cancel |= other.vkb_cancel;
+        self.focus_search |= other.focus_search;
         self.vkb_space |= other.vkb_space;
         self.vkb_submit |= other.vkb_submit;
         if other.slider_set_pct.is_some() {
@@ -7016,13 +7060,14 @@ fn build_menu_input_with_gamepad_dirs(
     let mut confirm =
         !mod_held && ((!alt_held && has_pressed(Key::Enter)) || has_pressed(Key::NumPadEnter));
     let mut back = has_pressed(Key::Escape);
+    let vkb_cancel = has_pressed(Key::Escape);
     let mut backspace = if context == MenuInputContext::TextEntry {
         has_text_pressed(Key::Backspace)
     } else {
         has_pressed(Key::Backspace)
     };
-    let page_up = has_pressed(Key::PageUp);
-    let page_down = has_pressed(Key::PageDown);
+    let mut page_up = has_pressed(Key::PageUp);
+    let mut page_down = has_pressed(Key::PageDown);
     let favorite = !mod_held && has_pressed(Key::F);
     let select = has_pressed(Key::Tab);
     let delete = !mod_held && has_pressed(Key::Delete);
@@ -7041,6 +7086,7 @@ fn build_menu_input_with_gamepad_dirs(
         && has_pressed(Key::L)
         && !l_bound_to_nav;
 
+    let mut focus_search = false;
     let mut typed_text = String::new();
     if !mod_held {
         match context {
@@ -7083,6 +7129,27 @@ fn build_menu_input_with_gamepad_dirs(
     {
         let p1_key =
             |name: &str| minifb_key_from_binding_name(name).filter(|k| !is_reserved_menu_key(*k));
+        let p1_nav_or_ab = [
+            p1_key(&kb_p1.up),
+            p1_key(&kb_p1.down),
+            p1_key(&kb_p1.left),
+            p1_key(&kb_p1.right),
+            p1_key(&kb_p1.a),
+            p1_key(&kb_p1.b),
+        ];
+        if context == MenuInputContext::Standard {
+            if has_pressed(Key::LeftBracket) && !p1_nav_or_ab.contains(&Some(Key::LeftBracket)) {
+                page_up = true;
+            }
+            if has_pressed(Key::RightBracket) && !p1_nav_or_ab.contains(&Some(Key::RightBracket)) {
+                page_down = true;
+            }
+            let slash_free = !p1_nav_or_ab.contains(&Some(Key::Slash));
+            let space_free = !p1_nav_or_ab.contains(&Some(Key::Space));
+            if (has_pressed(Key::Slash) && slash_free) || (has_pressed(Key::Space) && space_free) {
+                focus_search = true;
+            }
+        }
         if let Some(k) = p1_key(&kb_p1.up) {
             raw_up |= has_down(k);
         }
@@ -7128,6 +7195,8 @@ fn build_menu_input_with_gamepad_dirs(
         open_dialog,
         scan_library,
         toggle_vkb: false,
+        vkb_cancel,
+        focus_search,
         vkb_space: false,
         vkb_submit: false,
         slider_set_pct: None,
@@ -7188,6 +7257,7 @@ fn poll_menu_input(
     let mut gp_back = false;
     let mut gp_backspace = false;
     let mut gp_favorite = false;
+    let mut gp_link_rom = false;
     let mut gp_toggle_vkb = false;
     let mut gp_vkb_space = false;
     let mut gp_vkb_submit = false;
@@ -7206,10 +7276,11 @@ fn poll_menu_input(
         // Event-driven for one-shot buttons
         while let Some(event) = g.next_event() {
             if let gilrs::EventType::ButtonPressed(btn, _) = event.event {
-                match map_menu_gamepad_button(btn, ctrl_p1, vkb_open) {
+                match map_menu_gamepad_button(btn, ctrl_p1, context, vkb_open) {
                     MenuGamepadAction::Confirm => gp_confirm = true,
                     MenuGamepadAction::Back => gp_back = true,
                     MenuGamepadAction::Favorite => gp_favorite = true,
+                    MenuGamepadAction::LinkRom => gp_link_rom = true,
                     MenuGamepadAction::Backspace => gp_backspace = true,
                     MenuGamepadAction::ToggleVkb => gp_toggle_vkb = true,
                     MenuGamepadAction::VkbSpace => gp_vkb_space = true,
@@ -7250,9 +7321,16 @@ fn poll_menu_input(
         repeat,
     );
     mi.confirm |= gp_confirm;
-    mi.back |= gp_back;
+    if gp_back {
+        if context == MenuInputContext::FolderBrowser {
+            mi.backspace = true;
+        } else {
+            mi.back = true;
+        }
+    }
     mi.backspace |= gp_backspace;
     mi.favorite |= gp_favorite;
+    mi.link_rom |= gp_link_rom;
     mi.toggle_vkb |= gp_toggle_vkb;
     mi.vkb_space |= gp_vkb_space;
     mi.vkb_submit |= gp_vkb_submit;
@@ -7695,20 +7773,18 @@ fn print_cli_help() {
     println!("    --quiet                      Suppress stdout summary in headless mode");
     println!();
     println!("CONTROLS:");
-    println!("    Escape / Start+Select    Pause / Quick Actions Menu");
-    println!("    R / F5 / Ctrl+S (Cmd+S)  Quick Save State");
-    println!("    L / F9 / Ctrl+Shift+S    Load Last Saved State");
+    println!("    Esc / Home / Start+Sel   Pause / Resume (Hold Start+Sel ~1s: Eject)");
+    println!("    R / R1 / F5 / Ctrl+S     Quick Save State");
+    println!("    Pause / F9 / Ctrl+Sh+S   Load State (Pause-only, Rewind Undo)");
     println!("    1-5 / F2-F4,F6           Select Save Slot 1-5");
     println!("    Ctrl+D (Cmd+D)           Play OXIDE 3D");
     println!("    Ctrl+E (Cmd+E)           Eject Cartridge -> MetaOS");
     println!("    Ctrl+Shift+P / F8        Save PNG Screenshot");
-    println!("    Shift + -/=              Volume -1 / +1");
-    println!("    F1                       Cycle Video Signal Filter");
-    println!("    Alt + F1                 Cycle CRT Screen Preset");
-    println!("    Shift + F1               Cycle TV Cabinet Theme");
+    println!("    - / = (Shift: Bright)    Volume -5 / +5 (Shift: Brightness)");
+    println!("    F1 / Alt+F1 / Shift+F1   Cycle Filter / CRT Preset / TV Theme");
     println!("    Ctrl+Alt+P (Cmd+Opt+P)   Toggle TV Power (or click TV POWER)");
-    println!("    F11                      Toggle Fullscreen");
-    println!("    L+R (Pad) / Backspace    VCR Rewind (hold; Tab = Fast Forward)");
+    println!("    F11 / F12                Toggle Fullscreen / Help");
+    println!("    L2 / L1+R1 / Backspace   VCR Rewind (hold; R2 / Tab = Fast Forward)");
 }
 
 struct ParsedCliArgs {
@@ -8798,7 +8874,7 @@ fn step_rom_shelf_input(
 
     if shelf.vkb.open {
         shelf.header_action = None;
-        if input.toggle_vkb {
+        if input.toggle_vkb || input.vkb_cancel {
             shelf.vkb.close();
             shelf.search_focused = false;
             return (SubMenuStepResult::Stay, Some(PauseSoundEvent::Back));
@@ -8860,6 +8936,12 @@ fn step_rom_shelf_input(
         shelf.vkb.open_with_mode(VkbMode::Search);
         shelf.search_focused = true;
         return (SubMenuStepResult::Stay, Some(PauseSoundEvent::Confirm));
+    }
+
+    if input.focus_search && !shelf.search_focused {
+        shelf.header_action = None;
+        shelf.search_focused = true;
+        return (SubMenuStepResult::Stay, Some(PauseSoundEvent::Cursor));
     }
 
     if let Some(h) = shelf.header_action {
@@ -9429,10 +9511,30 @@ fn step_rom_library_input(
         state.selected = (state.selected + 1) % 10;
     }
 
-    if input.delete && state.selected == 2 {
+    if (input.delete || input.favorite) && state.selected == 2 {
         config.watch_directories.clear();
         persist_config_target(config, explicit_config_path, save_default_config);
         state.status_message = Some("WATCH FOLDERS CLEARED".to_string());
+        state.status_timer = 300;
+        return SubMenuStepResult::Stay;
+    }
+
+    if input.scan_library || input.toggle_vkb {
+        let msg = if let Some(worker) = discovery_worker {
+            worker.trigger_manual_scan(config);
+            "SCANNING FOLDERS...".to_string()
+        } else {
+            let summary = run_discovery_scan(
+                &effective_manual_discovery_roots(config),
+                &default_rom_library_dir(),
+                romdb,
+            );
+            format!(
+                "+{} LINKED, {} HEALED",
+                summary.newly_linked, summary.healed_links
+            )
+        };
+        state.status_message = Some(msg);
         state.status_timer = 300;
         return SubMenuStepResult::Stay;
     }
@@ -9577,6 +9679,7 @@ fn step_settings_input(
     glass_intensity: &mut u8,
     mut crt_tables: Option<&mut CrtTableRefs<'_>>,
     in_pause: bool,
+    default_input_tab: u8,
 ) -> (
     SubMenuStepResult,
     Option<PauseSoundEvent>,
@@ -9741,9 +9844,10 @@ fn step_settings_input(
                 } else {
                     return (
                         SubMenuStepResult::ToSubMenu(SubMenu::InputSettings(InputSettingsState {
-                            tab: 0,
+                            tab: default_input_tab.min(3),
                             selected: 0,
                             waiting_for_input: false,
+                            capture_timer: 0,
                             bindings: config.input_bindings.clone(),
                             conflict_message: None,
                             conflict_timer: 0,
@@ -10128,9 +10232,26 @@ fn step_input_settings_nav(
     explicit_config_path: Option<&Path>,
     save_default_config: bool,
 ) -> (InputSettingsStepOutcome, Option<PauseSoundEvent>) {
-    let reset_idx = if state.tab < 2 { 10 } else { 8 };
-    let back_idx = if state.tab < 2 { 11 } else { 9 };
+    let reset_idx = if state.tab < 2 { 11 } else { 8 };
+    let back_idx = if state.tab < 2 { 12 } else { 9 };
     let mut sound = None;
+
+    if input.page_down || input.select {
+        state.tab = (state.tab + 1) % 4;
+        state.selected = 0;
+        return (
+            InputSettingsStepOutcome::Stay,
+            Some(PauseSoundEvent::Cursor),
+        );
+    }
+    if input.page_up {
+        state.tab = (state.tab + 3) % 4;
+        state.selected = 0;
+        return (
+            InputSettingsStepOutcome::Stay,
+            Some(PauseSoundEvent::Cursor),
+        );
+    }
 
     if input.up && state.selected > 0 {
         state.selected -= 1;
@@ -10141,23 +10262,50 @@ fn step_input_settings_nav(
         sound = Some(PauseSoundEvent::Cursor);
     }
 
-    let preset_active = state.tab >= 2 && state.selected == 0;
+    let preset_active = state.selected == 0;
     let deadzone_active = state.tab >= 2 && state.selected == 7;
     if preset_active && (input.confirm || input.left || input.right) {
-        let ctrl = if state.tab == 2 {
-            &mut state.bindings.controller_p1
-        } else {
-            &mut state.bindings.controller_p2
-        };
-        let next_preset = match ctrl.layout_preset() {
-            ControllerLayoutPreset::DirectAb => ControllerLayoutPreset::AltBy,
-            ControllerLayoutPreset::AltBy | ControllerLayoutPreset::Custom => {
-                ControllerLayoutPreset::DirectAb
+        match state.tab {
+            0 => {
+                let kb = &mut state.bindings.keyboard_p1;
+                let next_preset = match kb.p1_layout_preset() {
+                    KeyboardLayoutPreset::WasdJk => KeyboardLayoutPreset::ArrowsZx,
+                    KeyboardLayoutPreset::ArrowsZx | KeyboardLayoutPreset::Custom => {
+                        KeyboardLayoutPreset::WasdJk
+                    }
+                };
+                kb.apply_p1_layout_preset(next_preset);
+                config.keyboard_turbo_ui_default_applied = true;
             }
-        };
-        ctrl.apply_layout_preset(next_preset);
+            1 => {
+                let kb = &mut state.bindings.keyboard_p2;
+                let next_preset = match kb.p2_layout_preset() {
+                    KeyboardP2LayoutPreset::ArrowsPeriodComma => {
+                        KeyboardP2LayoutPreset::IjklPeriodComma
+                    }
+                    KeyboardP2LayoutPreset::IjklPeriodComma | KeyboardP2LayoutPreset::Custom => {
+                        KeyboardP2LayoutPreset::ArrowsPeriodComma
+                    }
+                };
+                kb.apply_p2_layout_preset(next_preset);
+            }
+            _ => {
+                let ctrl = if state.tab == 2 {
+                    &mut state.bindings.controller_p1
+                } else {
+                    &mut state.bindings.controller_p2
+                };
+                let next_preset = match ctrl.layout_preset() {
+                    ControllerLayoutPreset::DirectAb => ControllerLayoutPreset::AltBy,
+                    ControllerLayoutPreset::AltBy | ControllerLayoutPreset::Custom => {
+                        ControllerLayoutPreset::DirectAb
+                    }
+                };
+                ctrl.apply_layout_preset(next_preset);
+                config.controller_ab_default_applied = true;
+            }
+        }
         config.input_bindings = state.bindings.clone();
-        config.controller_ab_default_applied = true;
         persist_config_target(config, explicit_config_path, save_default_config);
         return (
             InputSettingsStepOutcome::Stay,
@@ -10165,11 +10313,7 @@ fn step_input_settings_nav(
         );
     }
 
-    if input.select {
-        state.tab = (state.tab + 1) % 4;
-        state.selected = 0;
-        sound = Some(PauseSoundEvent::Cursor);
-    } else if input.left && state.tab > 0 && !deadzone_active && !preset_active {
+    if input.left && state.tab > 0 && !deadzone_active && !preset_active {
         state.tab -= 1;
         state.selected = 0;
         sound = Some(PauseSoundEvent::Cursor);
@@ -10198,6 +10342,7 @@ fn step_input_settings_nav(
         state.conflict_timer = 90;
         config.input_bindings = state.bindings.clone();
         config.controller_ab_default_applied = true;
+        config.keyboard_turbo_ui_default_applied = true;
         persist_config_target(config, explicit_config_path, save_default_config);
         return (
             InputSettingsStepOutcome::Stay,
@@ -10208,6 +10353,7 @@ fn step_input_settings_nav(
     if input.back || (input.confirm && state.selected == back_idx) {
         config.input_bindings = state.bindings.clone();
         config.controller_ab_default_applied = true;
+        config.keyboard_turbo_ui_default_applied = true;
         persist_config_target(config, explicit_config_path, save_default_config);
         return (
             InputSettingsStepOutcome::ExitToSettings,
@@ -10479,7 +10625,7 @@ fn apply_input_settings_mouse_interaction(
             return;
         }
     }
-    let item_count = if state.tab < 2 { 12 } else { 10 };
+    let item_count = if state.tab < 2 { 13 } else { 10 };
     if (3..29).contains(&col) && row >= 7 && row < 7 + item_count {
         let idx = row - 7;
         if left_click {
@@ -11056,6 +11202,7 @@ fn step_headless_menu_frame(
                     glass_intensity,
                     Some(&mut tables),
                     false,
+                    0,
                 )
             };
             if config.tv_cabinet_theme != prev_tv_theme {
@@ -11310,10 +11457,19 @@ fn step_headless_menu_frame(
                 })));
                 menu.transition_timer = 6;
             } else if input.backspace {
-                if let Some(parent) = browser.current_dir.parent().map(Path::to_path_buf) {
-                    if !parent.as_os_str().is_empty() {
-                        browser.navigate_to(&parent);
-                    }
+                if let Some(parent) = browser
+                    .current_dir
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+                {
+                    browser.navigate_to(&parent);
+                } else {
+                    menu.submenu = Some(SubMenu::RomLibrary(RomLibraryState::new(match mode {
+                        RomImportMode::Symlink => 3,
+                        RomImportMode::Copy => 4,
+                    })));
+                    menu.transition_timer = 6;
                 }
             }
         }
@@ -12125,6 +12281,11 @@ fn step_pause_ui_interaction(
                         &mut glass_intensity,
                         None,
                         true,
+                        if ui.active_prompt_mode == InputPromptMode::Gamepad {
+                            2
+                        } else {
+                            0
+                        },
                     );
                     result.sound = sound;
                     if let Some(o) = osd {
@@ -12231,6 +12392,7 @@ fn step_pause_ui_interaction(
                             InputSettingsStepOutcome::Stay => {}
                             InputSettingsStepOutcome::StartRebind => {
                                 state.waiting_for_input = true;
+                                state.capture_timer = INPUT_REBIND_TIMEOUT_FRAMES;
                             }
                             InputSettingsStepOutcome::ExitToSettings => {
                                 next_submenu =
@@ -12313,7 +12475,7 @@ fn step_pause_ui_interaction(
                 }
                 let mut cancel = false;
                 let mut submit = false;
-                let had_text_events = !text_keys.is_empty() || !input.typed_text.is_empty();
+                let mut matched_text_key = !input.typed_text.is_empty();
                 for &key in text_keys {
                     match key {
                         Key::A
@@ -12332,6 +12494,7 @@ fn step_pause_ui_interaction(
                         | Key::X
                         | Key::Y
                         | Key::Z => {
+                            matched_text_key = true;
                             if input_buffer.len() < 8 {
                                 if let Some(ch) = minifb_key_to_search_char(key) {
                                     input_buffer.push(ch);
@@ -12339,10 +12502,17 @@ fn step_pause_ui_interaction(
                             }
                         }
                         Key::Backspace => {
+                            matched_text_key = true;
                             input_buffer.pop();
                         }
-                        Key::Enter | Key::NumPadEnter => submit = true,
-                        Key::Escape => cancel = true,
+                        Key::Enter | Key::NumPadEnter => {
+                            matched_text_key = true;
+                            submit = true;
+                        }
+                        Key::Escape => {
+                            matched_text_key = true;
+                            cancel = true;
+                        }
                         _ => {}
                     }
                 }
@@ -12370,7 +12540,7 @@ fn step_pause_ui_interaction(
                         input_buffer.push(up);
                     }
                 }
-                if had_text_events {
+                if matched_text_key {
                     ui.pause_vkb.tick_blink();
                     if input.backspace && !text_keys.contains(&Key::Backspace) {
                         input_buffer.pop();
@@ -12516,64 +12686,81 @@ fn step_pause_ui_interaction(
                 }
                 let mut cancel = false;
                 let mut finish = false;
-                let had_text_events = !text_keys.is_empty() || !input.typed_text.is_empty();
+                let mut matched_text_key = !input.typed_text.is_empty();
                 for &key in text_keys {
                     match key {
                         Key::Key0 | Key::NumPad0 => {
+                            matched_text_key = true;
                             if netplay_port_input.len() < 5 {
                                 netplay_port_input.push('0');
                             }
                         }
                         Key::Key1 | Key::NumPad1 => {
+                            matched_text_key = true;
                             if netplay_port_input.len() < 5 {
                                 netplay_port_input.push('1');
                             }
                         }
                         Key::Key2 | Key::NumPad2 => {
+                            matched_text_key = true;
                             if netplay_port_input.len() < 5 {
                                 netplay_port_input.push('2');
                             }
                         }
                         Key::Key3 | Key::NumPad3 => {
+                            matched_text_key = true;
                             if netplay_port_input.len() < 5 {
                                 netplay_port_input.push('3');
                             }
                         }
                         Key::Key4 | Key::NumPad4 => {
+                            matched_text_key = true;
                             if netplay_port_input.len() < 5 {
                                 netplay_port_input.push('4');
                             }
                         }
                         Key::Key5 | Key::NumPad5 => {
+                            matched_text_key = true;
                             if netplay_port_input.len() < 5 {
                                 netplay_port_input.push('5');
                             }
                         }
                         Key::Key6 | Key::NumPad6 => {
+                            matched_text_key = true;
                             if netplay_port_input.len() < 5 {
                                 netplay_port_input.push('6');
                             }
                         }
                         Key::Key7 | Key::NumPad7 => {
+                            matched_text_key = true;
                             if netplay_port_input.len() < 5 {
                                 netplay_port_input.push('7');
                             }
                         }
                         Key::Key8 | Key::NumPad8 => {
+                            matched_text_key = true;
                             if netplay_port_input.len() < 5 {
                                 netplay_port_input.push('8');
                             }
                         }
                         Key::Key9 | Key::NumPad9 => {
+                            matched_text_key = true;
                             if netplay_port_input.len() < 5 {
                                 netplay_port_input.push('9');
                             }
                         }
                         Key::Backspace => {
+                            matched_text_key = true;
                             netplay_port_input.pop();
                         }
-                        Key::Enter | Key::NumPadEnter => finish = true,
-                        Key::Escape => cancel = true,
+                        Key::Enter | Key::NumPadEnter => {
+                            matched_text_key = true;
+                            finish = true;
+                        }
+                        Key::Escape => {
+                            matched_text_key = true;
+                            cancel = true;
+                        }
                         _ => {}
                     }
                 }
@@ -12582,7 +12769,7 @@ fn step_pause_ui_interaction(
                         netplay_port_input.push(ch);
                     }
                 }
-                if had_text_events {
+                if matched_text_key {
                     ui.pause_vkb.tick_blink();
                     if input.backspace && !text_keys.contains(&Key::Backspace) {
                         netplay_port_input.pop();
@@ -12640,74 +12827,93 @@ fn step_pause_ui_interaction(
                 }
                 let mut cancel = false;
                 let mut submit = false;
-                let had_text_events = !text_keys.is_empty() || !input.typed_text.is_empty();
+                let mut matched_text_key = !input.typed_text.is_empty();
                 for &key in text_keys {
                     match key {
                         Key::Key0 | Key::NumPad0 => {
+                            matched_text_key = true;
                             if netplay_ip_input.len() < 21 {
                                 netplay_ip_input.push('0');
                             }
                         }
                         Key::Key1 | Key::NumPad1 => {
+                            matched_text_key = true;
                             if netplay_ip_input.len() < 21 {
                                 netplay_ip_input.push('1');
                             }
                         }
                         Key::Key2 | Key::NumPad2 => {
+                            matched_text_key = true;
                             if netplay_ip_input.len() < 21 {
                                 netplay_ip_input.push('2');
                             }
                         }
                         Key::Key3 | Key::NumPad3 => {
+                            matched_text_key = true;
                             if netplay_ip_input.len() < 21 {
                                 netplay_ip_input.push('3');
                             }
                         }
                         Key::Key4 | Key::NumPad4 => {
+                            matched_text_key = true;
                             if netplay_ip_input.len() < 21 {
                                 netplay_ip_input.push('4');
                             }
                         }
                         Key::Key5 | Key::NumPad5 => {
+                            matched_text_key = true;
                             if netplay_ip_input.len() < 21 {
                                 netplay_ip_input.push('5');
                             }
                         }
                         Key::Key6 | Key::NumPad6 => {
+                            matched_text_key = true;
                             if netplay_ip_input.len() < 21 {
                                 netplay_ip_input.push('6');
                             }
                         }
                         Key::Key7 | Key::NumPad7 => {
+                            matched_text_key = true;
                             if netplay_ip_input.len() < 21 {
                                 netplay_ip_input.push('7');
                             }
                         }
                         Key::Key8 | Key::NumPad8 => {
+                            matched_text_key = true;
                             if netplay_ip_input.len() < 21 {
                                 netplay_ip_input.push('8');
                             }
                         }
                         Key::Key9 | Key::NumPad9 => {
+                            matched_text_key = true;
                             if netplay_ip_input.len() < 21 {
                                 netplay_ip_input.push('9');
                             }
                         }
                         Key::Period | Key::NumPadDot => {
+                            matched_text_key = true;
                             if netplay_ip_input.len() < 21 {
                                 netplay_ip_input.push('.');
                             }
                         }
                         Key::Semicolon => {
+                            matched_text_key = true;
                             if netplay_ip_input.len() < 21 {
                                 netplay_ip_input.push(':');
                             }
                         }
                         Key::Backspace => {
+                            matched_text_key = true;
                             netplay_ip_input.pop();
                         }
-                        Key::Enter | Key::NumPadEnter => submit = true,
-                        Key::Escape => cancel = true,
+                        Key::Enter | Key::NumPadEnter => {
+                            matched_text_key = true;
+                            submit = true;
+                        }
+                        Key::Escape => {
+                            matched_text_key = true;
+                            cancel = true;
+                        }
                         _ => {}
                     }
                 }
@@ -12718,7 +12924,7 @@ fn step_pause_ui_interaction(
                         netplay_ip_input.push(ch);
                     }
                 }
-                if had_text_events {
+                if matched_text_key {
                     ui.pause_vkb.tick_blink();
                     if input.backspace && !text_keys.contains(&Key::Backspace) {
                         netplay_ip_input.pop();
@@ -13112,11 +13318,11 @@ fn step_pause_ui_interaction(
             if ui.pause_selected == PauseMainItem::SaveState as usize
                 || ui.pause_selected == PauseMainItem::LoadState as usize
             {
-                if input.left {
+                if input.left || input.page_up {
                     ui.cycle_save_slot(-1);
                     result.sound = Some(PauseSoundEvent::Cursor);
                 }
-                if input.right {
+                if input.right || input.page_down {
                     ui.cycle_save_slot(1);
                     result.sound = Some(PauseSoundEvent::Cursor);
                 }
@@ -13192,18 +13398,38 @@ fn step_pause_ui_interaction(
                         return result;
                     }
                     Some(PauseMainItem::LoadState) => {
-                        match execute_load_selected_slot(
-                            ui,
-                            bus,
-                            cpu,
-                            saves_dir,
-                            current_rom_path,
-                            config,
-                        ) {
+                        let load_res = match rewind_buffer {
+                            Some(buf) => {
+                                let pre_load = buf.capture_snapshot(bus, cpu);
+                                let res = execute_load_selected_slot(
+                                    ui,
+                                    bus,
+                                    cpu,
+                                    saves_dir,
+                                    current_rom_path,
+                                    config,
+                                );
+                                if res.is_ok() {
+                                    buf.commit_snapshot(pre_load);
+                                } else {
+                                    buf.recycle_buf(pre_load);
+                                }
+                                res
+                            }
+                            None => execute_load_selected_slot(
+                                ui,
+                                bus,
+                                cpu,
+                                saves_dir,
+                                current_rom_path,
+                                config,
+                            ),
+                        };
+                        match load_res {
                             Ok(slot) => {
-                                result.clear_rewind = true;
                                 result.reset_afterglow = true;
-                                result.overlay_message = Some((format!("STATE {slot} LOADED"), 90));
+                                result.overlay_message =
+                                    Some((format!("STATE {slot} LOADED (REW:UNDO)"), 90));
                                 result.sound = Some(PauseSoundEvent::Confirm);
                                 ui.paused = false;
                             }
@@ -13277,7 +13503,7 @@ fn step_pause_ui_interaction(
                             result.reset_afterglow = true;
                             ui.confirm_reset = false;
                             result.overlay_message =
-                                Some(("GAME RESET (L+R/BKSP:UNDO)".to_string(), 90));
+                                Some(("GAME RESET (L2/L+R/BS:UNDO)".to_string(), 90));
                             result.sound = Some(PauseSoundEvent::Confirm);
                             ui.paused = false;
                         }
@@ -13418,12 +13644,12 @@ fn render_pause_ui_to_fb(
                 ("VOL", "- / ="),
             ];
             let sys_right: [(&str, &str); 6] = [
-                ("P.SAV", "R/F5"),
-                ("P.LOD", "L/F9"),
+                ("P.SAV", "R1/F5"),
+                ("P.LOD", "PAUSE"),
                 ("P.MNU", "ST+SL"),
                 ("SHOT", "F8"),
-                ("REW", "LR/BS"),
-                ("CRT/M", "F1/M"),
+                ("REW", "L2/LR"),
+                ("FFWD", "R2/TB"),
             ];
             for (i, ((ll, lv), (rl, rv))) in sys_left.iter().zip(sys_right.iter()).enumerate() {
                 let r = 17 + i;
@@ -13436,7 +13662,7 @@ fn render_pause_ui_to_fb(
             draw_text_8x8(fb, "SH+-/=", 10, 23, MENU_LIGHT_BLUE);
             draw_text_8x8(fb, "RESET", 17, 23, MENU_GRAY);
             draw_text_8x8(fb, "F7x2", 24, 23, MENU_LIGHT_BLUE);
-            draw_text_centered_8x8(fb, "PAD: HOLD L+R = VCR REW", 24, MENU_GOLD);
+            draw_text_centered_8x8(fb, "L2/L1+R1:REW   R2/TAB:FF", 24, MENU_GOLD);
             draw_text_centered_8x8(fb, "2-BTN: TAP START+SEL=MENU", 25, MENU_LIGHT_BLUE);
             draw_text_centered_8x8(fb, "R-CLICK / ESC / OK: BACK", 26, MENU_DARK_GRAY);
         }
@@ -13624,6 +13850,7 @@ fn render_pause_ui_to_fb(
                 if !ui.pause_vkb.open || ui.pause_vkb.mode != VkbMode::GameGenie {
                     ui.pause_vkb.open_with_mode(VkbMode::GameGenie);
                 }
+                ui.pause_vkb.footer_override = Some(prompts.vkb_modal_footer);
                 ui.pause_vkb.render(fb, input_buffer, None);
             } else {
                 draw_text_centered_8x8(fb, "ESC:BACK BS:DEL ENT:GO", 24, MENU_DARK_GRAY);
@@ -13699,11 +13926,13 @@ fn render_pause_ui_to_fb(
                 if !ui.pause_vkb.open || ui.pause_vkb.mode != VkbMode::NetplayAddr {
                     ui.pause_vkb.open_with_mode(VkbMode::NetplayAddr);
                 }
+                ui.pause_vkb.footer_override = Some(prompts.vkb_modal_footer);
                 ui.pause_vkb.render(fb, netplay_ip_input, None);
             } else if *editing_port {
                 if !ui.pause_vkb.open || ui.pause_vkb.mode != VkbMode::NetplayPort {
                     ui.pause_vkb.open_with_mode(VkbMode::NetplayPort);
                 }
+                ui.pause_vkb.footer_override = Some(prompts.vkb_modal_footer);
                 ui.pause_vkb.render(fb, netplay_port_input, None);
             } else {
                 draw_text_centered_8x8(fb, "ESC:BACK L/R:DLY ENT:OK", 24, MENU_DARK_GRAY);
@@ -13950,11 +14179,9 @@ fn render_pause_ui_to_fb(
             }
             let subhint = match PauseMainItem::from_index(ui.pause_selected) {
                 Some(PauseMainItem::SaveState) => {
-                    format!("LF/RT:SLOT {}/R:SAVE", save_hotkey_tag())
+                    format!("LF/RT:SLOT {}/R1:SAVE", save_hotkey_tag())
                 }
-                Some(PauseMainItem::LoadState) => {
-                    format!("LF/RT:SLOT {}/L:LOAD", load_hotkey_tag())
-                }
+                Some(PauseMainItem::LoadState) => "LF/RT:SLOT   OK:LOAD".to_string(),
                 Some(PauseMainItem::SaveScreenshot) => "SAVE PNG SCREENSHOT".to_string(),
                 Some(PauseMainItem::QuickVolume) => "LF/RT:VOL +/-5 ENT:MUTE".to_string(),
                 Some(PauseMainItem::ToggleCrtFilter) => "LF/RT: SIGNAL & CRT MODE".to_string(),
@@ -13969,7 +14196,7 @@ fn render_pause_ui_to_fb(
                     }
                 }
                 Some(PauseMainItem::SettingsAndControls) => "CRT, TV, VOL & CONTROLS".to_string(),
-                Some(PauseMainItem::ResumeGame) => "HOLD L+R / BKSP: REWIND".to_string(),
+                Some(PauseMainItem::ResumeGame) => "L2/L+R/BS:REW  R2/TAB:FF".to_string(),
                 Some(PauseMainItem::EjectCartridge) => "SAVE & RETURN TO TV MENU".to_string(),
                 _ => "SEL:NEXT  EJECT:NEW GAME".to_string(),
             };
@@ -14129,8 +14356,8 @@ fn render_help_overlay_on_composite(composite_buffer: &mut [u32], config: &Emula
     );
     y2 += 32;
     let eject_line = format!("{}       EJECT ROM", eject_hotkey_tag());
-    let save_line = format!("{}/F5    QUICK SAVE", save_hotkey_tag());
-    let load_line = format!("{}/F9   LOAD STATE", load_hotkey_tag());
+    let save_line = format!("{}/R1/F5 SAVE STATE", save_hotkey_tag());
+    let load_line = format!("PAUSE/{}   LOAD STATE", load_hotkey_tag());
     let power_line = format!("{}/PWR TV POWER", tv_power_hotkey_tag());
     let emu_lines: [&str; 14] = [
         "ESC/ST+SEL  PAUSE MENU",
@@ -14138,9 +14365,9 @@ fn render_help_overlay_on_composite(composite_buffer: &mut [u32], config: &Emula
         &eject_line,
         &save_line,
         &load_line,
-        "R / L       SAVE / LOAD",
-        "L+R / BKSP  VCR REWIND",
-        "TAB         FAST FWD",
+        "F1/ALT+F1   FILT/PRESET",
+        "L2/L+R/BKSP VCR REWIND",
+        "R2 / TAB    FAST FWD",
         "F2-F4,F6    SLOT 1-5",
         "1-5         SELECT SLOT",
         "F7 (x2)     RESET GAME",
@@ -14153,7 +14380,7 @@ fn render_help_overlay_on_composite(composite_buffer: &mut [u32], config: &Emula
         y2 += 30;
     }
 
-    let footer = "ESC, ENT, F12 OR CLICK TO CLOSE";
+    let footer = "ESC, ENT, A/B, F12 OR CLICK TO CLOSE";
     let fx = SCREEN_X + SCREEN_W.saturating_sub(crt_hud_text_width(footer)) / 2;
     draw_crt_hud_text(composite_buffer, footer, fx, SCREEN_Y + 592, dim, 255);
 }
@@ -14163,8 +14390,9 @@ fn should_dismiss_help_overlay(
     p1_b_key: Option<Key>,
     left_click: bool,
     right_click: bool,
+    gamepad_dismiss: bool,
 ) -> bool {
-    if left_click || right_click {
+    if left_click || right_click || gamepad_dismiss {
         return true;
     }
     keys_pressed.iter().any(|&k| {
@@ -14618,14 +14846,20 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                             game_ui.submenu = PauseSubMenu::None;
                             game_ui.confirm_reset = false;
                         }
-                        let wants_headless_quickload = frame_input
-                            .menu_events
-                            .contains(&HeadlessMenuEvent::QuickLoad)
-                            || (frame_input.menu_events.contains(&HeadlessMenuEvent::KeyL)
-                                && !is_key_bound_to_any_joypad(&config.input_bindings, Key::L));
-                        if allow_headless_lr
-                            && wants_headless_quickload
-                            && execute_quick_load_preferred(
+                        let wants_headless_quickload = game_ui.paused
+                            && !game_ui.pause_vkb.open
+                            && matches!(game_ui.submenu, PauseSubMenu::None)
+                            && (frame_input
+                                .menu_events
+                                .contains(&HeadlessMenuEvent::QuickLoad)
+                                || (frame_input.menu_events.contains(&HeadlessMenuEvent::KeyL)
+                                    && !is_key_bound_to_any_joypad(
+                                        &config.input_bindings,
+                                        Key::L,
+                                    )));
+                        if allow_headless_lr && wants_headless_quickload {
+                            let pre_load = rewind_buffer.capture_snapshot(bus, cpu);
+                            if execute_quick_load_preferred(
                                 &mut game_ui,
                                 bus,
                                 cpu,
@@ -14634,27 +14868,35 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
                                 &config,
                             )
                             .is_ok()
-                        {
-                            if let Some(slot) = game_ui.last_saved_slot {
-                                compositor.overlay_message = Some(format!("STATE {slot} LOADED"));
-                                compositor.overlay_timer = 90;
+                            {
+                                rewind_buffer.commit_snapshot(pre_load);
+                                if let Some(slot) = game_ui.last_saved_slot {
+                                    compositor.overlay_message =
+                                        Some(format!("STATE {slot} LOADED (REW:UNDO)"));
+                                    compositor.overlay_timer = 90;
+                                }
+                                compositor.crt_glow_scratch.reset_afterglow();
+                                vcr_rewind.cancel();
+                                game_ui.paused = false;
+                                game_ui.submenu = PauseSubMenu::None;
+                                game_ui.confirm_reset = false;
+                            } else {
+                                rewind_buffer.recycle_buf(pre_load);
                             }
-                            compositor.crt_glow_scratch.reset_afterglow();
-                            rewind_buffer.clear();
-                            vcr_rewind.cancel();
-                            game_ui.paused = false;
-                            game_ui.submenu = PauseSubMenu::None;
-                            game_ui.confirm_reset = false;
                         }
 
                         if (frame_input.p1_mask & 0x0C) == 0x0C {
                             game_ui.quit_hold_frames += 1;
                             game_ui.start_select_tap_frames += 1;
                         } else {
-                            if (1..=30).contains(&game_ui.start_select_tap_frames)
-                                && !game_ui.paused
-                            {
-                                game_ui.open_pause(&config, &saves_dir, &current_rom_path);
+                            if (1..=30).contains(&game_ui.start_select_tap_frames) {
+                                if game_ui.paused {
+                                    game_ui.paused = false;
+                                    game_ui.submenu = PauseSubMenu::None;
+                                    game_ui.confirm_reset = false;
+                                } else {
+                                    game_ui.open_pause(&config, &saves_dir, &current_rom_path);
+                                }
                             }
                             game_ui.quit_hold_frames = 0;
                             game_ui.start_select_tap_frames = 0;
@@ -15137,6 +15379,21 @@ fn run_headless_cli_inner(opts: &ParsedCliArgs) -> Result<HeadlessRunReport, Str
     Ok(report)
 }
 
+const INPUT_REBIND_TIMEOUT_FRAMES: u16 = 300; // 5s at 60 fps
+
+fn tick_input_rebind_timeout(state: &mut InputSettingsState) -> Option<MenuSound> {
+    if state.waiting_for_input && state.capture_timer > 0 {
+        state.capture_timer -= 1;
+        if state.capture_timer == 0 {
+            state.waiting_for_input = false;
+            state.conflict_message = Some("REBIND CANCELED".to_string());
+            state.conflict_timer = 60;
+            return Some(MenuSound::Back);
+        }
+    }
+    None
+}
+
 fn step_input_rebind_capture(
     state: &mut InputSettingsState,
     window: &Window,
@@ -15153,8 +15410,10 @@ fn step_input_rebind_capture(
         if let Some(&key) = keys.first() {
             if key == Key::Escape {
                 state.waiting_for_input = false;
+                state.capture_timer = 0;
                 return Some(MenuSound::Back);
             }
+            let bind_idx = state.selected.saturating_sub(1);
             let key_string = key_to_string(key);
             let kb = if state.tab == 0 {
                 &mut state.bindings.keyboard_p1
@@ -15176,17 +15435,17 @@ fn step_input_rebind_capture(
                 &mut kb.turbo_a,
                 &mut kb.turbo_b,
             ];
-            if state.selected < slots.len() {
+            if state.selected >= 1 && bind_idx < slots.len() {
                 let mut conflict_idx: Option<usize> = None;
                 for (i, slot) in slots.iter().enumerate() {
-                    if i != state.selected && slot.as_str() == key_string.as_str() {
+                    if i != bind_idx && slot.as_str() == key_string.as_str() {
                         state.conflict_message = Some(format!("Swapped with {}", binding_names[i]));
                         state.conflict_timer = 90;
                         conflict_idx = Some(i);
                         break;
                     }
                 }
-                let old_value = std::mem::replace(slots[state.selected], key_string);
+                let old_value = std::mem::replace(slots[bind_idx], key_string);
                 if let Some(ci) = conflict_idx {
                     *slots[ci] = old_value;
                 }
@@ -15196,8 +15455,31 @@ fn step_input_rebind_capture(
     } else {
         let bind_idx = state.selected.saturating_sub(1).min(5);
         if let Some(ref mut g) = gilrs {
+            let start_btn = gilrs_button_from_binding_name(&state.bindings.controller_p1.start)
+                .unwrap_or(Button::Start);
+            let select_btn = gilrs_button_from_binding_name(&state.bindings.controller_p1.select)
+                .unwrap_or(Button::Select);
+            let start_select_cancel = g.gamepads().any(|(_, gp)| {
+                gp.is_connected() && gp.is_pressed(start_btn) && gp.is_pressed(select_btn)
+            });
+            if start_select_cancel {
+                while g.next_event().is_some() {}
+                state.waiting_for_input = false;
+                state.capture_timer = 0;
+                state.conflict_message = Some("REBIND CANCELED".to_string());
+                state.conflict_timer = 60;
+                return Some(MenuSound::Back);
+            }
             while let Some(event) = g.next_event() {
                 if let gilrs::EventType::ButtonPressed(btn, _) = event.event {
+                    if btn == Button::Mode {
+                        while g.next_event().is_some() {}
+                        state.waiting_for_input = false;
+                        state.capture_timer = 0;
+                        state.conflict_message = Some("REBIND CANCELED".to_string());
+                        state.conflict_timer = 60;
+                        return Some(MenuSound::Back);
+                    }
                     let button_string = gilrs_button_to_string(btn);
                     let ctrl = if state.tab == 2 {
                         &mut state.bindings.controller_p1
@@ -15236,18 +15518,21 @@ fn step_input_rebind_capture(
 
     if captured {
         state.waiting_for_input = false;
+        state.capture_timer = 0;
         config.input_bindings = state.bindings.clone();
         config.controller_ab_default_applied = true;
+        config.keyboard_turbo_ui_default_applied = true;
         persist_config_target(config, explicit_config_path, save_default_config);
         return Some(MenuSound::Confirm);
     }
 
     if cancel_capture || window.is_key_pressed(Key::Escape, KeyRepeat::No) {
         state.waiting_for_input = false;
+        state.capture_timer = 0;
         return Some(MenuSound::Back);
     }
 
-    None
+    tick_input_rebind_timeout(state)
 }
 
 fn main() {
@@ -15765,14 +16050,14 @@ fn main() {
                 current_rom_name = game_name;
                 current_rom_path = rom_path;
                 game_ui.reset_for_eject();
-                (game_ui.prev_pad_l_held, game_ui.prev_pad_r_held) = poll_connected_gamepad_lr(
+                let (l1, r1, _, _) = poll_connected_gamepad_shoulders(
                     &mut gilrs,
                     &config.input_bindings.controller_p1,
                     true,
                 );
-                game_ui
-                    .shoulder_state
-                    .suppress_until_release(game_ui.prev_pad_l_held, game_ui.prev_pad_r_held);
+                game_ui.prev_pad_l_held = l1;
+                game_ui.prev_pad_r_held = r1;
+                game_ui.shoulder_state.suppress_until_release(l1, r1);
                 game_ui.sync_slots_for_loaded_rom(
                     &save_state_dir(),
                     &current_rom_path,
@@ -16091,6 +16376,11 @@ fn main() {
                         Button::North,
                         Button::Start,
                         Button::Select,
+                        Button::Mode,
+                        Button::LeftTrigger,
+                        Button::RightTrigger,
+                        Button::LeftTrigger2,
+                        Button::RightTrigger2,
                         Button::DPadUp,
                         Button::DPadDown,
                         Button::DPadLeft,
@@ -17199,6 +17489,11 @@ fn main() {
                             &mut glass_intensity,
                             Some(&mut crt_tables),
                             false,
+                            if prompt_mode == InputPromptMode::Gamepad {
+                                2
+                            } else {
+                                0
+                            },
                         );
                         if config.tv_cabinet_theme != prev_tv_theme {
                             rebuild_tv_frame_bg(
@@ -17685,6 +17980,7 @@ fn main() {
                                 InputSettingsStepOutcome::Stay => {}
                                 InputSettingsStepOutcome::StartRebind => {
                                     state.waiting_for_input = true;
+                                    state.capture_timer = INPUT_REBIND_TIMEOUT_FRAMES;
                                 }
                                 InputSettingsStepOutcome::ExitToSettings => {
                                     menu.submenu = Some(SubMenu::Settings {
@@ -17725,7 +18021,10 @@ fn main() {
                         }
                         match step {
                             SubMenuStepResult::Stay => {
-                                if (input.confirm || (input.delete && prev_selected == 2))
+                                if (input.confirm
+                                    || input.scan_library
+                                    || input.toggle_vkb
+                                    || ((input.delete || input.favorite) && prev_selected == 2))
                                     && sound_cooldown == 0
                                 {
                                     play_menu_sound(
@@ -17833,20 +18132,23 @@ fn main() {
                         } else if input.back {
                             cancel_import = true;
                         } else if input.backspace {
-                            if let Some(parent) =
-                                browser.current_dir.parent().map(Path::to_path_buf)
+                            if let Some(parent) = browser
+                                .current_dir
+                                .parent()
+                                .filter(|p| !p.as_os_str().is_empty())
+                                .map(Path::to_path_buf)
                             {
-                                if !parent.as_os_str().is_empty() {
-                                    browser.navigate_to(&parent);
-                                    play_menu_sound(
-                                        &mut producer,
-                                        MenuSound::Back,
-                                        actual_sample_rate,
-                                        audio_volume as f32 / 100.0,
-                                    );
-                                    menu.cursor_timer = 0;
-                                    menu.cursor_visible = true;
-                                }
+                                browser.navigate_to(&parent);
+                                play_menu_sound(
+                                    &mut producer,
+                                    MenuSound::Back,
+                                    actual_sample_rate,
+                                    audio_volume as f32 / 100.0,
+                                );
+                                menu.cursor_timer = 0;
+                                menu.cursor_visible = true;
+                            } else {
+                                cancel_import = true;
                             }
                         }
 
@@ -18178,16 +18480,14 @@ fn main() {
                                         current_rom_name = game_name;
                                         current_rom_path = path_str.clone();
                                         game_ui.reset_for_eject();
-                                        (game_ui.prev_pad_l_held, game_ui.prev_pad_r_held) =
-                                            poll_connected_gamepad_lr(
-                                                &mut gilrs,
-                                                &config.input_bindings.controller_p1,
-                                                true,
-                                            );
-                                        game_ui.shoulder_state.suppress_until_release(
-                                            game_ui.prev_pad_l_held,
-                                            game_ui.prev_pad_r_held,
+                                        let (l1, r1, _, _) = poll_connected_gamepad_shoulders(
+                                            &mut gilrs,
+                                            &config.input_bindings.controller_p1,
+                                            true,
                                         );
+                                        game_ui.prev_pad_l_held = l1;
+                                        game_ui.prev_pad_r_held = r1;
+                                        game_ui.shoulder_state.suppress_until_release(l1, r1);
                                         game_ui.sync_slots_for_loaded_rom(
                                             &saves_dir,
                                             &current_rom_path,
@@ -18790,7 +19090,7 @@ fn main() {
                                     game_ui.submenu = PauseSubMenu::None;
                                     game_ui.confirm_reset = false;
                                     overlay_message =
-                                        Some("GAME RESET (L+R/BKSP:UNDO)".to_string());
+                                        Some("GAME RESET (L2/L+R/BS:UNDO)".to_string());
                                     overlay_timer = 90;
                                 }
                                 DesktopMenuAction::QuickSaveState => {
@@ -18827,37 +19127,68 @@ fn main() {
                                     overlay_timer = 90;
                                 }
                                 DesktopMenuAction::QuickLoadLastState => {
-                                    match execute_quick_load_preferred(
-                                        &mut game_ui,
-                                        bus,
-                                        cpu,
-                                        &saves_dir,
-                                        &current_rom_path,
-                                        &config,
-                                    ) {
-                                        Ok(slot) => {
-                                            rewind_buffer.clear();
-                                            vcr_rewind.cancel();
-                                            crt_glow_scratch.reset_afterglow();
-                                            game_ui.paused = false;
-                                            game_ui.submenu = PauseSubMenu::None;
-                                            game_ui.confirm_reset = false;
-                                            overlay_message = Some(format!("STATE {slot} LOADED"));
-                                            play_menu_sound(
-                                                &mut producer,
-                                                MenuSound::Confirm,
-                                                actual_sample_rate,
-                                                audio_volume as f32 / 100.0,
-                                            );
-                                        }
-                                        Err(()) => {
-                                            overlay_message = Some("NO SAVED STATE".to_string());
-                                            play_menu_sound(
-                                                &mut producer,
-                                                MenuSound::Error,
-                                                actual_sample_rate,
-                                                audio_volume as f32 / 100.0,
-                                            );
+                                    if !game_ui.paused
+                                        || !matches!(game_ui.submenu, PauseSubMenu::None)
+                                    {
+                                        vcr_rewind.cancel();
+                                        game_ui.open_pause(&config, &saves_dir, &current_rom_path);
+                                        game_ui.current_save_slot = game_ui
+                                            .last_saved_slot
+                                            .or_else(|| {
+                                                find_latest_saved_slot(
+                                                    &saves_dir,
+                                                    &current_rom_path,
+                                                    &config,
+                                                )
+                                            })
+                                            .unwrap_or(game_ui.current_save_slot)
+                                            .clamp(1, 5);
+                                        game_ui.pause_selected = PauseMainItem::LoadState as usize;
+                                        overlay_message =
+                                            Some("PAUSE: PRESS OK TO LOAD".to_string());
+                                        play_menu_sound(
+                                            &mut producer,
+                                            MenuSound::Cursor,
+                                            actual_sample_rate,
+                                            audio_volume as f32 / 100.0,
+                                        );
+                                    } else {
+                                        let pre_load = rewind_buffer.capture_snapshot(bus, cpu);
+                                        match execute_quick_load_preferred(
+                                            &mut game_ui,
+                                            bus,
+                                            cpu,
+                                            &saves_dir,
+                                            &current_rom_path,
+                                            &config,
+                                        ) {
+                                            Ok(slot) => {
+                                                rewind_buffer.commit_snapshot(pre_load);
+                                                vcr_rewind.cancel();
+                                                crt_glow_scratch.reset_afterglow();
+                                                game_ui.paused = false;
+                                                game_ui.submenu = PauseSubMenu::None;
+                                                game_ui.confirm_reset = false;
+                                                overlay_message =
+                                                    Some(format!("STATE {slot} LOADED (REW:UNDO)"));
+                                                play_menu_sound(
+                                                    &mut producer,
+                                                    MenuSound::Confirm,
+                                                    actual_sample_rate,
+                                                    audio_volume as f32 / 100.0,
+                                                );
+                                            }
+                                            Err(()) => {
+                                                rewind_buffer.recycle_buf(pre_load);
+                                                overlay_message =
+                                                    Some("NO SAVED STATE".to_string());
+                                                play_menu_sound(
+                                                    &mut producer,
+                                                    MenuSound::Error,
+                                                    actual_sample_rate,
+                                                    audio_volume as f32 / 100.0,
+                                                );
+                                            }
                                         }
                                     }
                                     overlay_timer = 90;
@@ -18911,112 +19242,128 @@ fn main() {
                                     game_ui.pause_vkb.open,
                                 )
                             };
-                            let (pad_l_held, pad_r_held) = poll_connected_gamepad_lr(
+                            let (pad_l1_held, pad_r1_held, _, _) = poll_connected_gamepad_shoulders(
                                 &mut gilrs,
                                 &config.input_bindings.controller_p1,
                                 false,
                             );
-                            let lr_action = resolve_in_game_lr_state_action(
-                                pad_l_held,
-                                pad_r_held,
-                                game_ui.prev_pad_l_held,
-                                game_ui.prev_pad_r_held,
-                                window.is_key_pressed(Key::L, KeyRepeat::No),
-                                window.is_key_pressed(Key::R, KeyRepeat::No),
-                                mod_held,
-                                shift_held,
-                                alt_held,
-                                text_entry_active,
-                                &config.input_bindings,
-                            );
-                            game_ui.prev_pad_l_held = pad_l_held;
-                            game_ui.prev_pad_r_held = pad_r_held;
-                            game_ui.prev_pad_pause_combo = false;
+                            let (pad_mode_held, pad_start_held, pad_select_held) =
+                                if let Some(ref g) = gilrs {
+                                    if let Some((_, gp)) =
+                                        g.gamepads().find(|(_, gp)| gp.is_connected())
+                                    {
+                                        let st = compiled_bindings
+                                            .controller_p1
+                                            .start
+                                            .is_some_and(|b| gp.is_pressed(b));
+                                        let sel = compiled_bindings
+                                            .controller_p1
+                                            .select
+                                            .is_some_and(|b| gp.is_pressed(b));
+                                        (gp.is_pressed(Button::Mode), st, sel)
+                                    } else {
+                                        (false, false, false)
+                                    }
+                                } else {
+                                    (false, false, false)
+                                };
+                            game_ui.prev_pad_l_held = pad_l1_held;
+                            game_ui.prev_pad_r_held = pad_r1_held;
+                            game_ui.prev_pad_pause_combo = pad_mode_held;
                             vcr_rewind.cancel();
                             game_ui
                                 .shoulder_state
-                                .suppress_until_release(pad_l_held, pad_r_held);
+                                .suppress_until_release(pad_l1_held, pad_r1_held);
 
-                            if let Some(hotkey) = lr_action {
-                                match hotkey {
-                                    InGameStateHotkey::SaveState => {
-                                        match execute_quick_save(
-                                            &mut game_ui,
-                                            bus,
-                                            cpu,
-                                            &saves_dir,
-                                            &current_rom_path,
-                                            &config,
-                                        ) {
-                                            Ok(slot) => {
-                                                game_ui.paused = false;
-                                                game_ui.submenu = PauseSubMenu::None;
-                                                game_ui.confirm_reset = false;
-                                                overlay_message =
-                                                    Some(format!("STATE {slot} SAVED"));
-                                                play_menu_sound(
-                                                    &mut producer,
-                                                    MenuSound::Confirm,
-                                                    actual_sample_rate,
-                                                    audio_volume as f32 / 100.0,
+                            let mut pause_resumed_by_pad = false;
+                            if !pad_mode_held {
+                                game_ui.pause_guide_latched = false;
+                            }
+                            if !text_entry_active {
+                                if pad_mode_held && !game_ui.pause_guide_latched {
+                                    game_ui.paused = false;
+                                    game_ui.submenu = PauseSubMenu::None;
+                                    game_ui.confirm_reset = false;
+                                    game_ui.pause_guide_latched = true;
+                                    game_ui.prev_pad_pause_combo = true;
+                                    overlay_message = Some("RESUMED".to_string());
+                                    overlay_timer = 45;
+                                    play_menu_sound(
+                                        &mut producer,
+                                        MenuSound::Back,
+                                        actual_sample_rate,
+                                        audio_volume as f32 / 100.0,
+                                    );
+                                    pause_resumed_by_pad = true;
+                                } else if pad_start_held && pad_select_held {
+                                    input.confirm = false;
+                                    input.select = false;
+                                    if !game_ui.pause_start_select_latched {
+                                        game_ui.start_select_tap_frames += 1;
+                                        game_ui.quit_hold_frames += 1;
+                                        if game_ui.quit_hold_frames >= 60 {
+                                            if config_save_debounce > 0 {
+                                                persist_config_target(
+                                                    &config,
+                                                    explicit_config_path_buf.as_deref(),
+                                                    save_default_config,
                                                 );
+                                                config_save_debounce = 0;
                                             }
-                                            Err(()) => {
-                                                overlay_message = Some("SAVE FAILED".to_string());
-                                                play_menu_sound(
-                                                    &mut producer,
-                                                    MenuSound::Error,
-                                                    actual_sample_rate,
-                                                    audio_volume as f32 / 100.0,
-                                                );
-                                            }
+                                            rewind_buffer.clear();
+                                            vcr_rewind.cancel();
+                                            let menu = eject_game_to_metaos(
+                                                &mut game_bus,
+                                                &mut game_cpu,
+                                                &config,
+                                                &mut favorites_valid,
+                                                &mut recents_valid,
+                                                &mut netplay,
+                                                &mut script_engine,
+                                                &mut game_ui,
+                                                &mut repeat_tracker,
+                                                &mut achievement_engine,
+                                                &mut recorder,
+                                                &mut rom_sha256,
+                                                &mut current_rom_name,
+                                                &mut current_rom_path,
+                                                true,
+                                            );
+                                            emulator_state = EmulatorState::Menu(menu);
+                                            window_title = version_banner();
+                                            window.set_title(&window_title);
+                                            continue;
                                         }
-                                        overlay_timer = 90;
                                     }
-                                    InGameStateHotkey::LoadState => {
-                                        match execute_quick_load_preferred(
-                                            &mut game_ui,
-                                            bus,
-                                            cpu,
-                                            &saves_dir,
-                                            &current_rom_path,
-                                            &config,
-                                        ) {
-                                            Ok(slot) => {
-                                                rewind_buffer.clear();
-                                                vcr_rewind.cancel();
-                                                crt_glow_scratch.reset_afterglow();
-                                                game_ui.paused = false;
-                                                game_ui.submenu = PauseSubMenu::None;
-                                                game_ui.confirm_reset = false;
-                                                overlay_message =
-                                                    Some(format!("STATE {slot} LOADED"));
-                                                play_menu_sound(
-                                                    &mut producer,
-                                                    MenuSound::Confirm,
-                                                    actual_sample_rate,
-                                                    audio_volume as f32 / 100.0,
-                                                );
-                                            }
-                                            Err(()) => {
-                                                overlay_message =
-                                                    Some("NO SAVED STATE".to_string());
-                                                play_menu_sound(
-                                                    &mut producer,
-                                                    MenuSound::Error,
-                                                    actual_sample_rate,
-                                                    audio_volume as f32 / 100.0,
-                                                );
-                                            }
-                                        }
-                                        overlay_timer = 90;
+                                } else {
+                                    if !game_ui.pause_start_select_latched
+                                        && (1..=30).contains(&game_ui.start_select_tap_frames)
+                                    {
+                                        game_ui.paused = false;
+                                        game_ui.submenu = PauseSubMenu::None;
+                                        game_ui.confirm_reset = false;
+                                        overlay_message = Some("RESUMED".to_string());
+                                        overlay_timer = 45;
+                                        play_menu_sound(
+                                            &mut producer,
+                                            MenuSound::Back,
+                                            actual_sample_rate,
+                                            audio_volume as f32 / 100.0,
+                                        );
+                                        pause_resumed_by_pad = true;
                                     }
+                                    game_ui.pause_start_select_latched = false;
+                                    game_ui.start_select_tap_frames = 0;
+                                    game_ui.quit_hold_frames = 0;
                                 }
+                            } else if !pad_start_held || !pad_select_held {
+                                game_ui.pause_start_select_latched = false;
+                                game_ui.start_select_tap_frames = 0;
+                                game_ui.quit_hold_frames = 0;
+                            }
+
+                            if pause_resumed_by_pad {
                             } else {
-                                if !text_entry_active {
-                                    input.page_up = false;
-                                    input.page_down = false;
-                                }
                                 if !mod_held && !alt_held && !text_entry_active {
                                     if window.is_key_pressed(Key::Minus, KeyRepeat::Yes)
                                         && !is_key_bound_to_any_joypad(
@@ -19112,7 +19459,7 @@ fn main() {
                                 )) = game_ui.submenu
                                 {
                                     if state.waiting_for_input {
-                                        if let Some(snd) = step_input_rebind_capture(
+                                        let rebind_sound = step_input_rebind_capture(
                                             state,
                                             &window,
                                             &mut gilrs,
@@ -19120,7 +19467,19 @@ fn main() {
                                             explicit_config_path_buf.as_deref(),
                                             save_default_config,
                                             mouse_input.back,
-                                        ) {
+                                        );
+                                        if !state.waiting_for_input {
+                                            if pad_mode_held {
+                                                game_ui.pause_guide_latched = true;
+                                                game_ui.prev_pad_pause_combo = true;
+                                            }
+                                            if pad_start_held && pad_select_held {
+                                                game_ui.pause_start_select_latched = true;
+                                                game_ui.start_select_tap_frames = 0;
+                                                game_ui.quit_hold_frames = 0;
+                                            }
+                                        }
+                                        if let Some(snd) = rebind_sound {
                                             play_menu_sound(
                                                 &mut producer,
                                                 snd,
@@ -19140,6 +19499,7 @@ fn main() {
                                         input.merge(panel_mi);
                                     }
 
+                                    game_ui.active_prompt_mode = prompt_mode;
                                     let step_res = step_pause_ui_interaction(
                                         &mut game_ui,
                                         &input,
@@ -19245,9 +19605,20 @@ fn main() {
                                             audio_volume as f32 / 100.0,
                                         );
                                     }
-                                    if !step_res.eject_to_metaos && !mod_held && !text_entry_active
+                                    if !step_res.eject_to_metaos
+                                        && !mod_held
+                                        && !shift_held
+                                        && !alt_held
+                                        && !text_entry_active
                                     {
-                                        if window.is_key_pressed(Key::F5, KeyRepeat::No) {
+                                        let at_top_pause =
+                                            matches!(game_ui.submenu, PauseSubMenu::None);
+                                        let kb_pause_save = at_top_pause
+                                            && (window.is_key_pressed(Key::F5, KeyRepeat::No)
+                                                || (window.is_key_pressed(Key::R, KeyRepeat::No)
+                                                    && !compiled_bindings
+                                                        .is_key_bound_any(Key::R)));
+                                        if kb_pause_save {
                                             match execute_quick_save(
                                                 &mut game_ui,
                                                 bus,
@@ -19281,38 +19652,72 @@ fn main() {
                                             }
                                             overlay_timer = 90;
                                         } else if window.is_key_pressed(Key::F9, KeyRepeat::No) {
-                                            match execute_quick_load_preferred(
-                                                &mut game_ui,
-                                                bus,
-                                                cpu,
-                                                &saves_dir,
-                                                &current_rom_path,
-                                                &config,
-                                            ) {
-                                                Ok(slot) => {
-                                                    rewind_buffer.clear();
-                                                    vcr_rewind.cancel();
-                                                    crt_glow_scratch.reset_afterglow();
-                                                    game_ui.paused = false;
-                                                    game_ui.submenu = PauseSubMenu::None;
-                                                    overlay_message =
-                                                        Some(format!("STATE {slot} LOADED"));
-                                                    play_menu_sound(
-                                                        &mut producer,
-                                                        MenuSound::Confirm,
-                                                        actual_sample_rate,
-                                                        audio_volume as f32 / 100.0,
-                                                    );
-                                                }
-                                                Err(()) => {
-                                                    overlay_message =
-                                                        Some("NO SAVED STATE".to_string());
-                                                    play_menu_sound(
-                                                        &mut producer,
-                                                        MenuSound::Error,
-                                                        actual_sample_rate,
-                                                        audio_volume as f32 / 100.0,
-                                                    );
+                                            if !at_top_pause {
+                                                vcr_rewind.cancel();
+                                                game_ui.open_pause(
+                                                    &config,
+                                                    &saves_dir,
+                                                    &current_rom_path,
+                                                );
+                                                game_ui.current_save_slot = game_ui
+                                                    .last_saved_slot
+                                                    .or_else(|| {
+                                                        find_latest_saved_slot(
+                                                            &saves_dir,
+                                                            &current_rom_path,
+                                                            &config,
+                                                        )
+                                                    })
+                                                    .unwrap_or(game_ui.current_save_slot)
+                                                    .clamp(1, 5);
+                                                game_ui.pause_selected =
+                                                    PauseMainItem::LoadState as usize;
+                                                overlay_message =
+                                                    Some("PAUSE: PRESS OK TO LOAD".to_string());
+                                                play_menu_sound(
+                                                    &mut producer,
+                                                    MenuSound::Cursor,
+                                                    actual_sample_rate,
+                                                    audio_volume as f32 / 100.0,
+                                                );
+                                            } else {
+                                                let pre_load =
+                                                    rewind_buffer.capture_snapshot(bus, cpu);
+                                                match execute_quick_load_preferred(
+                                                    &mut game_ui,
+                                                    bus,
+                                                    cpu,
+                                                    &saves_dir,
+                                                    &current_rom_path,
+                                                    &config,
+                                                ) {
+                                                    Ok(slot) => {
+                                                        rewind_buffer.commit_snapshot(pre_load);
+                                                        vcr_rewind.cancel();
+                                                        crt_glow_scratch.reset_afterglow();
+                                                        game_ui.paused = false;
+                                                        game_ui.submenu = PauseSubMenu::None;
+                                                        overlay_message = Some(format!(
+                                                            "STATE {slot} LOADED (REW:UNDO)"
+                                                        ));
+                                                        play_menu_sound(
+                                                            &mut producer,
+                                                            MenuSound::Confirm,
+                                                            actual_sample_rate,
+                                                            audio_volume as f32 / 100.0,
+                                                        );
+                                                    }
+                                                    Err(()) => {
+                                                        rewind_buffer.recycle_buf(pre_load);
+                                                        overlay_message =
+                                                            Some("NO SAVED STATE".to_string());
+                                                        play_menu_sound(
+                                                            &mut producer,
+                                                            MenuSound::Error,
+                                                            actual_sample_rate,
+                                                            audio_volume as f32 / 100.0,
+                                                        );
+                                                    }
                                                 }
                                             }
                                             overlay_timer = 90;
@@ -19355,7 +19760,26 @@ fn main() {
                             }
                         } else {
                             let mut help_dismissed_this_frame = false;
+                            let mut gamepad_help_dismiss = false;
                             if game_ui.show_help && !toggled_help_via_menu {
+                                if let Some(ref mut g) = gilrs {
+                                    while let Some(ev) = g.next_event() {
+                                        if let gilrs::EventType::ButtonPressed(btn, _) = ev.event {
+                                            if matches!(
+                                                btn,
+                                                Button::South
+                                                    | Button::East
+                                                    | Button::West
+                                                    | Button::North
+                                                    | Button::Start
+                                                    | Button::Select
+                                                    | Button::Mode
+                                            ) {
+                                                gamepad_help_dismiss = true;
+                                            }
+                                        }
+                                    }
+                                }
                                 let keys_pressed = window.get_keys_pressed(KeyRepeat::No);
                                 let p1_b_key = minifb_key_from_binding_name(
                                     &config.input_bindings.keyboard_p1.b,
@@ -19365,6 +19789,7 @@ fn main() {
                                     p1_b_key,
                                     mouse_left_click,
                                     mouse_right_click,
+                                    gamepad_help_dismiss,
                                 ) {
                                     game_ui.show_help = false;
                                     help_dismissed_this_frame = true;
@@ -19387,15 +19812,30 @@ fn main() {
                                 &mut stick_state_p1,
                                 &mut stick_state_p2,
                                 &mut game_ui.p2_keyboard_active,
+                                &mut game_ui.p2_idle_frames,
                                 netplay.is_connected(),
                             );
-                            let (pad_rewinding, pad_lr_action) = if game_ui.show_help {
+                            if help_dismissed_this_frame {
+                                game_ui.start_select_tap_frames = 0;
+                                game_ui.quit_hold_frames = 0;
+                                game_ui.prev_pad_pause_combo = pad.guide_held;
                                 game_ui
                                     .shoulder_state
-                                    .suppress_until_release(pad.l_held, pad.r_held);
-                                (false, None)
+                                    .suppress_until_release(pad.l1_held, pad.r1_held);
+                            }
+                            let (chord_rewinding, pad_lr_action) =
+                                if game_ui.show_help || help_dismissed_this_frame {
+                                    game_ui
+                                        .shoulder_state
+                                        .suppress_until_release(pad.l1_held, pad.r1_held);
+                                    (false, None)
+                                } else {
+                                    game_ui.shoulder_state.step(pad.l1_held, pad.r1_held)
+                                };
+                            let pad_rewinding = if game_ui.show_help || help_dismissed_this_frame {
+                                false
                             } else {
-                                game_ui.shoulder_state.step(pad.l_held, pad.r_held)
+                                chord_rewinding || pad.l2_held
                             };
                             let kb_rewinding = !game_ui.show_help
                                 && !mod_held
@@ -19554,7 +19994,13 @@ fn main() {
                                 }
                                 vcr_rewind.tick_idle();
 
-                                let fast_forward = window.is_key_down(Key::Tab);
+                                let kb_fast_forward = !mod_held
+                                    && !alt_held
+                                    && window.is_key_down(Key::Tab)
+                                    && !compiled_bindings.is_key_bound_any(Key::Tab);
+                                let fast_forward = !game_ui.show_help
+                                    && !netplay.is_connected()
+                                    && (kb_fast_forward || pad.r2_held);
                                 let frame_count = if fast_forward { 4 } else { 1 };
                                 let base_clock = if config.region == "pal" {
                                     1_662_607.0
@@ -19695,7 +20141,13 @@ fn main() {
                                 }
                             } else {
                                 if (1..=30).contains(&game_ui.start_select_tap_frames) {
+                                    vcr_rewind.cancel();
+                                    game_ui
+                                        .shoulder_state
+                                        .suppress_until_release(pad.l1_held, pad.r1_held);
                                     game_ui.open_pause(&config, &saves_dir, &current_rom_path);
+                                    game_ui.pause_guide_latched = pad.guide_held;
+                                    game_ui.pause_start_select_latched = false;
                                     play_menu_sound(
                                         &mut producer,
                                         MenuSound::Confirm,
@@ -19707,7 +20159,7 @@ fn main() {
                                 game_ui.start_select_tap_frames = 0;
                             }
 
-                            // F5 quick save, F9 load selected/last saved state
+                            // F5 quick save; F9 opens Pause focused on LoadState for safe confirmation
                             if !mod_held && window.is_key_pressed(Key::F5, KeyRepeat::No) {
                                 match execute_quick_save(
                                     &mut game_ui,
@@ -19738,38 +20190,38 @@ fn main() {
                                 }
                                 overlay_timer = 90;
                             }
-                            if !mod_held && window.is_key_pressed(Key::F9, KeyRepeat::No) {
-                                match execute_quick_load_preferred(
-                                    &mut game_ui,
-                                    bus,
-                                    cpu,
-                                    &saves_dir,
-                                    &current_rom_path,
-                                    &config,
-                                ) {
-                                    Ok(slot) => {
-                                        rewind_buffer.clear();
-                                        vcr_rewind.cancel();
-                                        crt_glow_scratch.reset_afterglow();
-                                        overlay_message = Some(format!("STATE {slot} LOADED"));
-                                        play_menu_sound(
-                                            &mut producer,
-                                            MenuSound::Confirm,
-                                            actual_sample_rate,
-                                            audio_volume as f32 / 100.0,
-                                        );
-                                    }
-                                    Err(()) => {
-                                        overlay_message = Some("NO SAVED STATE".to_string());
-                                        play_menu_sound(
-                                            &mut producer,
-                                            MenuSound::Error,
-                                            actual_sample_rate,
-                                            audio_volume as f32 / 100.0,
-                                        );
-                                    }
-                                }
+                            if !mod_held
+                                && !game_ui.show_help
+                                && window.is_key_pressed(Key::F9, KeyRepeat::No)
+                            {
+                                vcr_rewind.cancel();
+                                game_ui
+                                    .shoulder_state
+                                    .suppress_until_release(pad.l1_held, pad.r1_held);
+                                game_ui.open_pause(&config, &saves_dir, &current_rom_path);
+                                game_ui.current_save_slot = game_ui
+                                    .last_saved_slot
+                                    .or_else(|| {
+                                        find_latest_saved_slot(
+                                            &saves_dir,
+                                            &current_rom_path,
+                                            &config,
+                                        )
+                                    })
+                                    .unwrap_or(game_ui.current_save_slot)
+                                    .clamp(1, 5);
+                                game_ui.pause_selected = PauseMainItem::LoadState as usize;
+                                game_ui.pause_guide_latched = pad.guide_held;
+                                game_ui.pause_start_select_latched =
+                                    pad.start_held && pad.select_held;
+                                overlay_message = Some("PAUSE: PRESS OK TO LOAD".to_string());
                                 overlay_timer = 90;
+                                play_menu_sound(
+                                    &mut producer,
+                                    MenuSound::Cursor,
+                                    actual_sample_rate,
+                                    audio_volume as f32 / 100.0,
+                                );
                             }
 
                             // F8 screenshot
@@ -19831,7 +20283,7 @@ fn main() {
                                     cpu.reset(bus);
                                     crt_glow_scratch.reset_afterglow();
                                     overlay_message =
-                                        Some("GAME RESET (L+R/BKSP:UNDO)".to_string());
+                                        Some("GAME RESET (L2/L+R/BS:UNDO)".to_string());
                                     overlay_timer = 90;
                                     play_menu_sound(
                                         &mut producer,
@@ -19968,105 +20420,64 @@ fn main() {
                                 }
                             }
 
-                            // Direct state hotkeys (rising-edge triggered at any time in game):
-                            // - Controller L/R taps go through `shoulder_state` so Hold L+R triggers VCR Rewind
-                            // - Unbound keyboard R/L remain instant save/load triggers
+                            // Direct state hotkeys (safe pause-only Load State):
+                            // - Controller R1 tap (via `shoulder_state`) saves state; L1 never loads
+                            // - Hold L2/LT or Hold L1+R1 triggers VCR Rewind; Hold R2/RT triggers Fast-Forward
+                            // - Unbound keyboard R remains instant Save; L never loads during gameplay
                             // - Guide/Home: Open Pause & Quick Actions Menu
                             {
-                                let allow_kb_lr = !mod_held && !shift_held && !alt_held;
-                                let kb_load = allow_kb_lr
-                                    && window.is_key_pressed(Key::L, KeyRepeat::No)
-                                    && !compiled_bindings.is_key_bound_any(Key::L);
-                                let kb_save = allow_kb_lr
+                                let allow_kb_r = !mod_held && !shift_held && !alt_held;
+                                let kb_save = allow_kb_r
                                     && window.is_key_pressed(Key::R, KeyRepeat::No)
                                     && !compiled_bindings.is_key_bound_any(Key::R);
-                                let kb_lr_action = match (kb_load, kb_save) {
-                                    (true, false) => Some(InGameStateHotkey::LoadState),
-                                    (false, true) => Some(InGameStateHotkey::SaveState),
-                                    _ => None,
-                                };
-                                let lr_action = pad_lr_action.or(kb_lr_action);
+                                let want_save =
+                                    matches!(pad_lr_action, Some(InGameStateHotkey::SaveState))
+                                        || kb_save;
                                 let pad_pause_combo = pad.guide_held;
                                 let prev_pause_combo = game_ui.prev_pad_pause_combo;
-                                game_ui.prev_pad_l_held = pad.l_held;
-                                game_ui.prev_pad_r_held = pad.r_held;
+                                game_ui.prev_pad_l_held = pad.l1_held;
+                                game_ui.prev_pad_r_held = pad.r1_held;
                                 game_ui.prev_pad_pause_combo = pad_pause_combo;
 
-                                match lr_action {
-                                    Some(InGameStateHotkey::SaveState) => {
-                                        match execute_quick_save(
-                                            &mut game_ui,
-                                            bus,
-                                            cpu,
-                                            &saves_dir,
-                                            &current_rom_path,
-                                            &config,
-                                        ) {
-                                            Ok(slot) => {
-                                                overlay_message =
-                                                    Some(format!("STATE {slot} SAVED"));
-                                                play_menu_sound(
-                                                    &mut producer,
-                                                    MenuSound::Confirm,
-                                                    actual_sample_rate,
-                                                    audio_volume as f32 / 100.0,
-                                                );
-                                            }
-                                            Err(()) => {
-                                                overlay_message = Some("SAVE FAILED".to_string());
-                                                play_menu_sound(
-                                                    &mut producer,
-                                                    MenuSound::Error,
-                                                    actual_sample_rate,
-                                                    audio_volume as f32 / 100.0,
-                                                );
-                                            }
+                                if want_save {
+                                    match execute_quick_save(
+                                        &mut game_ui,
+                                        bus,
+                                        cpu,
+                                        &saves_dir,
+                                        &current_rom_path,
+                                        &config,
+                                    ) {
+                                        Ok(slot) => {
+                                            overlay_message = Some(format!("STATE {slot} SAVED"));
+                                            play_menu_sound(
+                                                &mut producer,
+                                                MenuSound::Confirm,
+                                                actual_sample_rate,
+                                                audio_volume as f32 / 100.0,
+                                            );
                                         }
-                                        overlay_timer = 90;
-                                    }
-                                    Some(InGameStateHotkey::LoadState) => {
-                                        match execute_quick_load_preferred(
-                                            &mut game_ui,
-                                            bus,
-                                            cpu,
-                                            &saves_dir,
-                                            &current_rom_path,
-                                            &config,
-                                        ) {
-                                            Ok(slot) => {
-                                                rewind_buffer.clear();
-                                                vcr_rewind.cancel();
-                                                crt_glow_scratch.reset_afterglow();
-                                                overlay_message =
-                                                    Some(format!("STATE {slot} LOADED"));
-                                                play_menu_sound(
-                                                    &mut producer,
-                                                    MenuSound::Confirm,
-                                                    actual_sample_rate,
-                                                    audio_volume as f32 / 100.0,
-                                                );
-                                            }
-                                            Err(()) => {
-                                                overlay_message =
-                                                    Some("NO SAVED STATE".to_string());
-                                                play_menu_sound(
-                                                    &mut producer,
-                                                    MenuSound::Error,
-                                                    actual_sample_rate,
-                                                    audio_volume as f32 / 100.0,
-                                                );
-                                            }
+                                        Err(()) => {
+                                            overlay_message = Some("SAVE FAILED".to_string());
+                                            play_menu_sound(
+                                                &mut producer,
+                                                MenuSound::Error,
+                                                actual_sample_rate,
+                                                audio_volume as f32 / 100.0,
+                                            );
                                         }
-                                        overlay_timer = 90;
                                     }
-                                    None => {}
+                                    overlay_timer = 90;
                                 }
                                 if pad_pause_combo && !prev_pause_combo {
                                     vcr_rewind.cancel();
                                     game_ui
                                         .shoulder_state
-                                        .suppress_until_release(pad.l_held, pad.r_held);
+                                        .suppress_until_release(pad.l1_held, pad.r1_held);
                                     game_ui.open_pause(&config, &saves_dir, &current_rom_path);
+                                    game_ui.pause_guide_latched = true;
+                                    game_ui.pause_start_select_latched =
+                                        pad.start_held && pad.select_held;
                                     play_menu_sound(
                                         &mut producer,
                                         MenuSound::Confirm,
@@ -20098,8 +20509,11 @@ fn main() {
                                 vcr_rewind.cancel();
                                 game_ui
                                     .shoulder_state
-                                    .suppress_until_release(pad.l_held, pad.r_held);
+                                    .suppress_until_release(pad.l1_held, pad.r1_held);
                                 game_ui.open_pause(&config, &saves_dir, &current_rom_path);
+                                game_ui.pause_guide_latched = pad.guide_held;
+                                game_ui.pause_start_select_latched =
+                                    pad.start_held && pad.select_held;
                                 play_menu_sound(
                                     &mut producer,
                                     MenuSound::Confirm,
@@ -20710,8 +21124,10 @@ fn option_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 struct InGamePadSignals {
     start_held: bool,
     select_held: bool,
-    l_held: bool,
-    r_held: bool,
+    l1_held: bool,
+    r1_held: bool,
+    l2_held: bool,
+    r2_held: bool,
     guide_held: bool,
 }
 
@@ -20839,8 +21255,10 @@ fn handle_input(
     stick_state_p1: &mut AnalogStickState,
     stick_state_p2: &mut AnalogStickState,
     p2_keyboard_active: &mut bool,
+    p2_idle_frames: &mut u16,
     netplay_connected: bool,
 ) -> InGamePadSignals {
+    const P2_IDLE_RECOVERY_FRAMES: u16 = 900; // ~15s at 60 fps
     let turbo_active = (frame_counter / 2).is_multiple_of(2); // ~15Hz: ON 2 frames, OFF 2 frames
 
     let mut input_pair = input_bindings.keyboard_pair(|key| window.is_key_down(key), turbo_active);
@@ -20852,8 +21270,37 @@ fn handle_input(
             .keyboard_p2
             .turbo_b
             .is_some_and(|k| window.is_key_down(k));
-    if p2_turbo_down {
+    let p2_action_down =
+        input_pair.p2.a || input_pair.p2.b || input_pair.p2.start || input_pair.p2.select;
+    let p2_non_arrow_dir_down = [
+        (input_bindings.keyboard_p2.up, input_pair.p2.up, Key::Up),
+        (
+            input_bindings.keyboard_p2.down,
+            input_pair.p2.down,
+            Key::Down,
+        ),
+        (
+            input_bindings.keyboard_p2.left,
+            input_pair.p2.left,
+            Key::Left,
+        ),
+        (
+            input_bindings.keyboard_p2.right,
+            input_pair.p2.right,
+            Key::Right,
+        ),
+    ]
+    .iter()
+    .any(|(bind, pressed, arrow)| *pressed && *bind != Some(*arrow));
+    if p2_action_down || p2_turbo_down || p2_non_arrow_dir_down {
         *p2_keyboard_active = true;
+        *p2_idle_frames = 0;
+    } else if *p2_keyboard_active {
+        *p2_idle_frames = p2_idle_frames.saturating_add(1);
+        if *p2_idle_frames >= P2_IDLE_RECOVERY_FRAMES {
+            *p2_keyboard_active = false;
+            *p2_idle_frames = 0;
+        }
     }
     let raw_arrows = DirectionalInput {
         up: window.is_key_down(Key::Up),
@@ -20867,8 +21314,10 @@ fn handle_input(
         p2_keyboard_active,
         netplay_connected,
     );
-    let mut l_trigger = false;
-    let mut r_trigger = false;
+    let mut l1_held = false;
+    let mut r1_held = false;
+    let mut l2_held = false;
+    let mut r2_held = false;
     let mut guide_held = false;
 
     // Controllers - Poll gamepad events and read state
@@ -20891,8 +21340,20 @@ fn handle_input(
             );
             guide_held = gamepad.is_pressed(Button::Mode);
             input_pair.p1.merge(polled.state);
-            l_trigger |= polled.left_trigger;
-            r_trigger |= polled.right_trigger;
+            l1_held |= polled.left_bumper;
+            r1_held |= polled.right_bumper;
+            l2_held |= polled.left_trigger2;
+            r2_held |= polled.right_trigger2;
+            let left_z = gamepad.axis_data(Axis::LeftZ).map_or(0.0, |d| d.value());
+            let right_z = gamepad.axis_data(Axis::RightZ).map_or(0.0, |d| d.value());
+            apply_analog_trigger_axes(
+                left_z,
+                right_z,
+                input_bindings.controller_p1.unbound_lt2,
+                input_bindings.controller_p1.unbound_rt2,
+                &mut l2_held,
+                &mut r2_held,
+            );
         }
 
         // Player 2 controller
@@ -20915,8 +21376,10 @@ fn handle_input(
     InGamePadSignals {
         start_held: input_pair.p1.start,
         select_held: input_pair.p1.select,
-        l_held: l_trigger,
-        r_held: r_trigger,
+        l1_held,
+        r1_held,
+        l2_held,
+        r2_held,
         guide_held,
     }
 }
@@ -23299,6 +23762,7 @@ mod tests {
                         tab: 2,
                         selected: 0,
                         waiting_for_input: false,
+                        capture_timer: 0,
                         bindings: InputBindings::default(),
                         conflict_message: None,
                         conflict_timer: 0,
@@ -23541,20 +24005,17 @@ mod tests {
                 tab: 0,
                 selected: 0,
                 waiting_for_input: false,
+                capture_timer: 0,
                 bindings: InputBindings::default(),
                 conflict_message: Some("CONFLICT DETECTED!".to_string()),
                 conflict_timer: 60,
             };
             for tab in 0..4u8 {
                 input_state.tab = tab;
-                let max_sel = if tab < 2 { 11 } else { 9 };
+                let max_sel = if tab < 2 { 12 } else { 9 };
                 for sel in 0..=max_sel {
                     input_state.selected = sel;
-                    input_state.waiting_for_input = if tab < 2 {
-                        sel == 0 && tab % 2 == 1
-                    } else {
-                        sel == 1 && tab % 2 == 1
-                    };
+                    input_state.waiting_for_input = sel == 1 && tab % 2 == 1;
                     render_input_settings(&mut fb, &input_state, true, false, &prompts);
                     assert_fullscreen_frame_intact(&fb, &format!("InputSettings[tab={tab}:{sel}]"));
                 }
@@ -24106,6 +24567,7 @@ mod tests {
                 &mut glass,
                 Some(&mut crt_tables),
                 false,
+                0,
             );
             assert_eq!(vol, 75);
             assert_eq!(cfg.audio_volume, 75);
@@ -24377,6 +24839,7 @@ mod tests {
                 tab: 2,
                 selected: 0, // LAYOUT preset row on controller tab
                 waiting_for_input: false,
+                capture_timer: 0,
                 bindings: cfg.input_bindings.clone(),
                 conflict_message: None,
                 conflict_timer: 0,
@@ -24473,11 +24936,13 @@ mod tests {
                 &[Key::Escape],
                 Some(Key::J),
                 false,
+                false,
                 false
             ));
             assert!(should_dismiss_help_overlay(
                 &[Key::Enter],
                 Some(Key::J),
+                false,
                 false,
                 false
             ));
@@ -24485,19 +24950,48 @@ mod tests {
                 &[Key::F12],
                 Some(Key::J),
                 false,
+                false,
                 false
             ));
             assert!(should_dismiss_help_overlay(
                 &[Key::J],
                 Some(Key::J),
                 false,
+                false,
                 false
             ));
-            assert!(should_dismiss_help_overlay(&[], Some(Key::J), true, false));
-            assert!(should_dismiss_help_overlay(&[], Some(Key::J), false, true));
+            assert!(should_dismiss_help_overlay(
+                &[],
+                Some(Key::J),
+                true,
+                false,
+                false
+            ));
+            assert!(should_dismiss_help_overlay(
+                &[],
+                Some(Key::J),
+                false,
+                true,
+                false
+            ));
+            assert!(should_dismiss_help_overlay(
+                &[],
+                Some(Key::J),
+                false,
+                false,
+                true
+            ));
             assert!(!should_dismiss_help_overlay(
                 &[Key::W],
                 Some(Key::J),
+                false,
+                false,
+                false
+            ));
+            assert!(!should_dismiss_help_overlay(
+                &[],
+                Some(Key::J),
+                false,
                 false,
                 false
             ));
@@ -24811,6 +25305,7 @@ mod tests {
                         &mut glass,
                         Some(&mut refs),
                         false,
+                        0,
                     )
                 };
                 assert_eq!(cfg.video_filter_preset(), expected);
@@ -24866,50 +25361,59 @@ mod tests {
         fn controller_menu_mapping_matches_configured_face_bindings_across_presets() {
             let direct = ControllerBindings::direct_ab();
             assert_eq!(
-                map_menu_gamepad_button(Button::East, &direct, false),
+                map_menu_gamepad_button(Button::East, &direct, MenuInputContext::Standard, false),
                 MenuGamepadAction::Confirm
             );
             assert_eq!(
-                map_menu_gamepad_button(Button::South, &direct, false),
+                map_menu_gamepad_button(Button::South, &direct, MenuInputContext::Standard, false),
                 MenuGamepadAction::Back
             );
             assert_eq!(
-                map_menu_gamepad_button(Button::North, &direct, false),
+                map_menu_gamepad_button(Button::North, &direct, MenuInputContext::Standard, false),
                 MenuGamepadAction::ToggleVkb
             );
             assert_eq!(
-                map_menu_gamepad_button(Button::West, &direct, false),
+                map_menu_gamepad_button(
+                    Button::North,
+                    &direct,
+                    MenuInputContext::FolderBrowser,
+                    false
+                ),
+                MenuGamepadAction::LinkRom
+            );
+            assert_eq!(
+                map_menu_gamepad_button(Button::West, &direct, MenuInputContext::Standard, false),
                 MenuGamepadAction::Favorite
             );
             assert_eq!(
-                map_menu_gamepad_button(Button::North, &direct, true),
+                map_menu_gamepad_button(Button::North, &direct, MenuInputContext::LiveSearch, true),
                 MenuGamepadAction::VkbSpace
             );
             assert_eq!(
-                map_menu_gamepad_button(Button::West, &direct, true),
+                map_menu_gamepad_button(Button::West, &direct, MenuInputContext::LiveSearch, true),
                 MenuGamepadAction::Backspace
             );
             assert_eq!(
-                map_menu_gamepad_button(Button::Start, &direct, true),
+                map_menu_gamepad_button(Button::Start, &direct, MenuInputContext::LiveSearch, true),
                 MenuGamepadAction::VkbSubmit
             );
 
             // Alt B/Y (Modern) maps South -> Confirm and East -> Back to match visible A/B labels.
             let alt = ControllerBindings::alt_by();
             assert_eq!(
-                map_menu_gamepad_button(Button::South, &alt, false),
+                map_menu_gamepad_button(Button::South, &alt, MenuInputContext::Standard, false),
                 MenuGamepadAction::Confirm
             );
             assert_eq!(
-                map_menu_gamepad_button(Button::East, &alt, false),
+                map_menu_gamepad_button(Button::East, &alt, MenuInputContext::Standard, false),
                 MenuGamepadAction::Back
             );
             assert_eq!(
-                map_menu_gamepad_button(Button::South, &alt, true),
+                map_menu_gamepad_button(Button::South, &alt, MenuInputContext::LiveSearch, true),
                 MenuGamepadAction::Confirm
             );
             assert_eq!(
-                map_menu_gamepad_button(Button::East, &alt, true),
+                map_menu_gamepad_button(Button::East, &alt, MenuInputContext::LiveSearch, true),
                 MenuGamepadAction::Back
             );
 
@@ -24921,11 +25425,11 @@ mod tests {
             };
             assert_eq!(custom.layout_preset(), ControllerLayoutPreset::Custom);
             assert_eq!(
-                map_menu_gamepad_button(Button::West, &custom, false),
+                map_menu_gamepad_button(Button::West, &custom, MenuInputContext::Standard, false),
                 MenuGamepadAction::Confirm
             );
             assert_eq!(
-                map_menu_gamepad_button(Button::North, &custom, false),
+                map_menu_gamepad_button(Button::North, &custom, MenuInputContext::Standard, false),
                 MenuGamepadAction::Back
             );
         }
@@ -25307,6 +25811,7 @@ mod tests {
                     &mut glass,
                     Some(&mut refs),
                     false,
+                    0,
                 );
                 assert_eq!(cfg.tv_cabinet_theme, expected);
                 assert_eq!(sound, Some(PauseSoundEvent::Confirm));
@@ -25327,6 +25832,7 @@ mod tests {
                     &mut glass,
                     Some(&mut refs),
                     false,
+                    0,
                 );
             }
             assert_eq!(cfg.tv_cabinet_theme, TvCabinetTheme::CharcoalXbr1990);
@@ -25345,6 +25851,7 @@ mod tests {
                     &mut glass,
                     Some(&mut refs),
                     false,
+                    0,
                 );
             }
             assert_eq!(cfg.tv_cabinet_theme, TvCabinetTheme::AnthraciteVisor1992);
@@ -25810,201 +26317,17 @@ mod tests {
         }
 
         #[test]
-        fn in_game_lr_state_hotkeys_work_anytime_and_respect_modifiers_vkb_and_custom_bindings() {
+        fn joypad_binding_guard_detects_custom_l_and_r_assignments() {
             let default_bindings = InputBindings::default();
             assert!(!is_key_bound_to_any_joypad(&default_bindings, Key::L));
             assert!(!is_key_bound_to_any_joypad(&default_bindings, Key::R));
+            assert!(is_key_bound_to_any_joypad(&default_bindings, Key::U));
+            assert!(is_key_bound_to_any_joypad(&default_bindings, Key::I));
 
-            // Direct gamepad L loads state and R saves state on rising edge without needing Select
-            assert_eq!(
-                resolve_in_game_lr_state_action(
-                    true,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    &default_bindings,
-                ),
-                Some(InGameStateHotkey::LoadState)
-            );
-            assert_eq!(
-                resolve_in_game_lr_state_action(
-                    false,
-                    true,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    &default_bindings,
-                ),
-                Some(InGameStateHotkey::SaveState)
-            );
-            // Holding gamepad L or R across frames does not auto-repeat
-            assert_eq!(
-                resolve_in_game_lr_state_action(
-                    true,
-                    false,
-                    true,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    &default_bindings,
-                ),
-                None
-            );
-            // Simultaneous rising L+R cancels out instead of colliding
-            assert_eq!(
-                resolve_in_game_lr_state_action(
-                    true,
-                    true,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    &default_bindings,
-                ),
-                None
-            );
-
-            // Direct keyboard L loads state and R saves state when unmodified & unbound
-            assert_eq!(
-                resolve_in_game_lr_state_action(
-                    false,
-                    false,
-                    false,
-                    false,
-                    true,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    &default_bindings,
-                ),
-                Some(InGameStateHotkey::LoadState)
-            );
-            assert_eq!(
-                resolve_in_game_lr_state_action(
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    true,
-                    false,
-                    false,
-                    false,
-                    false,
-                    &default_bindings,
-                ),
-                Some(InGameStateHotkey::SaveState)
-            );
-
-            // Modifiers (Ctrl/Cmd+R reset, Shift+R record, Ctrl/Cmd+L shelf, Alt) suppress bare L/R
-            assert_eq!(
-                resolve_in_game_lr_state_action(
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    true,
-                    true,
-                    false,
-                    false,
-                    false,
-                    &default_bindings,
-                ),
-                None
-            );
-            assert_eq!(
-                resolve_in_game_lr_state_action(
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    true,
-                    false,
-                    true,
-                    false,
-                    false,
-                    &default_bindings,
-                ),
-                None
-            );
-
-            // Active Pause VKB / text entry suppresses both keyboard and controller L/R
-            assert_eq!(
-                resolve_in_game_lr_state_action(
-                    true,
-                    false,
-                    false,
-                    false,
-                    true,
-                    false,
-                    false,
-                    false,
-                    false,
-                    true,
-                    &default_bindings,
-                ),
-                None
-            );
-
-            // Custom joypad binding using L on P2 suppresses keyboard L state-load while preserving gamepad L
             let mut custom_bindings = default_bindings;
             custom_bindings.keyboard_p2.right = "L".to_string();
             assert!(is_key_bound_to_any_joypad(&custom_bindings, Key::L));
-            assert_eq!(
-                resolve_in_game_lr_state_action(
-                    false,
-                    false,
-                    false,
-                    false,
-                    true,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    &custom_bindings,
-                ),
-                None
-            );
-            assert_eq!(
-                resolve_in_game_lr_state_action(
-                    true,
-                    false,
-                    false,
-                    false,
-                    true,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    &custom_bindings,
-                ),
-                Some(InGameStateHotkey::LoadState)
-            );
+            assert!(!is_key_bound_to_any_joypad(&custom_bindings, Key::R));
         }
 
         #[test]
@@ -26089,6 +26412,18 @@ mod tests {
                         text.len()
                     );
                 }
+                assert!(
+                    p.vkb_search_footer.len() <= 52,
+                    "{label}.vkb_search_footer exceeds 52 mini chars ({} chars): {:?}",
+                    p.vkb_search_footer.len(),
+                    p.vkb_search_footer
+                );
+                assert!(
+                    p.vkb_modal_footer.len() <= 46,
+                    "{label}.vkb_modal_footer exceeds 46 mini chars ({} chars): {:?}",
+                    p.vkb_modal_footer.len(),
+                    p.vkb_modal_footer
+                );
             };
 
             let mut cfg = EmulatorConfig::default();
@@ -26098,6 +26433,7 @@ mod tests {
             assert_eq!(kb.back, "ESC");
             assert_eq!(kb.fav, "F");
             assert_eq!(kb.next, "TAB");
+            assert_eq!(kb.search, "SEARCH: / OR CLICK");
 
             cfg.input_bindings
                 .controller_p1
@@ -26271,7 +26607,7 @@ mod tests {
             if let PauseSubMenu::Settings(PauseSettingsScreen::Input(ref mut st)) = ui.submenu {
                 st.tab = 0;
                 st.bindings.keyboard_p1.a = "Q".to_string();
-                st.selected = 10; // RESET DEFAULTS on keyboard tab
+                st.selected = 11; // RESET DEFAULTS on keyboard tab
             } else {
                 panic!("expected PauseSettingsScreen::Input");
             }
@@ -26503,6 +26839,7 @@ mod tests {
                 tab: 0,
                 selected: 0,
                 waiting_for_input: true,
+                capture_timer: 0,
                 bindings: cfg.input_bindings.clone(),
                 conflict_message: None,
                 conflict_timer: 0,
@@ -26664,6 +27001,7 @@ mod tests {
                     &mut glass,
                     Some(&mut refs),
                     false,
+                    0,
                 )
             };
             assert_eq!(
@@ -27092,16 +27430,13 @@ mod tests {
             assert_eq!(s.step(true, true), (true, None));
             assert_eq!(s.step(false, false), (false, None));
 
-            // Quick single L tap (< 5 frames) fires LoadState on release.
+            // Quick single L1 tap (< 5 frames) is inert (pause-only load state).
             let mut s = GamepadShoulderState::default();
             assert_eq!(s.step(true, false), (false, None));
             assert_eq!(s.step(true, false), (false, None));
-            assert_eq!(
-                s.step(false, false),
-                (false, Some(InGameStateHotkey::LoadState))
-            );
+            assert_eq!(s.step(false, false), (false, None));
 
-            // Quick single R tap (< 5 frames) fires SaveState on release.
+            // Quick single R1 tap (< 5 frames) fires SaveState on release.
             let mut s = GamepadShoulderState::default();
             assert_eq!(s.step(false, true), (false, None));
             assert_eq!(
@@ -27109,16 +27444,13 @@ mod tests {
                 (false, Some(InGameStateHotkey::SaveState))
             );
 
-            // Held single L (>= 5 frames) fires once and latches without repeat.
+            // Held single L1 (>= 5 frames) stays inert and latches without firing load state.
             let mut s = GamepadShoulderState::default();
             assert_eq!(s.step(true, false), (false, None));
             assert_eq!(s.step(true, false), (false, None));
             assert_eq!(s.step(true, false), (false, None));
             assert_eq!(s.step(true, false), (false, None));
-            assert_eq!(
-                s.step(true, false),
-                (false, Some(InGameStateHotkey::LoadState))
-            );
+            assert_eq!(s.step(true, false), (false, None));
             assert_eq!(s.step(true, false), (false, None));
             assert_eq!(s.step(true, true), (false, None));
             assert_eq!(s.step(false, false), (false, None));
@@ -27302,6 +27634,361 @@ mod tests {
                     );
                 }
             }
+        }
+
+        #[test]
+        fn pause_load_state_snapshots_rewind_and_discards_on_empty_slot() {
+            let root = ui_temp_dir("pause-load-rewind-undo");
+            let _ = fs::create_dir_all(&root);
+            let mut cfg = EmulatorConfig::default();
+            let mut bus = make_state_test_bus();
+            let mut cpu = Cpu::new();
+            cpu.pc = 0x8123;
+            bus.cpu_write(0x0010, 0x55);
+
+            let mut rewind = RewindBuffer::new();
+            let mut ui = GameUiState::new();
+            ui.paused = true;
+            ui.current_save_slot = 1;
+            ui.pause_selected = PauseMainItem::LoadState as usize;
+            let mut fav_v = Vec::new();
+            let mut rec_v = Vec::new();
+            let mut netplay = NetplaySession::new();
+            let mut script_engine = None;
+            let mut recorder = InputRecording::new([0u8; 32]);
+            let mut port_in = String::new();
+            let mut ip_in = String::new();
+            let confirm = MenuInput {
+                confirm: true,
+                ..Default::default()
+            };
+
+            // Loading an empty slot must preserve a full rewind buffer and pending_audio intact.
+            rewind.max_snapshots = 2;
+            cpu.pc = 0x7001;
+            rewind.push_immediate(&bus, &cpu);
+            cpu.pc = 0x7002;
+            rewind.push_immediate(&bus, &cpu);
+            rewind.pending_audio.extend_from_slice(&[0.25, -0.5]);
+            cpu.pc = 0x8123;
+            let empty_res = step_pause_ui_interaction(
+                &mut ui,
+                &confirm,
+                &[],
+                &mut bus,
+                &mut cpu,
+                &mut cfg,
+                &mut fav_v,
+                &mut rec_v,
+                &mut netplay,
+                &mut script_engine,
+                None,
+                &mut recorder,
+                &mut port_in,
+                &mut ip_in,
+                "oxide-test",
+                TEST_GAME_VIRTUAL_PATH,
+                &root,
+                None,
+                false,
+                Some(&mut rewind),
+            );
+            assert_eq!(empty_res.sound, Some(PauseSoundEvent::Error));
+            assert!(ui.paused);
+            assert_eq!(rewind.snapshots.len(), 2);
+            assert_eq!(rewind.pending_audio, vec![0.25, -0.5]);
+
+            // Save slot 1 at early state, then advance RAM/PC before confirming LoadState.
+            assert_eq!(
+                execute_quick_save(&mut ui, &bus, &cpu, &root, TEST_GAME_VIRTUAL_PATH, &cfg),
+                Ok(1)
+            );
+            cpu.pc = 0x89AB;
+            bus.cpu_write(0x0010, 0x99);
+
+            let load_res = step_pause_ui_interaction(
+                &mut ui,
+                &confirm,
+                &[],
+                &mut bus,
+                &mut cpu,
+                &mut cfg,
+                &mut fav_v,
+                &mut rec_v,
+                &mut netplay,
+                &mut script_engine,
+                None,
+                &mut recorder,
+                &mut port_in,
+                &mut ip_in,
+                "oxide-test",
+                TEST_GAME_VIRTUAL_PATH,
+                &root,
+                None,
+                false,
+                Some(&mut rewind),
+            );
+            assert_eq!(load_res.sound, Some(PauseSoundEvent::Confirm));
+            assert!(!ui.paused);
+            assert_eq!(cpu.pc, 0x8123);
+            assert_eq!(bus.cpu_ram()[0x10], 0x55);
+            assert_eq!(rewind.snapshots.len(), 2);
+
+            // Rewind restores the exact pre-load snapshot.
+            assert!(rewind.pop_frame(&mut bus, &mut cpu));
+            assert_eq!(cpu.pc, 0x89AB);
+            assert_eq!(bus.cpu_ram()[0x10], 0x99);
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn rom_shelf_uses_standard_nav_when_unfocused_focuses_on_slash_and_closes_vkb_on_esc() {
+            let root = ui_temp_dir("rom-shelf-nav-vkb");
+            let _ = fs::create_dir_all(&root);
+            let mut cfg = EmulatorConfig::default();
+            let romdb = RomDatabase::new();
+            let mut shelf = RomShelfState::open(&cfg, &romdb, &root);
+            let mut menu = MenuState::new();
+            menu.submenu = Some(SubMenu::RomShelf(shelf.clone()));
+            assert_eq!(menu.input_context(), MenuInputContext::Standard);
+
+            // While unfocused and empty, WASD + J/K map to menu directions/actions.
+            let kb_wasd = oxidenes::config::KeyboardBindings::wasd_jk();
+            let mut repeat = RepeatTracker::new();
+            let mi_down = build_menu_input_with_gamepad_dirs(
+                menu.input_context(),
+                &[Key::S],
+                &[],
+                &[Key::S],
+                false,
+                false,
+                false,
+                &kb_wasd,
+                (false, false, false, false),
+                &mut repeat,
+            );
+            assert!(mi_down.down);
+            assert!(mi_down.typed_text.is_empty());
+
+            // Slash focuses search without typing into query immediately.
+            let mut repeat_slash = RepeatTracker::new();
+            let mi_slash = build_menu_input_with_gamepad_dirs(
+                menu.input_context(),
+                &[Key::Slash],
+                &[],
+                &[Key::Slash],
+                false,
+                false,
+                false,
+                &kb_wasd,
+                (false, false, false, false),
+                &mut repeat_slash,
+            );
+            assert!(mi_slash.focus_search);
+            let mut fav_v = Vec::new();
+            let mut rec_v = Vec::new();
+            let (focus_res, _) = step_rom_shelf_input(
+                &mut shelf, &mi_slash, &mut cfg, None, false, &mut fav_v, &mut rec_v, &romdb,
+                &root, None,
+            );
+            assert!(matches!(focus_res, SubMenuStepResult::Stay));
+            assert!(shelf.search_focused);
+
+            menu.submenu = Some(SubMenu::RomShelf(shelf.clone()));
+            assert_eq!(menu.input_context(), MenuInputContext::LiveSearch);
+
+            // Physical Escape (vkb_cancel) closes VKB in one press without leaving RomShelf.
+            shelf.vkb.open_with_mode(VkbMode::Search);
+            let esc_mi = MenuInput {
+                vkb_cancel: true,
+                back: true,
+                ..Default::default()
+            };
+            let (esc_res, _) = step_rom_shelf_input(
+                &mut shelf, &esc_mi, &mut cfg, None, false, &mut fav_v, &mut rec_v, &romdb, &root,
+                None,
+            );
+            assert!(matches!(esc_res, SubMenuStepResult::Stay));
+            assert!(!shelf.vkb.open);
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn folder_browser_and_rom_library_support_gamepad_parity_actions() {
+            let root = ui_temp_dir("browser-lib-gamepad");
+            let sub = root.join("nested");
+            let _ = fs::create_dir_all(&sub);
+            let mut cfg = EmulatorConfig {
+                watch_directories: vec![sub.to_string_lossy().to_string()],
+                ..Default::default()
+            };
+            let romdb = RomDatabase::new();
+
+            // FileBrowser maps Button::North to LinkRom under FolderBrowser context.
+            let direct = ControllerBindings::direct_ab();
+            assert_eq!(
+                map_menu_gamepad_button(
+                    Button::North,
+                    &direct,
+                    MenuInputContext::FolderBrowser,
+                    false
+                ),
+                MenuGamepadAction::LinkRom
+            );
+
+            // RomLibrary North (toggle_vkb) triggers scan and West (favorite) on row 2 clears watch folders.
+            let mut lib = RomLibraryState::new(2);
+            let clear_mi = MenuInput {
+                favorite: true,
+                ..Default::default()
+            };
+            let clear_res =
+                step_rom_library_input(&mut lib, &clear_mi, &mut cfg, None, false, &romdb, None);
+            assert!(matches!(clear_res, SubMenuStepResult::Stay));
+            assert!(cfg.watch_directories.is_empty());
+
+            let scan_mi = MenuInput {
+                toggle_vkb: true,
+                ..Default::default()
+            };
+            let scan_res =
+                step_rom_library_input(&mut lib, &scan_mi, &mut cfg, None, false, &romdb, None);
+            assert!(matches!(scan_res, SubMenuStepResult::Stay));
+            assert!(lib
+                .status_message
+                .as_deref()
+                .is_some_and(|m| m.contains("LINKED")));
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn pause_vkb_moves_cursor_with_physical_arrow_keys() {
+            let root = ui_temp_dir("pause-vkb-arrows");
+            let _ = fs::create_dir_all(&root);
+            let mut cfg = EmulatorConfig::default();
+            let mut bus = make_state_test_bus();
+            let mut cpu = Cpu::new();
+            let mut ui = GameUiState::new();
+            ui.paused = true;
+            ui.submenu = PauseSubMenu::Cheats {
+                selected: 0,
+                input_mode: true,
+                input_buffer: String::new(),
+                message: None,
+                message_timer: 0,
+            };
+            ui.pause_vkb.open_with_mode(VkbMode::GameGenie);
+            let mut fav_v = Vec::new();
+            let mut rec_v = Vec::new();
+            let mut netplay = NetplaySession::new();
+            let mut script_engine = None;
+            let mut recorder = InputRecording::new([0u8; 32]);
+            let mut port_in = String::new();
+            let mut ip_in = String::new();
+
+            let down = MenuInput {
+                down: true,
+                ..Default::default()
+            };
+            // Physical Key::Down appears in text_keys from get_keys_pressed(KeyRepeat::Yes).
+            let _ = step_pause_ui_interaction(
+                &mut ui,
+                &down,
+                &[Key::Down],
+                &mut bus,
+                &mut cpu,
+                &mut cfg,
+                &mut fav_v,
+                &mut rec_v,
+                &mut netplay,
+                &mut script_engine,
+                None,
+                &mut recorder,
+                &mut port_in,
+                &mut ip_in,
+                "oxide-test",
+                TEST_GAME_VIRTUAL_PATH,
+                &root,
+                None,
+                false,
+                None,
+            );
+            assert_eq!(ui.pause_vkb.row, 1);
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn input_settings_cycles_keyboard_presets_switches_tabs_and_times_out_capture() {
+            let mut cfg = EmulatorConfig::default();
+            let mut st = InputSettingsState {
+                tab: 0,
+                selected: 0,
+                waiting_for_input: false,
+                capture_timer: 0,
+                bindings: cfg.input_bindings.clone(),
+                conflict_message: None,
+                conflict_timer: 0,
+            };
+
+            let right = MenuInput {
+                right: true,
+                ..Default::default()
+            };
+            let _ = step_input_settings_nav(&mut st, &right, &mut cfg, None, false);
+            assert_eq!(
+                st.bindings.keyboard_p1.p1_layout_preset(),
+                KeyboardLayoutPreset::ArrowsZx
+            );
+            let _ = step_input_settings_nav(&mut st, &right, &mut cfg, None, false);
+            assert_eq!(
+                st.bindings.keyboard_p1.p1_layout_preset(),
+                KeyboardLayoutPreset::WasdJk
+            );
+
+            // Switch to KB P2 tab from row 7 using page_down, then cycle P2 preset row 0.
+            st.selected = 7;
+            let pd = MenuInput {
+                page_down: true,
+                ..Default::default()
+            };
+            let _ = step_input_settings_nav(&mut st, &pd, &mut cfg, None, false);
+            assert_eq!(st.tab, 1);
+            assert_eq!(st.selected, 0);
+            let _ = step_input_settings_nav(&mut st, &right, &mut cfg, None, false);
+            assert_eq!(
+                st.bindings.keyboard_p2.p2_layout_preset(),
+                KeyboardP2LayoutPreset::IjklPeriodComma
+            );
+
+            // Switch back with page_up from row 7.
+            st.selected = 7;
+            let pu = MenuInput {
+                page_up: true,
+                ..Default::default()
+            };
+            let _ = step_input_settings_nav(&mut st, &pu, &mut cfg, None, false);
+            assert_eq!(st.tab, 0);
+            assert_eq!(st.selected, 0);
+
+            // Gamepad rebind capture cancels automatically after INPUT_REBIND_TIMEOUT_FRAMES.
+            st.tab = 2;
+            st.selected = 1;
+            st.waiting_for_input = true;
+            st.capture_timer = INPUT_REBIND_TIMEOUT_FRAMES;
+            for _ in 0..(INPUT_REBIND_TIMEOUT_FRAMES - 1) {
+                assert!(tick_input_rebind_timeout(&mut st).is_none());
+                assert!(st.waiting_for_input);
+            }
+            assert!(matches!(
+                tick_input_rebind_timeout(&mut st),
+                Some(MenuSound::Back)
+            ));
+            assert!(!st.waiting_for_input);
+            assert_eq!(st.capture_timer, 0);
         }
     }
 }

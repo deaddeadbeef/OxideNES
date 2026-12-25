@@ -138,6 +138,10 @@ pub struct OsHostInputSnapshot<'a> {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PolledControllerInput {
     pub state: JoypadInputState,
+    pub left_bumper: bool,
+    pub right_bumper: bool,
+    pub left_trigger2: bool,
+    pub right_trigger2: bool,
     pub left_trigger: bool,
     pub right_trigger: bool,
     pub dpad: DirectionalInput,
@@ -507,22 +511,50 @@ pub fn is_controller_button_bound(bindings: &ControllerBindings, target: GilrsBu
     .any(|name| gilrs_button_from_binding_name(name) == Some(target))
 }
 
-pub fn unbound_controller_lr_triggers<F>(
+pub fn unbound_controller_shoulders<F>(
     bindings: &ControllerBindings,
     mut is_button_pressed: F,
+) -> (bool, bool, bool, bool)
+where
+    F: FnMut(GilrsButton) -> bool,
+{
+    let l1 = !is_controller_button_bound(bindings, GilrsButton::LeftTrigger)
+        && is_button_pressed(GilrsButton::LeftTrigger);
+    let r1 = !is_controller_button_bound(bindings, GilrsButton::RightTrigger)
+        && is_button_pressed(GilrsButton::RightTrigger);
+    let l2 = !is_controller_button_bound(bindings, GilrsButton::LeftTrigger2)
+        && is_button_pressed(GilrsButton::LeftTrigger2);
+    let r2 = !is_controller_button_bound(bindings, GilrsButton::RightTrigger2)
+        && is_button_pressed(GilrsButton::RightTrigger2);
+    (l1, r1, l2, r2)
+}
+
+#[inline]
+pub fn apply_analog_trigger_axes(
+    left_z: f32,
+    right_z: f32,
+    unbound_lt2: bool,
+    unbound_rt2: bool,
+    l2: &mut bool,
+    r2: &mut bool,
+) {
+    if unbound_lt2 && left_z > 0.45 {
+        *l2 = true;
+    }
+    if unbound_rt2 && right_z > 0.45 {
+        *r2 = true;
+    }
+}
+
+pub fn unbound_controller_lr_triggers<F>(
+    bindings: &ControllerBindings,
+    is_button_pressed: F,
 ) -> (bool, bool)
 where
     F: FnMut(GilrsButton) -> bool,
 {
-    let l = (!is_controller_button_bound(bindings, GilrsButton::LeftTrigger)
-        && is_button_pressed(GilrsButton::LeftTrigger))
-        || (!is_controller_button_bound(bindings, GilrsButton::LeftTrigger2)
-            && is_button_pressed(GilrsButton::LeftTrigger2));
-    let r = (!is_controller_button_bound(bindings, GilrsButton::RightTrigger)
-        && is_button_pressed(GilrsButton::RightTrigger))
-        || (!is_controller_button_bound(bindings, GilrsButton::RightTrigger2)
-            && is_button_pressed(GilrsButton::RightTrigger2));
-    (l, r)
+    let (l1, r1, l2, r2) = unbound_controller_shoulders(bindings, is_button_pressed);
+    (l1 || l2, r1 || r2)
 }
 
 pub fn controller_state_from_gilrs_poll<F>(
@@ -555,13 +587,17 @@ where
         left_stick,
         turbo_active,
     );
-    let (left_trigger, right_trigger) =
-        unbound_controller_lr_triggers(bindings, &mut is_button_pressed);
+    let (left_bumper, right_bumper, left_trigger2, right_trigger2) =
+        unbound_controller_shoulders(bindings, &mut is_button_pressed);
 
     PolledControllerInput {
         state,
-        left_trigger,
-        right_trigger,
+        left_bumper,
+        right_bumper,
+        left_trigger2,
+        right_trigger2,
+        left_trigger: left_bumper || left_trigger2,
+        right_trigger: right_bumper || right_trigger2,
         dpad,
         left_stick,
     }
@@ -901,14 +937,18 @@ impl CompiledControllerBindings {
         if turbo_active && self.turbo_b.is_some_and(&mut is_button_pressed) {
             state.b = true;
         }
-        let left_trigger = (self.unbound_lt && is_button_pressed(GilrsButton::LeftTrigger))
-            || (self.unbound_lt2 && is_button_pressed(GilrsButton::LeftTrigger2));
-        let right_trigger = (self.unbound_rt && is_button_pressed(GilrsButton::RightTrigger))
-            || (self.unbound_rt2 && is_button_pressed(GilrsButton::RightTrigger2));
+        let left_bumper = self.unbound_lt && is_button_pressed(GilrsButton::LeftTrigger);
+        let right_bumper = self.unbound_rt && is_button_pressed(GilrsButton::RightTrigger);
+        let left_trigger2 = self.unbound_lt2 && is_button_pressed(GilrsButton::LeftTrigger2);
+        let right_trigger2 = self.unbound_rt2 && is_button_pressed(GilrsButton::RightTrigger2);
         PolledControllerInput {
             state,
-            left_trigger,
-            right_trigger,
+            left_bumper,
+            right_bumper,
+            left_trigger2,
+            right_trigger2,
+            left_trigger: left_bumper || left_trigger2,
+            right_trigger: right_bumper || right_trigger2,
             dpad,
             left_stick,
         }

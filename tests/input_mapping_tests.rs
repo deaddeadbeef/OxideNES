@@ -404,3 +404,64 @@ fn custom_bound_triggers_are_excluded_from_lr_signals_while_unbound_sibling_trig
         (false, true)
     );
 }
+
+#[test]
+fn decoupled_shoulders_separate_bumpers_from_analog_triggers() {
+    use oxidenes::input_mapping::{unbound_controller_shoulders, CompiledInputBindings};
+
+    let bindings = InputBindings::default();
+    let compiled = CompiledInputBindings::from_bindings(&bindings);
+    let mut stick = AnalogStickState::default();
+
+    let l2_poll = controller_state_from_gilrs_poll(
+        &bindings.controller_p1,
+        |b| b == Button::LeftTrigger2,
+        0.0,
+        0.0,
+        &mut stick,
+        false,
+    );
+    assert!(!l2_poll.left_bumper && !l2_poll.right_bumper);
+    assert!(l2_poll.left_trigger2 && !l2_poll.right_trigger2);
+    assert!(l2_poll.left_trigger && !l2_poll.right_trigger);
+
+    let r2_fast = compiled.poll_controller(
+        false,
+        |b| b == Button::RightTrigger2,
+        0.0,
+        0.0,
+        &mut stick,
+        false,
+    );
+    assert!(!r2_fast.left_bumper && !r2_fast.right_bumper);
+    assert!(!r2_fast.left_trigger2 && r2_fast.right_trigger2);
+    assert!(!r2_fast.left_trigger && r2_fast.right_trigger);
+
+    let l1_r1 = unbound_controller_shoulders(&bindings.controller_p1, |b| {
+        b == Button::LeftTrigger || b == Button::RightTrigger
+    });
+    assert_eq!(l1_r1, (true, true, false, false));
+
+    let mut custom = bindings.controller_p1.clone();
+    custom.turbo_a = "RightTrigger2".to_string();
+    assert_eq!(
+        unbound_controller_shoulders(&custom, |b| {
+            b == Button::RightTrigger2 || b == Button::RightTrigger
+        }),
+        (false, true, false, false)
+    );
+
+    let (mut l2, mut r2) = (false, false);
+    oxidenes::input_mapping::apply_analog_trigger_axes(0.45, 0.46, true, true, &mut l2, &mut r2);
+    assert!(!l2 && r2);
+    let (mut l2_bound, mut r2_bound) = (false, false);
+    oxidenes::input_mapping::apply_analog_trigger_axes(
+        1.0,
+        1.0,
+        false,
+        false,
+        &mut l2_bound,
+        &mut r2_bound,
+    );
+    assert!(!l2_bound && !r2_bound);
+}

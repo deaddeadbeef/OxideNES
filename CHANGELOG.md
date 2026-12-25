@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.3.75] - 2026-12-25
+
+### Added
+- **Unified Keyboard & Controller Presets**: Added `KeyboardLayoutPreset` (`[WASD + J/K]` default with right-hand `Turbo B = U` / `Turbo A = I` and one-time migration from untouched legacy `Z/X`, plus `[ARROWS+Z/X]`) and `KeyboardP2LayoutPreset` (`[ARROWS+./,]` and `[IJKL + ./,]`), uniform `LAYOUT` row `0` across all 4 `InputSettings` tabs, 15-second (`900`-frame) auto-recovering single-player Arrow-key fallback after P2 inactivity, `L1/R1` / `[` / `]` / `Tab` tab switching from any row, and a 5-second gamepad rebind capture timeout with `Mode` / `Start+Select` cancel.
+
+### Changed
+- **Pause-Only Load State & Decoupled Controller Shoulders**: Made `L1` and `L` inert during unpaused gameplay to prevent accidental checkpoint loads (`F9` / `Ctrl/Cmd+Shift+S` open Pause focused on `LOAD STATE` and load when already paused). Loading from Pause pushes a pre-load snapshot onto `RewindBuffer` (and discards it on empty-slot errors) so any load can be undone via VCR Rewind. Decoupled bumpers from analog triggers: `Tap R1/RB` quick-saves, `Hold L2/LT` or `Hold L1+R1` engages `1x -> 2x -> 4x` VCR Rewind, and `Hold R2/RT` (matching `Tab`) engages `4x` Fast-Forward.
+- **Menu, Browser, Search, Pause & VKB Parity**: Routed `RomShelf` through `MenuInputContext::Standard` while unfocused and empty so `WASD + J/K` navigate and launch games (`/` or unbound `Space` focuses `SEARCH:`, `Esc` closes the VKB in one press); mapped gamepad `B` to step up folders in browsers, `North` to link/scan in `FileBrowser`/`RomLibrary`, and `West` on `RomLibrary` row 2 to clear watch folders; made `Home/Mode` and `Start+Select` toggle Pause both open and resume; let gamepad buttons dismiss `F12` Help; fixed physical Arrow-key cursor movement inside Pause VKB modals; and added device- and preset-aware VKB footer legends.
+
 ## [0.3.74] - 2026-12-24
 
 ### Changed
