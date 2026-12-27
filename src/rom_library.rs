@@ -4,6 +4,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RomImportMode {
@@ -134,6 +135,70 @@ pub fn should_skip_discovery_dir_name(name: &str) -> bool {
         || name.eq_ignore_ascii_case("Backups.backupdb")
         || name.eq_ignore_ascii_case("cmake-build-debug")
         || name.eq_ignore_ascii_case("cmake-build-release")
+        // Windows OS and system directories
+        || name.eq_ignore_ascii_case("Windows")
+        || name.eq_ignore_ascii_case("Windows.old")
+        || name.eq_ignore_ascii_case("WinSxS")
+        || name.eq_ignore_ascii_case("Program Files")
+        || name.eq_ignore_ascii_case("Program Files (x86)")
+        || name.eq_ignore_ascii_case("ProgramData")
+        || name.eq_ignore_ascii_case("PerfLogs")
+        || name.eq_ignore_ascii_case("Recovery")
+        || name.eq_ignore_ascii_case("$WinREAgent")
+        || name.eq_ignore_ascii_case("$SysReset")
+        || name.eq_ignore_ascii_case("$Windows.~BT")
+        || name.eq_ignore_ascii_case("$Windows.~WS")
+        || name.eq_ignore_ascii_case("Config.Msi")
+        || name.eq_ignore_ascii_case("MSOCache")
+        || name.eq_ignore_ascii_case("System32")
+        || name.eq_ignore_ascii_case("SysWOW64")
+        || name.eq_ignore_ascii_case("WindowsApps")
+        || name.eq_ignore_ascii_case("WpSystem")
+        || name.eq_ignore_ascii_case("WUDownloadCache")
+        // Windows profile media and legacy NTFS junctions
+        || name.eq_ignore_ascii_case("Videos")
+        || name.eq_ignore_ascii_case("Contacts")
+        || name.eq_ignore_ascii_case("Searches")
+        || name.eq_ignore_ascii_case("Links")
+        || name.eq_ignore_ascii_case("3D Objects")
+        || name.eq_ignore_ascii_case("Favorites")
+        || name.eq_ignore_ascii_case("Tracing")
+        || name.eq_ignore_ascii_case("Saved Pictures")
+        || name.eq_ignore_ascii_case("Camera Roll")
+        || name.eq_ignore_ascii_case("Application Data")
+        || name.eq_ignore_ascii_case("Local Settings")
+        || name.eq_ignore_ascii_case("Cookies")
+        || name.eq_ignore_ascii_case("NetHood")
+        || name.eq_ignore_ascii_case("PrintHood")
+        || name.eq_ignore_ascii_case("Recent")
+        || name.eq_ignore_ascii_case("SendTo")
+        || name.eq_ignore_ascii_case("Start Menu")
+        || name.eq_ignore_ascii_case("Templates")
+        || name.eq_ignore_ascii_case("My Documents")
+        || name.eq_ignore_ascii_case("My Music")
+        || name.eq_ignore_ascii_case("My Pictures")
+        || name.eq_ignore_ascii_case("My Videos")
+        // Package managers, toolchains, and caches
+        || name.eq_ignore_ascii_case("scoop")
+        || name.eq_ignore_ascii_case("vcpkg")
+        || name.eq_ignore_ascii_case("nuget")
+        || name.eq_ignore_ascii_case("chocolatey")
+        || name.eq_ignore_ascii_case("msys64")
+        || name.eq_ignore_ascii_case("mingw64")
+        || name.eq_ignore_ascii_case("mingw32")
+        || name.eq_ignore_ascii_case("cargo")
+        || name.eq_ignore_ascii_case("rustup")
+        || name.eq_ignore_ascii_case("Temp")
+        || name.eq_ignore_ascii_case("INetCache")
+        || name.eq_ignore_ascii_case("CrashDumps")
+        || name.eq_ignore_ascii_case("ShaderCache")
+        || name.eq_ignore_ascii_case("D3DSCache")
+        // Modern PC game store mega-trees
+        || name.eq_ignore_ascii_case("Epic Games")
+        || name.eq_ignore_ascii_case("Battle.net")
+        || name.eq_ignore_ascii_case("Riot Games")
+        || name.eq_ignore_ascii_case("Ubisoft Game Launcher")
+        || name.eq_ignore_ascii_case("EA Games")
         || lower.ends_with(".app")
         || lower.ends_with(".framework")
         || lower.ends_with(".bundle")
@@ -151,17 +216,102 @@ pub fn should_skip_discovery_dir_name(name: &str) -> bool {
         || lower.ends_with(".timemachine")
 }
 
+/// Strips the Windows extended-length verbatim prefix (`\\?\`) from drive paths shorter
+/// than the Win32 `MAX_PATH` directory margin (248 chars), keeping long paths intact.
+pub fn strip_windows_verbatim_prefix_str(s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+            && rest.len() < 248
+        {
+            return rest;
+        }
+    }
+    s
+}
+
+/// Normalizes Windows verbatim canonical paths (`\\?\C:\...` and `\\?\UNC\server\share`).
+pub fn normalize_canonical_path(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 8
+        && bytes.starts_with(br"\\?\")
+        && bytes[4..8].eq_ignore_ascii_case(br"UNC\")
+        && bytes.len() - 6 < 248
+    {
+        return PathBuf::from(format!(r"\\{}", &raw[8..]));
+    }
+    let stripped = strip_windows_verbatim_prefix_str(&raw);
+    if stripped.len() != raw.len() {
+        PathBuf::from(stripped)
+    } else {
+        path
+    }
+}
+
+fn is_windows_drive_path_str(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn strip_windows_home_prefix<'a>(path: &'a str, home: &str) -> Option<&'a str> {
+    let norm_path = strip_windows_verbatim_prefix_str(path);
+    let norm_home = strip_windows_verbatim_prefix_str(home).trim_end_matches(['\\', '/']);
+    if !is_windows_drive_path_str(norm_path) || !is_windows_drive_path_str(norm_home) {
+        return None;
+    }
+    let path_bytes = norm_path.as_bytes();
+    let home_bytes = norm_home.as_bytes();
+    if path_bytes.len() < home_bytes.len() {
+        return None;
+    }
+    for (pb, hb) in path_bytes.iter().zip(home_bytes.iter()) {
+        let p_sep = *pb == b'\\' || *pb == b'/';
+        let h_sep = *hb == b'\\' || *hb == b'/';
+        if (p_sep && h_sep) || pb.eq_ignore_ascii_case(hb) {
+            continue;
+        }
+        return None;
+    }
+    let rest = &norm_path[norm_home.len()..];
+    if rest.is_empty() {
+        Some("")
+    } else if let Some(after_sep) = rest.strip_prefix(['\\', '/']) {
+        Some(after_sep)
+    } else {
+        None
+    }
+}
+
+fn shorten_home_path_with_home(path: &Path, home: &Path) -> String {
+    let raw_path = path.to_string_lossy();
+    let raw_home = home.to_string_lossy();
+    let norm_path_str = strip_windows_verbatim_prefix_str(&raw_path);
+    let norm_home_str = strip_windows_verbatim_prefix_str(&raw_home);
+
+    let norm_path = Path::new(norm_path_str);
+    let norm_home = Path::new(norm_home_str);
+    if let Ok(rel) = norm_path.strip_prefix(norm_home) {
+        if rel.as_os_str().is_empty() {
+            return "~".to_string();
+        }
+        return format!("~/{}", rel.to_string_lossy().replace('\\', "/"));
+    }
+    if let Some(rel) = strip_windows_home_prefix(norm_path_str, norm_home_str) {
+        if rel.is_empty() {
+            return "~".to_string();
+        }
+        return format!("~/{}", rel.replace('\\', "/"));
+    }
+    norm_path_str.to_string()
+}
+
 pub fn shorten_home_path(path: &Path) -> String {
     let home = crate::file_browser::home_dir();
-    if let Ok(rel) = path.strip_prefix(&home) {
-        if rel.as_os_str().is_empty() {
-            "~".to_string()
-        } else {
-            format!("~/{}", rel.to_string_lossy().replace('\\', "/"))
-        }
-    } else {
-        path.to_string_lossy().to_string()
-    }
+    shorten_home_path_with_home(path, &home)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -529,8 +679,9 @@ pub fn write_pointer_link_spec(
     if let Some(parent) = pointer_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
+    let normalized_target = normalize_canonical_path(target.to_path_buf());
     let payload = PointerLinkPayload {
-        target: target.to_string_lossy().to_string(),
+        target: normalized_target.to_string_lossy().to_string(),
         zip_entry: zip_entry
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -595,6 +746,8 @@ fn force_pointer_links_enabled() -> bool {
         .is_some_and(|v| !v.is_empty() && v != "0" && v != "false")
 }
 
+static SYMLINK_PRIVILEGE_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+
 pub fn create_managed_rom_link(
     source: &Path,
     target_nes_path: &Path,
@@ -606,7 +759,7 @@ pub fn create_managed_rom_link(
         fs::create_dir_all(parent)?;
     }
 
-    if force_pointer_links_enabled() {
+    if force_pointer_links_enabled() || SYMLINK_PRIVILEGE_UNAVAILABLE.load(Ordering::Relaxed) {
         let pointer_path = pointer_path_for_nes_target(target_nes_path);
         write_pointer_link_file(&pointer_path, source)?;
         return Ok((pointer_path, VaultLinkKind::PointerFile));
@@ -620,6 +773,9 @@ pub fn create_managed_rom_link(
                 io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported
             ) || err.raw_os_error() == Some(1314) =>
         {
+            if err.raw_os_error() == Some(1314) || err.kind() == io::ErrorKind::Unsupported {
+                SYMLINK_PRIVILEGE_UNAVAILABLE.store(true, Ordering::Relaxed);
+            }
             let pointer_path = pointer_path_for_nes_target(target_nes_path);
             write_pointer_link_file(&pointer_path, source)?;
             Ok((pointer_path, VaultLinkKind::PointerFile))
@@ -847,6 +1003,13 @@ mod tests {
         assert!(should_skip_discovery_dir_name("steamapps"));
         assert!(should_skip_discovery_dir_name("Library"));
         assert!(should_skip_discovery_dir_name(".git"));
+        assert!(should_skip_discovery_dir_name("scoop"));
+        assert!(should_skip_discovery_dir_name("Videos"));
+        assert!(should_skip_discovery_dir_name("Windows"));
+        assert!(should_skip_discovery_dir_name("Program Files"));
+        assert!(should_skip_discovery_dir_name("Program Files (x86)"));
+        assert!(should_skip_discovery_dir_name("My Documents"));
+        assert!(should_skip_discovery_dir_name("Epic Games"));
 
         assert!(!should_skip_discovery_dir_name(
             "Nintendo Entertainment System"
@@ -856,6 +1019,40 @@ mod tests {
         ));
         assert!(!should_skip_discovery_dir_name("Emulation"));
         assert!(!should_skip_discovery_dir_name("ROMs"));
+        assert!(!should_skip_discovery_dir_name("Games"));
+        assert!(!should_skip_discovery_dir_name("Saved Games"));
+        assert!(!should_skip_discovery_dir_name("source"));
+    }
+
+    #[test]
+    fn windows_verbatim_prefix_normalization_handles_short_long_and_unc_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix_str(r"\\?\C:\Users\Alice\ROMs\game.nes"),
+            r"C:\Users\Alice\ROMs\game.nes"
+        );
+        assert_eq!(
+            normalize_canonical_path(PathBuf::from(r"\\?\D:\Games\NES")),
+            PathBuf::from(r"D:\Games\NES")
+        );
+        assert_eq!(
+            normalize_canonical_path(PathBuf::from(r"\\?\UNC\nas\share\roms")),
+            PathBuf::from(r"\\nas\share\roms")
+        );
+        let long_path = format!(r"\\?\C:\{}\rom.nes", "a".repeat(250));
+        assert_eq!(strip_windows_verbatim_prefix_str(&long_path), long_path);
+        assert_eq!(
+            normalize_canonical_path(PathBuf::from(&long_path)),
+            PathBuf::from(&long_path)
+        );
+        // Multi-byte UTF-8 where byte 8 lands inside a character must not panic
+        let utf8_path = PathBuf::from(r"\\?\abcé");
+        assert_eq!(normalize_canonical_path(utf8_path.clone()), utf8_path);
+        // Long UNC paths stay verbatim for Win32 extended-length safety
+        let long_unc = format!(r"\\?\UNC\nas\share\{}\rom.nes", "d".repeat(240));
+        assert_eq!(
+            normalize_canonical_path(PathBuf::from(&long_unc)),
+            PathBuf::from(&long_unc)
+        );
     }
 
     #[test]
@@ -868,5 +1065,20 @@ mod tests {
         );
         let outside = PathBuf::from("/opt/external_roms/beta.nes");
         assert_eq!(shorten_home_path(&outside), "/opt/external_roms/beta.nes");
+
+        assert_eq!(
+            shorten_home_path_with_home(
+                Path::new(r"\\?\C:\Users\Alice\ROMs\game.nes"),
+                Path::new(r"c:\users\alice")
+            ),
+            "~/ROMs/game.nes"
+        );
+        assert_eq!(
+            shorten_home_path_with_home(
+                Path::new(r"\\?\D:\Games\NES\game.nes"),
+                Path::new(r"C:\Users\Alice")
+            ),
+            r"D:\Games\NES\game.nes"
+        );
     }
 }

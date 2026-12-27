@@ -83,6 +83,56 @@ fn entry_stem(entry_name: &str) -> String {
     }
 }
 
+const FAST_EOCD_TAIL_BYTES: u64 = 512;
+const MAX_EOCD_TAIL_BYTES: u64 = 65_557;
+
+fn find_eocd_offset(tail: &[u8]) -> Option<usize> {
+    if tail.len() < 22 {
+        return None;
+    }
+    for pos in (0..=tail.len() - 22).rev() {
+        if tail[pos..pos + 4] == EOCD_SIGNATURE {
+            let comment_len = read_u16_le(tail, pos + 20) as usize;
+            if pos + 22 + comment_len == tail.len() {
+                return Some(pos);
+            }
+        }
+    }
+    None
+}
+
+fn read_eocd_tail(
+    file: &mut File,
+    file_len: u64,
+    archive_path: &Path,
+) -> io::Result<(Vec<u8>, usize)> {
+    let fast_len = file_len.min(FAST_EOCD_TAIL_BYTES) as usize;
+    file.seek(SeekFrom::End(-(fast_len as i64)))?;
+    let mut fast_tail = vec![0u8; fast_len];
+    file.read_exact(&mut fast_tail)?;
+    if let Some(pos) = find_eocd_offset(&fast_tail) {
+        return Ok((fast_tail, pos));
+    }
+
+    if file_len > FAST_EOCD_TAIL_BYTES {
+        let full_len = file_len.min(MAX_EOCD_TAIL_BYTES) as usize;
+        file.seek(SeekFrom::End(-(full_len as i64)))?;
+        let mut full_tail = vec![0u8; full_len];
+        file.read_exact(&mut full_tail)?;
+        if let Some(pos) = find_eocd_offset(&full_tail) {
+            return Ok((full_tail, pos));
+        }
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "missing ZIP End of Central Directory: {}",
+            archive_path.display()
+        ),
+    ))
+}
+
 fn parse_zip_records(file: &mut File, archive_path: &Path) -> io::Result<Vec<ZipRecord>> {
     let file_len = file.metadata()?.len();
     if file_len < 22 {
@@ -98,30 +148,7 @@ fn parse_zip_records(file: &mut File, archive_path: &Path) -> io::Result<Vec<Zip
         ));
     }
 
-    let tail_len = file_len.min(65_557) as usize;
-    file.seek(SeekFrom::End(-(tail_len as i64)))?;
-    let mut tail = vec![0u8; tail_len];
-    file.read_exact(&mut tail)?;
-
-    let mut eocd_pos = None;
-    for pos in (0..=tail.len() - 22).rev() {
-        if tail[pos..pos + 4] == EOCD_SIGNATURE {
-            let comment_len = read_u16_le(&tail, pos + 20) as usize;
-            if pos + 22 + comment_len == tail.len() {
-                eocd_pos = Some(pos);
-                break;
-            }
-        }
-    }
-    let pos = eocd_pos.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "missing ZIP End of Central Directory: {}",
-                archive_path.display()
-            ),
-        )
-    })?;
+    let (tail, pos) = read_eocd_tail(file, file_len, archive_path)?;
 
     let disk_num = read_u16_le(&tail, pos + 4);
     let cd_disk = read_u16_le(&tail, pos + 6);
@@ -142,6 +169,9 @@ fn parse_zip_records(file: &mut File, archive_path: &Path) -> io::Result<Vec<Zip
             io::ErrorKind::Unsupported,
             "Zip64 archives are not supported",
         ));
+    }
+    if total_entries == 0 || cd_size == 0 {
+        return Ok(Vec::new());
     }
     if cd_size > MAX_CENTRAL_DIR_BYTES || cd_offset.saturating_add(cd_size) > file_len {
         return Err(io::Error::new(
@@ -597,6 +627,34 @@ mod tests {
         fs::write(&oversized, raw).unwrap();
         assert!(list_zip_nes_members(&oversized).unwrap().is_empty());
         assert!(read_zip_nes_rom(&oversized, None).is_err());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn fast_eocd_probe_handles_short_and_long_comments() {
+        let dir = temp_dir("eocd_comments");
+        let rom = make_synthetic_nes(0x5A);
+        let base_zip = build_test_zip(&[("commented.nes", &rom, false, false)]);
+
+        // Standard comment-free archive fits in the 512-byte fast tail probe
+        let short_path = dir.join("short.zip");
+        fs::write(&short_path, &base_zip).unwrap();
+        let short_ext = read_zip_nes_rom(&short_path, None).unwrap();
+        assert_eq!(short_ext.bytes, rom);
+
+        // Long 1200-byte archive comment requires the 65557-byte fallback tail read
+        let mut long_zip = base_zip;
+        let comment = vec![b'C'; 1200];
+        let eocd_comment_len_pos = long_zip.len() - 2;
+        long_zip[eocd_comment_len_pos..eocd_comment_len_pos + 2]
+            .copy_from_slice(&(comment.len() as u16).to_le_bytes());
+        long_zip.extend_from_slice(&comment);
+
+        let long_path = dir.join("long.zip");
+        fs::write(&long_path, &long_zip).unwrap();
+        let long_ext = read_zip_nes_rom(&long_path, None).unwrap();
+        assert_eq!(long_ext.bytes, rom);
 
         let _ = fs::remove_dir_all(dir);
     }

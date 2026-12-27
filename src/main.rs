@@ -57,9 +57,10 @@ use oxidenes::rendering::*;
 use oxidenes::rom_discovery::{
     auto_ingest_rom_for_open, auto_ingest_rom_or_pack_for_open, consolidate_link_in_library,
     count_user_library_roms, delete_vault_copy_from_library, effective_discovery_roots,
-    effective_manual_discovery_roots, is_path_inside_library, link_rom_or_pack_to_library,
-    prune_broken_links, restore_dismissed_roms, run_discovery_scan, should_auto_ingest_roms,
-    try_heal_broken_rom_link, unlink_rom_from_library, DiscoveryWorker,
+    effective_manual_discovery_roots, effective_staged_discovery_roots, is_path_inside_library,
+    link_rom_or_pack_to_library, prune_broken_links, restore_dismissed_roms, run_discovery_scan,
+    run_staged_discovery_scan_interruptible, should_auto_ingest_roms, try_heal_broken_rom_link,
+    unlink_rom_from_library, DiscoveryUpdate, DiscoveryWorker,
 };
 use oxidenes::rom_library::{
     default_rom_library_dir, import_rom_folder_and_configure_library, read_rom_bytes,
@@ -17328,37 +17329,66 @@ fn main() {
                         menu.is_scanning = discovery_worker.is_scanning();
                     }
                 }
-                if let Some(summary) = discovery_worker.poll_completed() {
-                    menu.is_scanning = false;
-                    menu.refresh_vault_count(&config);
-                    refresh_valid_lists(&config, &mut favorites_valid, &mut recents_valid);
-                    if let Some(SubMenu::RomShelf(ref mut shelf)) = menu.submenu {
-                        shelf.refresh_entries(&config, &romdb, &saves_dir);
-                        shelf.set_status(format!(
-                            "+{} LINKED ({} HEALED)",
-                            summary.newly_linked, summary.healed_links
-                        ));
-                    } else if let Some(SubMenu::RomLibrary(ref mut lib_state)) = menu.submenu {
-                        lib_state.status_message = Some(format!(
-                            "+{} LINKED, {} BROKEN",
-                            summary.newly_linked, summary.broken_links
-                        ));
-                        lib_state.status_timer = 300;
-                    } else if menu.submenu.is_none()
-                        && (summary.newly_linked > 0
-                            || summary.healed_links > 0
-                            || menu
-                                .home_status
-                                .as_deref()
-                                .is_some_and(|s| s.starts_with("SCANNING")))
-                    {
-                        menu.set_home_status(
-                            format!(
-                                "+{} LINKED ({} HEALED)",
-                                summary.newly_linked, summary.healed_links
-                            ),
-                            240,
-                        );
+                while let Some(update) = discovery_worker.poll_update() {
+                    match update {
+                        DiscoveryUpdate::StageProgress(summary) => {
+                            let msg = if summary.healed_links > 0 {
+                                format!(
+                                    "+{} LINKED, {} HEALED (SCAN...)",
+                                    summary.newly_linked, summary.healed_links
+                                )
+                            } else {
+                                format!("+{} LINKED (SCANNING...)", summary.newly_linked)
+                            };
+                            menu.is_scanning = discovery_worker.is_scanning();
+                            menu.refresh_vault_count(&config);
+                            refresh_valid_lists(&config, &mut favorites_valid, &mut recents_valid);
+                            if let Some(SubMenu::RomShelf(ref mut shelf)) = menu.submenu {
+                                shelf.refresh_entries(&config, &romdb, &saves_dir);
+                                shelf.set_status(msg);
+                            } else if let Some(SubMenu::RomLibrary(ref mut lib_state)) =
+                                menu.submenu
+                            {
+                                lib_state.status_message = Some(msg);
+                                lib_state.status_timer = 300;
+                            } else if menu.submenu.is_none() {
+                                menu.set_home_status(msg, 240);
+                            }
+                        }
+                        DiscoveryUpdate::Completed(summary) => {
+                            menu.is_scanning = false;
+                            menu.refresh_vault_count(&config);
+                            refresh_valid_lists(&config, &mut favorites_valid, &mut recents_valid);
+                            if let Some(SubMenu::RomShelf(ref mut shelf)) = menu.submenu {
+                                shelf.refresh_entries(&config, &romdb, &saves_dir);
+                                shelf.set_status(format!(
+                                    "+{} LINKED ({} HEALED)",
+                                    summary.newly_linked, summary.healed_links
+                                ));
+                            } else if let Some(SubMenu::RomLibrary(ref mut lib_state)) =
+                                menu.submenu
+                            {
+                                lib_state.status_message = Some(format!(
+                                    "+{} LINKED, {} BROKEN",
+                                    summary.newly_linked, summary.broken_links
+                                ));
+                                lib_state.status_timer = 300;
+                            } else if menu.submenu.is_none()
+                                && (summary.newly_linked > 0
+                                    || summary.healed_links > 0
+                                    || menu.home_status.as_deref().is_some_and(|s| {
+                                        s.starts_with("SCANNING") || s.contains("SCANNING...")
+                                    }))
+                            {
+                                menu.set_home_status(
+                                    format!(
+                                        "+{} LINKED ({} HEALED)",
+                                        summary.newly_linked, summary.healed_links
+                                    ),
+                                    240,
+                                );
+                            }
+                        }
                     }
                 }
                 let mut action: Option<MenuAction> = None;
@@ -19468,8 +19498,10 @@ fn main() {
                     let mut exit_game_for_menu: Option<MenuState> = None;
                     let saves_dir = save_state_dir();
 
-                    if game_ui.paused && discovery_worker.poll_completed().is_some() {
-                        refresh_valid_lists(&config, &mut favorites_valid, &mut recents_valid);
+                    if game_ui.paused {
+                        while discovery_worker.poll_update().is_some() {
+                            refresh_valid_lists(&config, &mut favorites_valid, &mut recents_valid);
+                        }
                     }
 
                     if let Some(queued_path) = queued_paths.into_iter().next() {
@@ -21792,19 +21824,26 @@ fn run_discover_roms_command(args: &[String]) -> ! {
     } else {
         load_config()
     };
-    let roots = if let Some(dir) = option_value(args, "--discover-roms") {
+    let (fast_roots, deep_roots) = if let Some(dir) = option_value(args, "--discover-roms") {
         let root = PathBuf::from(dir);
         if !root.is_dir() {
             eprintln!("discovery root is not a directory: {}", root.display());
             std::process::exit(1);
         }
-        vec![root]
+        (vec![root], Vec::new())
     } else {
-        effective_manual_discovery_roots(&config)
+        effective_staged_discovery_roots(&config, true)
     };
     let library_dir = default_rom_library_dir();
     let romdb = RomDatabase::new();
-    let summary = run_discovery_scan(&roots, &library_dir, &romdb);
+    let summary = run_staged_discovery_scan_interruptible(
+        &fast_roots,
+        &deep_roots,
+        &library_dir,
+        &romdb,
+        None,
+        |_| {},
+    );
     println!(
         "ROM Discovery: scanned {} file(s), linked {} new, healed {}, already linked {}, skipped {} dismissed, {} broken link(s) in {}",
         summary.scanned_files,

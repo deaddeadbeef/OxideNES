@@ -5,14 +5,14 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::config::EmulatorConfig;
-use crate::file_browser::home_dir;
+use crate::file_browser::{home_dir, one_drive_roots, windows_local_drives};
 use crate::rom_discovery::{
     inspect_rom_cached, is_path_inside_library, link_rom_or_pack_to_library,
     should_auto_ingest_roms, LibraryIndex,
 };
 use crate::rom_library::{
-    default_rom_library_dir, is_nes_link_file, is_nes_or_link_file, read_rom_bytes,
-    resolve_rom_link_spec, resolve_rom_target, shorten_home_path, strip_nes_suffix,
+    default_rom_library_dir, is_nes_link_file, is_nes_or_link_file, normalize_canonical_path,
+    read_rom_bytes, resolve_rom_link_spec, resolve_rom_target, shorten_home_path, strip_nes_suffix,
 };
 use crate::romdb::RomDatabase;
 use crate::test_game::{
@@ -1415,28 +1415,44 @@ pub fn discover_folder_bookmarks(config: &EmulatorConfig) -> Vec<(String, PathBu
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
-    let mut try_push = |label: &str, dir: PathBuf| {
+    let mut try_push = |label: String, dir: PathBuf| {
         if !dir.exists() || !dir.is_dir() {
             return;
         }
-        let canon = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-        if seen.insert(canon) {
-            out.push((label.to_string(), dir));
+        let canon =
+            normalize_canonical_path(fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone()));
+        let key = canon.to_string_lossy().to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push((label, dir));
         }
     };
 
-    try_push("LIBRARY", default_rom_library_dir());
+    try_push("LIBRARY".to_string(), default_rom_library_dir());
     if let Some(ref configured) = config.rom_directory {
-        try_push("ROM DIR", PathBuf::from(configured));
+        try_push("ROM DIR".to_string(), PathBuf::from(configured));
     }
     for watched in &config.watch_directories {
-        try_push("WATCHED", PathBuf::from(watched));
+        try_push("WATCHED".to_string(), PathBuf::from(watched));
     }
     let home = home_dir();
-    try_push("DOWNLOADS", home.join("Downloads"));
-    try_push("DESKTOP", home.join("Desktop"));
-    try_push("DOCUMENTS", home.join("Documents"));
-    try_push("HOME", home);
+    try_push("DOWNLOADS".to_string(), home.join("Downloads"));
+    try_push("DESKTOP".to_string(), home.join("Desktop"));
+    try_push("DOCUMENTS".to_string(), home.join("Documents"));
+    try_push("HOME".to_string(), home);
+
+    for od in one_drive_roots(true) {
+        try_push("ONEDRIVE DL".to_string(), od.join("Downloads"));
+        try_push("ONEDRIVE DESK".to_string(), od.join("Desktop"));
+        try_push("ONEDRIVE DOCS".to_string(), od.join("Documents"));
+        try_push("ONEDRIVE".to_string(), od);
+    }
+    for drive in windows_local_drives() {
+        let drive_label = drive
+            .to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_uppercase();
+        try_push(format!("DRIVE {drive_label}"), drive);
+    }
 
     out
 }

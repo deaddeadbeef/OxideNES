@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.3.80] - 2026-12-27
+
+### Fixed
+- **Windows Multi-Drive, OneDrive, and Emulator Discovery**: Enumerated mounted Windows fixed and removable drives (`C:\` top-level non-`Users` folders, `D:\`, `E:\`, etc., skipping network shares, optical drives, and empty card readers via `SEM_FAILCRITICALERRORS`), `%OneDrive%` / `%OneDriveConsumer%` / `%OneDriveCommercial%` folders, `%USERPROFILE%\Saved Games`, `scoop\persist` emulators, and `%APPDATA%` / `%LOCALAPPDATA%` RetroArch/Mesen/FCEUX/Nestopia/BizHawk libraries across discovery and File Browser bookmarks, with `[DRIVE X:\]` switching at drive roots.
+- **Slow Windows Scans, Cloud Stalls, and Defender Overhead**: Replaced per-directory and per-file `fs::canonicalize` calls during BFS and watch polling with zero-syscall canonical joining for non-symlink subtrees, expanded Windows skipped directories (`scoop`, `Windows`, `Program Files`, `ProgramData`, `Videos`, legacy NTFS junctions, toolchain caches, PC game stores), expanded Windows cloud placeholder detection to skip `FILE_ATTRIBUTE_RECALL_ON_OPEN` (`0x0004_0000`) before opening files, cached Windows symlink privilege fallback (`ERROR_PRIVILEGE_NOT_HELD`), normalized `\\?\` verbatim prefixes in `.library_index.json` / `.nes.link` / `~/`, added Windows `LibraryIndex::save` rename retry/copy fallback, and added a fast 512-byte ZIP EOCD tail probe.
+- **Instant Native Win32 File & Folder Pickers**: Replaced slow `powershell.exe` + `System.Windows.Forms` spawns in `src/platform_dialog.rs` with in-process Win32 `GetOpenFileNameW` and `SHBrowseForFolderW` dialogs on a dedicated STA thread (zero console flash or multi-second freeze).
+
+### Added
+- **Two-Stage Progressive ROM Discovery**: Split discovery into Stage 1 (priority folders, OneDrive, sibling emulators, and drive-top-level game/ROM folders) and Stage 2 (full `$HOME` and secondary/external volumes with fair per-root budgets), committing and streaming Stage 1 games into **ALL GAMES** immediately while Stage 2 continues in the background.
+
 ## [0.3.79] - 2026-12-26
 
 ### Added

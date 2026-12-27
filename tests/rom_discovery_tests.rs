@@ -1122,3 +1122,128 @@ fn interruptible_discovery_scan_pauses_while_gameplay_active_and_resumes_when_cl
 
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn staged_discovery_links_fast_roots_first_preserves_primary_and_skips_scoop_apps() {
+    use oxidenes::rom_discovery::run_staged_discovery_scan_interruptible;
+
+    let root = temp_dir("staged-fast-deep");
+    let fake_home = root.join("home");
+    let fake_vol = root.join("vol_d");
+    let vault = root.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+
+    let downloads = fake_home.join("Downloads");
+    let onedrive_desk = fake_home.join("OneDrive").join("Desktop");
+    let scoop_retro = fake_home
+        .join("scoop")
+        .join("persist")
+        .join("retroarch")
+        .join("downloads");
+    let scoop_git_decoy = fake_home.join("scoop").join("apps").join("git").join("usr");
+    let vol_games_nes = fake_vol.join("Games").join("NES");
+    let deep_home_stash = fake_home.join("random_stash").join("nes");
+    let deep_vol_stash = fake_vol.join("archive").join("roms");
+
+    for d in [
+        &downloads,
+        &onedrive_desk,
+        &scoop_retro,
+        &scoop_git_decoy,
+        &vol_games_nes,
+        &deep_home_stash,
+        &deep_vol_stash,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let rom_dl = make_tagged_rom(0x11);
+    let rom_od = make_tagged_rom(0x22);
+    let rom_scoop = make_tagged_rom(0x33);
+    let rom_vol_fast = make_tagged_rom(0x44);
+    let rom_deep_home = make_tagged_rom(0x55);
+    let rom_deep_vol = make_tagged_rom(0x66);
+    let rom_decoy = make_tagged_rom(0x77);
+
+    let dl_path = downloads.join("fast_dl.nes");
+    let dup_in_deep = deep_vol_stash.join("fast_dl_backup.nes");
+    fs::write(&dl_path, &rom_dl).unwrap();
+    fs::write(&dup_in_deep, &rom_dl).unwrap();
+    fs::write(onedrive_desk.join("fast_od.nes"), &rom_od).unwrap();
+    fs::write(scoop_retro.join("fast_scoop_ra.nes"), &rom_scoop).unwrap();
+    fs::write(vol_games_nes.join("fast_vol.nes"), &rom_vol_fast).unwrap();
+    fs::write(deep_home_stash.join("deep_home.nes"), &rom_deep_home).unwrap();
+    fs::write(deep_vol_stash.join("deep_vol.nes"), &rom_deep_vol).unwrap();
+    fs::write(scoop_git_decoy.join("decoy_git.nes"), &rom_decoy).unwrap();
+
+    let fast_roots = vec![downloads, onedrive_desk, scoop_retro, vol_games_nes];
+    let deep_roots = vec![fake_home, fake_vol];
+    let romdb = RomDatabase::new();
+
+    let mut progress_snapshots = Vec::new();
+    let summary = run_staged_discovery_scan_interruptible(
+        &fast_roots,
+        &deep_roots,
+        &vault,
+        &romdb,
+        None,
+        |partial| {
+            // At Stage 1 callback time, fast ROMs must already be linked in the vault,
+            // while Stage 2 deep ROMs must not have been crawled yet.
+            let dl_present = fs::symlink_metadata(find_vault_entry(&vault, "fast_dl")).is_ok();
+            let deep_present = fs::symlink_metadata(find_vault_entry(&vault, "deep_home")).is_ok();
+            progress_snapshots.push((partial.newly_linked, dl_present, deep_present));
+        },
+    );
+
+    assert_eq!(progress_snapshots, vec![(4, true, false)]);
+    assert_eq!(summary.newly_linked, 6);
+    assert_eq!(summary.already_present, 0);
+
+    for (stem, expected) in [
+        ("fast_dl", &rom_dl),
+        ("fast_od", &rom_od),
+        ("fast_scoop_ra", &rom_scoop),
+        ("fast_vol", &rom_vol_fast),
+        ("deep_home", &rom_deep_home),
+        ("deep_vol", &rom_deep_vol),
+    ] {
+        assert_eq!(
+            &read_rom_bytes(&find_vault_entry(&vault, stem)).unwrap(),
+            expected,
+            "expected linked ROM {stem}"
+        );
+    }
+    assert!(
+        !vault.join("decoy_git.nes").exists() && !vault.join("decoy_git.nes.link").exists(),
+        "scoop/apps/git decoy must be skipped by Stage 2"
+    );
+
+    // Stage 2 duplicate must be merged into alternate_sources without clobbering Stage 1 primary
+    let idx = LibraryIndex::load(&vault);
+    let dl_crc = format!("{:08X}", crc32fast::hash(&rom_dl[16..]));
+    let dl_rec = idx.records.get(&dl_crc).expect("fast_dl index record");
+    assert_eq!(
+        fs::canonicalize(&dl_rec.primary_source).unwrap(),
+        fs::canonicalize(&dl_path).unwrap()
+    );
+    assert!(dl_rec
+        .alternate_sources
+        .iter()
+        .any(|p| PathBuf::from(p).file_name() == dup_in_deep.file_name()));
+
+    // Unlinking fast_dl must count skipped_dismissed once even though a duplicate exists in Stage 2
+    unlink_rom_from_library(&find_vault_entry(&vault, "fast_dl"), &vault).unwrap();
+    let rescan = run_staged_discovery_scan_interruptible(
+        &fast_roots,
+        &deep_roots,
+        &vault,
+        &romdb,
+        None,
+        |_| {},
+    );
+    assert_eq!(rescan.newly_linked, 0);
+    assert_eq!(rescan.skipped_dismissed, 1);
+
+    let _ = fs::remove_dir_all(root);
+}
