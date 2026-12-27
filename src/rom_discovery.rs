@@ -1162,7 +1162,8 @@ fn drain_bfs_queue(
                 continue;
             };
             let is_symlink = ft.is_symlink();
-            let is_dir_reparse = is_dir_entry_symlink_or_reparse(&entry, &ft);
+            let is_dir_reparse =
+                (ft.is_dir() || is_symlink) && is_dir_entry_symlink_or_reparse(&entry, &ft);
             let is_dir = if is_dir_reparse {
                 canon_dir.join(&file_name).is_dir()
             } else {
@@ -2299,8 +2300,7 @@ pub fn link_rom_or_pack_to_library(
         return Ok(vec![effective_source]);
     }
 
-    let canon_source =
-        fs::canonicalize(&effective_source).unwrap_or_else(|_| effective_source.clone());
+    let canon_source = canonical_path_normalized(&effective_source);
 
     let mut index = LibraryIndex::load(library_dir);
     let mut cache_dirty = false;
@@ -2500,11 +2500,8 @@ pub fn try_heal_broken_rom_link(
                             .file_name()
                             .map(|s| s.to_string_lossy().to_string())
                             .unwrap_or_else(|| link_name.clone());
-                        let canon_spec = format_source_spec(
-                            &fs::canonicalize(disk_path)
-                                .unwrap_or_else(|_| disk_path.to_path_buf()),
-                            zip_entry,
-                        );
+                        let canon_spec =
+                            format_source_spec(&canonical_path_normalized(disk_path), zip_entry);
                         if let Some(entry) = index.records.get_mut(&crc) {
                             entry.link_file_name = actual_name;
                             entry.primary_source = canon_spec.clone();
@@ -2801,7 +2798,8 @@ pub fn compute_directory_tree_fingerprint(roots: &[PathBuf]) -> u64 {
                     let Ok(ft) = entry.file_type() else {
                         continue;
                     };
-                    let is_dir_reparse = is_dir_entry_symlink_or_reparse(&entry, &ft);
+                    let is_dir_reparse = (ft.is_dir() || ft.is_symlink())
+                        && is_dir_entry_symlink_or_reparse(&entry, &ft);
                     let is_dir = if is_dir_reparse {
                         canon_dir.join(&file_name).is_dir()
                     } else {

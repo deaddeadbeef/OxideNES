@@ -11,7 +11,8 @@ use oxidenes::rom_discovery::{
     unlink_rom_from_library, LibraryIndex,
 };
 use oxidenes::rom_library::{
-    is_nes_link_file, read_rom_bytes, resolve_rom_link_spec, resolve_rom_target,
+    is_nes_link_file, normalize_canonical_path, read_rom_bytes, resolve_rom_link_spec,
+    resolve_rom_target,
 };
 use oxidenes::romdb::RomDatabase;
 use std::fs;
@@ -509,8 +510,7 @@ fn incremental_cache_skips_redundant_disk_reads_and_detects_modifications() {
     assert!(third.cache_hits >= 4);
 
     let updated_idx = LibraryIndex::load(&vault);
-    let canonical_a = fs::canonicalize(&quest_a_path)
-        .unwrap()
+    let canonical_a = normalize_canonical_path(fs::canonicalize(&quest_a_path).unwrap())
         .to_string_lossy()
         .to_string();
     let cached_a = updated_idx

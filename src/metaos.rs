@@ -642,7 +642,7 @@ pub fn scan_rom_shelf(
         let mut linked_pack_zips = HashSet::new();
         for path in &vault_files {
             if let Some((target, zip_entry, false)) = resolve_rom_link_spec(path) {
-                let canon = fs::canonicalize(&target).unwrap_or(target);
+                let canon = normalize_canonical_path(fs::canonicalize(&target).unwrap_or(target));
                 if zip_entry.is_some() {
                     linked_pack_zips.insert(canon.clone());
                 } else {
@@ -684,7 +684,9 @@ pub fn scan_rom_shelf(
         let mut did_auto_link = false;
         let mut seen_stragglers = HashSet::new();
         for ext_path in stragglers {
-            let canon = fs::canonicalize(&ext_path).unwrap_or_else(|_| ext_path.clone());
+            let canon = normalize_canonical_path(
+                fs::canonicalize(&ext_path).unwrap_or_else(|_| ext_path.clone()),
+            );
             if !seen_stragglers.insert(canon.clone()) {
                 continue;
             }
@@ -770,7 +772,7 @@ pub fn scan_rom_shelf(
     let mut linked_pack_zips = HashSet::new();
     for path in vault_files {
         if let Some((target, Some(_), false)) = resolve_rom_link_spec(&path) {
-            let canon = fs::canonicalize(&target).unwrap_or(target);
+            let canon = normalize_canonical_path(fs::canonicalize(&target).unwrap_or(target));
             linked_pack_zips.insert(canon);
         }
         candidates.push((path.to_string_lossy().to_string(), true));
@@ -791,7 +793,8 @@ pub fn scan_rom_shelf(
             continue;
         }
         if is_zip_path(&path) {
-            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            let canon =
+                normalize_canonical_path(fs::canonicalize(&path).unwrap_or_else(|_| path.clone()));
             if linked_pack_zips.contains(&canon) {
                 continue;
             }
