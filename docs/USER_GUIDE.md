@@ -97,6 +97,7 @@ OxideNES maintains full feature parity across its Windows (Win32 / MSI) and macO
 | Native file & folder open dialogs | WinForms `OpenFileDialog` (`*.nes;*.zip`) / `FolderBrowserDialog` | AppKit `NSOpenPanel` (in-process `.nes`/`.zip`) |
 | Desktop Menu Bar / Shell actions | Matching `Ctrl+*` shortcuts everywhere | Native AppKit Menu Bar + `Cmd+*` shortcuts |
 | Fullscreen display resolution & toggle | `GetSystemMetrics` + `F11` / `Alt+Enter` | `NSScreen` + `F11` / `Alt+Enter` / `Ctrl+Cmd+F` |
+| Auto small-screen window fitting (default `1092 x 880`) | `MonitorFromWindow` / `SPI_GETWORKAREA` + `HALFTONE` + anti-moire downscale | `visibleFrame` + `backingScaleFactor` (Retina keeps full `1092 x 880`) |
 | High-precision 60 Hz frame pacing | `timeBeginPeriod(1)` | `NSActivityLatencyCritical` (App Nap suppressed) |
 | Application icon & `.nes` / `.zip` launch integration | Procedural CRT `.ico` in `build.rs` + MSI `.nes` ProgId | Multi-size `OxideNES.icns` + `Info.plist` + AppleEvent `odoc` |
 | Auto-updater & Release URL opening | Prefers `.msi` / `.exe` + `cmd /C start` | Prefers `.dmg` / `.app.zip` + `NSWorkspace openURL` |

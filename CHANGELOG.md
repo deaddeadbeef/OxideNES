@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.3.79] - 2026-12-26
+
+### Added
+- **Automatic Small-Screen Window & Resolution Matching**: Preserves the exact default `1092 x 880` TV cabinet window and `900 x 675` CRT screen whenever the active display fits it (`max_client >= 1092 x 880`), and automatically shrinks windowed mode to the largest aspect-matched size within usable screen work area on smaller laptops, handhelds, and monitors across macOS (`visibleFrame` + `backingScaleFactor`), Windows (`MonitorFromWindow` / `SPI_GETWORKAREA` + `AdjustWindowRect` + `HALFTONE`), and Linux (Wayland `wl_output` and X11 `_NET_WORKAREA`), re-fitting dynamically on display changes and fullscreen exit.
+- **Retina-Aware Presentation & Anti-Moire Area-Box Downscaler**: Passes the full `1092 x 880` buffer directly on big screens and `2x` Retina displays (zero extra CPU work or memory), and uses a lazy separable 4-tap SWAR area-box `FrameDownscaler` on physical `< 1092 x 880` screens so CRT scanlines stay smooth without nearest-neighbor moire.
+
 ## [0.3.78] - 2026-12-25
 
 ### Fixed

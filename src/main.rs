@@ -37,9 +37,9 @@ use oxidenes::input_mapping::{
 };
 use oxidenes::joypad::JoypadButton;
 use oxidenes::macos_app::{
-    attach_window_file_drop, configure_window_presenter, init_platform_app, open_external_url,
-    poll_platform_events_into, present_platform_frame, primary_screen_size, reveal_local_folder,
-    DesktopMenuAction,
+    attach_window_file_drop, clamp_window_to_work_area, configure_window_presenter,
+    init_platform_app, open_external_url, poll_platform_events_into, present_platform_frame,
+    primary_screen_size, reveal_local_folder, window_display_limits, DesktopMenuAction,
 };
 use oxidenes::metaos::{
     discover_folder_bookmarks, discover_save_slots, filter_shelf_entries,
@@ -7694,6 +7694,226 @@ fn get_screen_resolution() -> (usize, usize) {
     primary_screen_size().unwrap_or((1920, 1080))
 }
 
+fn compute_fitted_window_size(max_client: Option<(usize, usize)>) -> (usize, usize) {
+    let Some((max_w, max_h)) = max_client else {
+        return (WINDOW_WIDTH, WINDOW_HEIGHT);
+    };
+    if max_w == 0 || max_h == 0 || (max_w >= WINDOW_WIDTH && max_h >= WINDOW_HEIGHT) {
+        return (WINDOW_WIDTH, WINDOW_HEIGHT);
+    }
+    let lhs = (max_w as u64) * (WINDOW_HEIGHT as u64);
+    let rhs = (max_h as u64) * (WINDOW_WIDTH as u64);
+    if lhs <= rhs {
+        let fit_h = (lhs / (WINDOW_WIDTH as u64)).max(1) as usize;
+        (max_w, fit_h)
+    } else {
+        let fit_w = (rhs / (WINDOW_HEIGHT as u64)).max(1) as usize;
+        (fit_w, max_h)
+    }
+}
+
+fn resolve_windowed_target(window_handle: *mut std::ffi::c_void) -> (usize, usize, f32) {
+    let limits = window_display_limits(window_handle);
+    let (w, h) = compute_fitted_window_size(limits.map(|l| (l.max_client_w, l.max_client_h)));
+    let scale = limits.map_or(1.0, |l| l.backing_scale.max(1.0));
+    (w, h, scale)
+}
+
+fn windowed_options_for_size(w: usize, h: usize) -> WindowOptions {
+    if w == WINDOW_WIDTH && h == WINDOW_HEIGHT {
+        WindowOptions {
+            scale: Scale::X1,
+            ..WindowOptions::default()
+        }
+    } else {
+        WindowOptions {
+            scale: Scale::X1,
+            scale_mode: ScaleMode::AspectRatioStretch,
+            ..WindowOptions::default()
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AxisTap {
+    start: u16,
+    weights: [u16; 4],
+}
+
+fn build_axis_taps(src_len: usize, dst_len: usize) -> Vec<AxisTap> {
+    let mut taps = Vec::with_capacity(dst_len);
+    let src_f = src_len as f64;
+    let dst_f = dst_len as f64;
+    let box_w = src_f / dst_f;
+    let max_s0 = src_len.saturating_sub(4);
+
+    for d in 0..dst_len {
+        let (a, b) = if box_w <= 3.0 {
+            (d as f64 * box_w, (d + 1) as f64 * box_w)
+        } else {
+            let c = (d as f64 + 0.5) * box_w;
+            ((c - 1.5).max(0.0), (c + 1.5).min(src_f))
+        };
+        let mut s0 = (a.floor() as usize).min(src_len.saturating_sub(1));
+        let mut raw = [0.0f64; 4];
+        let mut total = 0.0f64;
+        for (k, slot) in raw.iter_mut().enumerate() {
+            let idx = s0 + k;
+            if idx < src_len {
+                let ov = (b.min((idx + 1) as f64) - a.max(idx as f64)).max(0.0);
+                *slot = ov;
+                total += ov;
+            }
+        }
+        if total <= 0.0 {
+            raw[0] = 1.0;
+            total = 1.0;
+        }
+        let mut max_k = 0usize;
+        for k in 1..4 {
+            if raw[k] > raw[max_k] {
+                max_k = k;
+            }
+        }
+        let mut weights = [0u16; 4];
+        let mut sum_others = 0i32;
+        for k in 0..4 {
+            if k != max_k {
+                let w = ((raw[k] / total) * 256.0).round() as i32;
+                weights[k] = w.clamp(0, 256) as u16;
+                sum_others += weights[k] as i32;
+            }
+        }
+        weights[max_k] = (256 - sum_others).clamp(0, 256) as u16;
+
+        if s0 > max_s0 {
+            let shift = s0 - max_s0;
+            let mut shifted = [0u16; 4];
+            for (k, &w) in weights.iter().enumerate() {
+                let dst_k = (k + shift).min(3);
+                shifted[dst_k] = shifted[dst_k].saturating_add(w);
+            }
+            s0 = max_s0;
+            weights = shifted;
+        }
+        taps.push(AxisTap {
+            start: s0 as u16,
+            weights,
+        });
+    }
+    taps
+}
+
+#[inline]
+fn pack_swar(p: u32) -> u64 {
+    let p = p as u64;
+    (p & 0x00FF_00FF) | ((p & 0x0000_FF00) << 24)
+}
+
+#[inline]
+fn unpack_swar(acc: u64) -> u32 {
+    ((acc & 0x00FF_00FF) as u32) | (((acc >> 24) & 0x0000_FF00) as u32)
+}
+
+const SWAR_ROUND_BIAS: u64 = 0x0000_0080_0080_0080;
+const SWAR_LANE_MASK: u64 = 0x0000_00FF_00FF_00FF;
+
+struct FrameDownscaler {
+    dst_w: usize,
+    dst_h: usize,
+    x_taps: Vec<AxisTap>,
+    y_taps: Vec<AxisTap>,
+    row_cache_idx: [u16; 4],
+    row_cache: Vec<[u64; WINDOW_WIDTH]>,
+    output: Vec<u32>,
+}
+
+impl FrameDownscaler {
+    fn new() -> Self {
+        Self {
+            dst_w: 0,
+            dst_h: 0,
+            x_taps: Vec::new(),
+            y_taps: Vec::new(),
+            row_cache_idx: [u16::MAX; 4],
+            row_cache: Vec::new(),
+            output: Vec::new(),
+        }
+    }
+
+    fn ensure_tables(&mut self, dst_w: usize, dst_h: usize) {
+        if self.dst_w == dst_w && self.dst_h == dst_h && !self.output.is_empty() {
+            return;
+        }
+        self.dst_w = dst_w;
+        self.dst_h = dst_h;
+        self.x_taps = build_axis_taps(WINDOW_WIDTH, dst_w);
+        self.y_taps = build_axis_taps(WINDOW_HEIGHT, dst_h);
+        if self.row_cache.len() != 4 {
+            self.row_cache = vec![[0u64; WINDOW_WIDTH]; 4];
+        }
+        self.row_cache_idx = [u16::MAX; 4];
+        self.output.resize(dst_w * dst_h, 0);
+    }
+
+    fn downscale(&mut self, src: &[u32], dst_w: usize, dst_h: usize) -> Option<&[u32]> {
+        if dst_w == 0 || dst_h == 0 || src.len() < WINDOW_WIDTH * WINDOW_HEIGHT {
+            return None;
+        }
+        let dst_w = dst_w.min(WINDOW_WIDTH);
+        let dst_h = dst_h.min(WINDOW_HEIGHT);
+        self.ensure_tables(dst_w, dst_h);
+        self.row_cache_idx = [u16::MAX; 4];
+
+        let x_taps = &self.x_taps;
+        let y_taps = &self.y_taps;
+        let row_cache = &mut self.row_cache;
+        let row_cache_idx = &mut self.row_cache_idx;
+        let output = &mut self.output;
+
+        for (dy, yt) in y_taps.iter().enumerate() {
+            let sy0 = yt.start as usize;
+            for (k, &w) in yt.weights.iter().enumerate() {
+                if w == 0 {
+                    continue;
+                }
+                let sy = sy0 + k;
+                let slot = sy & 3;
+                if row_cache_idx[slot] != sy as u16 {
+                    let src_row = &src[sy * WINDOW_WIDTH..(sy + 1) * WINDOW_WIDTH];
+                    let dst_row = &mut row_cache[slot][..dst_w];
+                    for (dx, xt) in x_taps.iter().enumerate() {
+                        let sx = xt.start as usize;
+                        let acc = pack_swar(src_row[sx]) * xt.weights[0] as u64
+                            + pack_swar(src_row[sx + 1]) * xt.weights[1] as u64
+                            + pack_swar(src_row[sx + 2]) * xt.weights[2] as u64
+                            + pack_swar(src_row[sx + 3]) * xt.weights[3] as u64;
+                        dst_row[dx] = ((acc + SWAR_ROUND_BIAS) >> 8) & SWAR_LANE_MASK;
+                    }
+                    row_cache_idx[slot] = sy as u16;
+                }
+            }
+
+            let w0 = yt.weights[0] as u64;
+            let w1 = yt.weights[1] as u64;
+            let w2 = yt.weights[2] as u64;
+            let w3 = yt.weights[3] as u64;
+            let r0 = &row_cache[sy0 & 3][..dst_w];
+            let r1 = &row_cache[(sy0 + 1) & 3][..dst_w];
+            let r2 = &row_cache[(sy0 + 2) & 3][..dst_w];
+            let r3 = &row_cache[(sy0 + 3) & 3][..dst_w];
+            let out_row = &mut output[dy * dst_w..(dy + 1) * dst_w];
+
+            for dx in 0..dst_w {
+                let acc = r0[dx] * w0 + r1[dx] * w1 + r2[dx] * w2 + r3[dx] * w3;
+                out_row[dx] = unpack_swar(((acc + SWAR_ROUND_BIAS) >> 8) & SWAR_LANE_MASK);
+            }
+        }
+
+        Some(&output[..dst_w * dst_h])
+    }
+}
+
 fn init_window_presenter(window: &mut Window) {
     window.set_target_fps(0); // Disabled: custom hybrid pacer handles timing
     attach_window_file_drop(window.get_window_handle());
@@ -7702,8 +7922,30 @@ fn init_window_presenter(window: &mut Window) {
 }
 
 #[inline]
-fn present_window_buffer(window: &mut Window, buffer: &[u32]) -> Result<(), minifb::Error> {
-    let res = window.update_with_buffer(buffer, WINDOW_WIDTH, WINDOW_HEIGHT);
+fn present_window_buffer(
+    window: &mut Window,
+    buffer: &[u32],
+    backing_scale: f32,
+    downscaler: &mut FrameDownscaler,
+) -> Result<(), minifb::Error> {
+    let (win_w, win_h) = window.get_size();
+    let scale = backing_scale.max(1.0);
+    let phys_w = (win_w as f32 * scale).round() as usize;
+    let phys_h = (win_h as f32 * scale).round() as usize;
+    let res = if phys_w >= WINDOW_WIDTH && phys_h >= WINDOW_HEIGHT {
+        window.update_with_buffer(buffer, WINDOW_WIDTH, WINDOW_HEIGHT)
+    } else {
+        let (dst_w, dst_h) = compute_fitted_window_size(Some((win_w, win_h)));
+        if dst_w < WINDOW_WIDTH || dst_h < WINDOW_HEIGHT {
+            if let Some(scaled) = downscaler.downscale(buffer, dst_w, dst_h) {
+                window.update_with_buffer(scaled, dst_w, dst_h)
+            } else {
+                window.update_with_buffer(buffer, WINDOW_WIDTH, WINDOW_HEIGHT)
+            }
+        } else {
+            window.update_with_buffer(buffer, WINDOW_WIDTH, WINDOW_HEIGHT)
+        }
+    };
     if res.is_ok() {
         present_platform_frame(window.get_window_handle());
     }
@@ -7719,7 +7961,12 @@ fn prime_audio_cushion<P: Producer<Item = f32> + Observer>(producer: &mut P, tar
     }
 }
 
-fn toggle_fullscreen_window(window: &mut Window, is_fullscreen: &mut bool, title: &str) {
+fn toggle_fullscreen_window(
+    window: &mut Window,
+    is_fullscreen: &mut bool,
+    backing_scale: &mut f32,
+    title: &str,
+) {
     *is_fullscreen = !*is_fullscreen;
     if *is_fullscreen {
         let (sw, sh) = get_screen_resolution();
@@ -7736,19 +7983,20 @@ fn toggle_fullscreen_window(window: &mut Window, is_fullscreen: &mut bool, title
         )
         .expect("Failed to create fullscreen window");
         window.set_position(0, 0);
+        init_window_presenter(window);
     } else {
-        *window = Window::new(
-            title,
-            WINDOW_WIDTH,
-            WINDOW_HEIGHT,
-            WindowOptions {
-                scale: Scale::X1,
-                ..WindowOptions::default()
-            },
-        )
-        .expect("Failed to create window");
+        let (win_w, win_h, scale) = resolve_windowed_target(window.get_window_handle());
+        *backing_scale = scale;
+        *window = Window::new(title, win_w, win_h, windowed_options_for_size(win_w, win_h))
+            .expect("Failed to create window");
+        init_window_presenter(window);
+        if (win_w, win_h) != (WINDOW_WIDTH, WINDOW_HEIGHT) {
+            clamp_window_to_work_area(window.get_window_handle());
+        }
     }
-    init_window_presenter(window);
+    if let Some(limits) = window_display_limits(window.get_window_handle()) {
+        *backing_scale = limits.backing_scale.max(1.0);
+    }
 }
 
 fn oxidenes_version() -> &'static str {
@@ -16013,19 +16261,26 @@ fn main() {
     }
     let mut update_dismissed = false;
 
+    let (init_win_w, init_win_h, mut window_backing_scale) =
+        resolve_windowed_target(std::ptr::null_mut());
     let mut window = Window::new(
         &version_banner(),
-        WINDOW_WIDTH,
-        WINDOW_HEIGHT,
-        WindowOptions {
-            scale: Scale::X1,
-            ..WindowOptions::default()
-        },
+        init_win_w,
+        init_win_h,
+        windowed_options_for_size(init_win_w, init_win_h),
     )
     .expect("Failed to create window");
 
     init_platform_app(oxidenes_version());
     init_window_presenter(&mut window);
+    if (init_win_w, init_win_h) != (WINDOW_WIDTH, WINDOW_HEIGHT) {
+        clamp_window_to_work_area(window.get_window_handle());
+    }
+    if let Some(limits) = window_display_limits(window.get_window_handle()) {
+        window_backing_scale = limits.backing_scale.max(1.0);
+    }
+    let mut frame_downscaler = FrameDownscaler::new();
+    let mut pending_screen_fit_check = false;
 
     let target_fps = if config.region == "pal" { 50 } else { 60 };
     let frame_duration_ns: u64 = 1_000_000_000 / target_fps as u64;
@@ -16940,7 +17195,12 @@ fn main() {
                     should_quit = true;
                 }
                 DesktopMenuAction::ToggleFullscreen => {
-                    toggle_fullscreen_window(&mut window, &mut is_fullscreen, &window_title);
+                    toggle_fullscreen_window(
+                        &mut window,
+                        &mut is_fullscreen,
+                        &mut window_backing_scale,
+                        &window_title,
+                    );
                     if !tv_standby.active && matches!(emulator_state, EmulatorState::Game) {
                         overlay_message = Some(
                             if is_fullscreen {
@@ -16952,6 +17212,9 @@ fn main() {
                         );
                         overlay_timer = 60;
                     }
+                }
+                DesktopMenuAction::ScreenParametersChanged => {
+                    pending_screen_fit_check = true;
                 }
                 DesktopMenuAction::ToggleTvPower => {
                     toggled_tv_power_this_frame = true;
@@ -16987,11 +17250,43 @@ fn main() {
                 _ => {}
             }
         }
+        if pending_screen_fit_check && !mouse_left_down {
+            pending_screen_fit_check = false;
+            if !is_fullscreen {
+                let (target_w, target_h, new_scale) =
+                    resolve_windowed_target(window.get_window_handle());
+                window_backing_scale = new_scale;
+                if window.get_size() != (target_w, target_h) {
+                    #[cfg(target_os = "windows")]
+                    let prev_pos = window.get_position();
+                    window = Window::new(
+                        &window_title,
+                        target_w,
+                        target_h,
+                        windowed_options_for_size(target_w, target_h),
+                    )
+                    .expect("Failed to resize window");
+                    init_window_presenter(&mut window);
+                    #[cfg(target_os = "windows")]
+                    window.set_position(prev_pos.0, prev_pos.1);
+                    if (target_w, target_h) != (WINDOW_WIDTH, WINDOW_HEIGHT) {
+                        clamp_window_to_work_area(window.get_window_handle());
+                    }
+                    if let Some(limits) = window_display_limits(window.get_window_handle()) {
+                        window_backing_scale = limits.backing_scale.max(1.0);
+                    }
+                }
+            } else if let Some(limits) = window_display_limits(window.get_window_handle()) {
+                window_backing_scale = limits.backing_scale.max(1.0);
+            }
+        }
         if tv_standby.active || toggled_tv_power_this_frame {
             frame_actions.retain(|act| {
                 matches!(
                     act,
-                    DesktopMenuAction::QuitApp | DesktopMenuAction::ToggleFullscreen
+                    DesktopMenuAction::QuitApp
+                        | DesktopMenuAction::ToggleFullscreen
+                        | DesktopMenuAction::ScreenParametersChanged
                 )
             });
             mouse_left_click = false;
@@ -17396,7 +17691,8 @@ fn main() {
                         | DesktopMenuAction::ToggleFullscreen
                         | DesktopMenuAction::QuitApp
                         | DesktopMenuAction::ToggleTvPower
-                        | DesktopMenuAction::AppDeactivated => {}
+                        | DesktopMenuAction::AppDeactivated
+                        | DesktopMenuAction::ScreenParametersChanged => {}
                     }
                 }
 
@@ -18716,7 +19012,12 @@ fn main() {
                                         0
                                     },
                                 );
-                                let _ = present_window_buffer(&mut window, &composite_buffer);
+                                let _ = present_window_buffer(
+                                    &mut window,
+                                    &composite_buffer,
+                                    window_backing_scale,
+                                    &mut frame_downscaler,
+                                );
 
                                 match Cartridge::new_with_romdb(&rom_data, Some(&romdb)) {
                                     Ok(cart) => {
@@ -19115,8 +19416,13 @@ fn main() {
                     hovered_panel_btn,
                     pressed_panel_btn,
                 );
-                present_window_buffer(&mut window, &composite_buffer)
-                    .expect("Failed to update window");
+                present_window_buffer(
+                    &mut window,
+                    &composite_buffer,
+                    window_backing_scale,
+                    &mut frame_downscaler,
+                )
+                .expect("Failed to update window");
             }
 
             EmulatorState::Game => {
@@ -19143,8 +19449,13 @@ fn main() {
                         hovered_panel_btn,
                         pressed_panel_btn,
                     );
-                    present_window_buffer(&mut window, &composite_buffer)
-                        .expect("Failed to update window");
+                    present_window_buffer(
+                        &mut window,
+                        &composite_buffer,
+                        window_backing_scale,
+                        &mut frame_downscaler,
+                    )
+                    .expect("Failed to update window");
                 } else {
                     if standby_led_dirty {
                         restore_tv_panel_led(
@@ -19360,7 +19671,8 @@ fn main() {
                                 | DesktopMenuAction::QuitApp
                                 | DesktopMenuAction::ToggleHelp
                                 | DesktopMenuAction::ToggleTvPower
-                                | DesktopMenuAction::AppDeactivated => {}
+                                | DesktopMenuAction::AppDeactivated
+                                | DesktopMenuAction::ScreenParametersChanged => {}
                             }
                         }
                     }
@@ -21363,8 +21675,13 @@ fn main() {
                             hovered_panel_btn,
                             pressed_panel_btn,
                         );
-                        present_window_buffer(&mut window, &composite_buffer)
-                            .expect("Failed to update window");
+                        present_window_buffer(
+                            &mut window,
+                            &composite_buffer,
+                            window_backing_scale,
+                            &mut frame_downscaler,
+                        )
+                        .expect("Failed to update window");
                     } else {
                         let mut m = MenuState::new();
                         m.refresh_vault_count(&config);
@@ -29190,6 +29507,97 @@ mod tests {
                 &saves_dir,
                 "/tmp/focus.nes",
             ));
+        }
+
+        #[test]
+        fn compute_fitted_window_size_leaves_big_screens_untouched_and_fits_small_screens() {
+            assert_eq!(compute_fitted_window_size(None), (1092, 880));
+            assert_eq!(compute_fitted_window_size(Some((0, 0))), (1092, 880));
+            assert_eq!(compute_fitted_window_size(Some((1092, 880))), (1092, 880));
+            assert_eq!(compute_fitted_window_size(Some((1920, 1080))), (1092, 880));
+            assert_eq!(compute_fitted_window_size(Some((2560, 1440))), (1092, 880));
+            assert_eq!(compute_fitted_window_size(Some((3840, 2160))), (1092, 880));
+            assert_eq!(compute_fitted_window_size(Some((1728, 1000))), (1092, 880));
+
+            let cases = [
+                ((1440, 777), (964, 777)),
+                ((1512, 846), (1049, 846)),
+                ((1350, 688), (853, 688)),
+                ((1280, 736), (913, 736)),
+                ((1280, 650), (806, 650)),
+                ((1024, 700), (868, 700)),
+                ((900, 1000), (900, 725)),
+            ];
+            let power = tv_cabinet_layout(TvCabinetTheme::CharcoalXbr1990).power;
+            for ((max_w, max_h), expected) in cases {
+                let fitted = compute_fitted_window_size(Some((max_w, max_h)));
+                assert_eq!(fitted, expected, "max=({max_w}, {max_h})");
+                assert!(fitted.0 <= max_w && fitted.1 <= max_h);
+                assert!(fitted.0 >= 1 && fitted.1 >= 1);
+                let mx = (power.cx() as f32 + 0.5) * (fitted.0 as f32 / WINDOW_WIDTH as f32);
+                let my = (power.cy() as f32 + 0.5) * (fitted.1 as f32 / WINDOW_HEIGHT as f32);
+                let mapped = window_pos_to_frame_coords(mx, my, fitted.0, fitted.1)
+                    .expect("mapped power button coords");
+                assert!(
+                    power.contains(mapped.0, mapped.1),
+                    "fitted={fitted:?} mapped={mapped:?} power={power:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn frame_downscaler_preserves_colors_and_prevents_scanline_moire() {
+            let mut ds = FrameDownscaler::new();
+            assert!(ds.output.is_empty());
+            assert!(ds.row_cache.is_empty());
+
+            let solids = [
+                0x0000_0000u32,
+                0x00FF_FFFF,
+                0x00FF_0000,
+                0x0000_FF00,
+                0x0000_00FF,
+            ];
+            let mut src = vec![0u32; WINDOW_WIDTH * WINDOW_HEIGHT];
+            assert!(ds.downscale(&src, 0, 688).is_none());
+            assert!(ds.downscale(&src[..100], 853, 688).is_none());
+            for (dw, dh) in [(853usize, 688usize), (964, 777), (256, 206)] {
+                for &color in &solids {
+                    src.fill(color);
+                    let out = ds.downscale(&src, dw, dh).expect("downscaled solid");
+                    assert_eq!(out.len(), dw * dh);
+                    assert!(
+                        out.iter().all(|&px| px == color),
+                        "color mismatch for {color:#010x} at {dw}x{dh}"
+                    );
+                }
+            }
+
+            for y in 0..WINDOW_HEIGHT {
+                let px = if y % 2 == 0 { 0x00C8_C8C8 } else { 0x0000_0000 };
+                src[y * WINDOW_WIDTH..(y + 1) * WINDOW_WIDTH].fill(px);
+            }
+            let out = ds.downscale(&src, 853, 688).expect("downscaled scanlines");
+            let mut sum = 0u64;
+            let mut min_luma = 255u32;
+            let mut max_luma = 0u32;
+            for y in 16..672 {
+                let px = out[y * 853 + 426];
+                let r = (px >> 16) & 0xFF;
+                let g = (px >> 8) & 0xFF;
+                let b = px & 0xFF;
+                assert_eq!(r, g);
+                assert_eq!(g, b);
+                min_luma = min_luma.min(r);
+                max_luma = max_luma.max(r);
+                sum += r as u64;
+            }
+            let mean = sum as f64 / (672 - 16) as f64;
+            assert!((mean - 100.0).abs() <= 2.0, "scanline mean drifted: {mean}");
+            assert!(
+                min_luma >= 40 && max_luma <= 160,
+                "excessive scanline moire contrast: min={min_luma} max={max_luma}"
+            );
         }
     }
 }
