@@ -185,6 +185,10 @@ fn macos_bundle_opts_out_of_gamemode_and_tracks_deactivation_without_gamecontrol
         DesktopMenuAction::from_tag(19),
         Some(DesktopMenuAction::AppDeactivated)
     );
+    assert_eq!(
+        DesktopMenuAction::from_tag(20),
+        Some(DesktopMenuAction::ScreenParametersChanged)
+    );
 
     let objc = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -193,5 +197,9 @@ fn macos_bundle_opts_out_of_gamemode_and_tracks_deactivation_without_gamecontrol
     .expect("read oxidenes_macos.m");
     assert!(objc.contains("OXIDE_ACTION_APP_DEACTIVATED"));
     assert!(objc.contains("NSApplicationDidResignActiveNotification"));
+    assert!(objc.contains("OXIDE_ACTION_SCREEN_PARAMETERS_CHANGED"));
+    assert!(objc.contains("NSApplicationDidChangeScreenParametersNotification"));
+    assert!(objc.contains("oxidenes_macos_max_window_client_size"));
+    assert!(objc.contains("oxidenes_macos_clamp_window_to_visible_frame"));
     assert!(!objc.contains("GameController/GameController.h"));
 }

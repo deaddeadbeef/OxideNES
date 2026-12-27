@@ -39,6 +39,7 @@ enum {
     OXIDE_ACTION_PLAY_OXIDE_3D = 17,
     OXIDE_ACTION_TOGGLE_TV_POWER = 18,
     OXIDE_ACTION_APP_DEACTIVATED = 19,
+    OXIDE_ACTION_SCREEN_PARAMETERS_CHANGED = 20,
 };
 
 static pthread_mutex_t g_queue_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -173,6 +174,7 @@ static void attach_drop_methods_to_class(Class cls) {
 - (void)handleOpenDocumentEvent:(NSAppleEventDescriptor *)event
                  withReplyEvent:(NSAppleEventDescriptor *)replyEvent;
 - (void)handleAppDidResignActive:(NSNotification *)note;
+- (void)handleScreenParametersChanged:(NSNotification *)note;
 @end
 
 @implementation OxideNESMenuTarget
@@ -224,6 +226,11 @@ static void attach_drop_methods_to_class(Class cls) {
 - (void)handleAppDidResignActive:(NSNotification *)note {
     (void)note;
     push_menu_action(OXIDE_ACTION_APP_DEACTIVATED);
+}
+
+- (void)handleScreenParametersChanged:(NSNotification *)note {
+    (void)note;
+    push_menu_action(OXIDE_ACTION_SCREEN_PARAMETERS_CHANGED);
 }
 @end
 
@@ -313,6 +320,13 @@ void oxidenes_macos_init_after_window(const char *version_utf8) {
                selector:@selector(handleAppDidResignActive:)
                    name:NSApplicationDidResignActiveNotification
                  object:nil];
+
+        // Observe display/Dock/resolution changes to keep windowed mode inside the visible screen.
+        [[NSNotificationCenter defaultCenter]
+            addObserver:g_menu_target
+               selector:@selector(handleScreenParametersChanged:)
+                   name:NSApplicationDidChangeScreenParametersNotification
+                 object:app];
 
         NSMenu *mainMenu = [[[NSMenu alloc] initWithTitle:@"MainMenu"] autorelease];
 
@@ -600,6 +614,7 @@ bool oxidenes_macos_pick_rom_folder(const char *initial_dir_utf8, char *out_buf,
 
 bool oxidenes_macos_primary_screen_size(uint32_t *out_w, uint32_t *out_h) {
     @autoreleasepool {
+        [NSApplication sharedApplication];
         NSScreen *screen = [NSScreen mainScreen];
         if (!screen) {
             NSArray<NSScreen *> *screens = [NSScreen screens];
@@ -619,6 +634,51 @@ bool oxidenes_macos_primary_screen_size(uint32_t *out_w, uint32_t *out_h) {
         }
         if (out_h) {
             *out_h = (uint32_t)frame.size.height;
+        }
+        return true;
+    }
+}
+
+bool oxidenes_macos_max_window_client_size(
+    void *ns_window_ptr,
+    uint32_t *out_w,
+    uint32_t *out_h,
+    float *out_backing_scale
+) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        NSScreen *screen = nil;
+        if (ns_window_ptr) {
+            screen = [(NSWindow *)ns_window_ptr screen];
+        }
+        if (!screen) {
+            screen = [NSScreen mainScreen];
+        }
+        if (!screen) {
+            NSArray<NSScreen *> *screens = [NSScreen screens];
+            if ([screens count] > 0) {
+                screen = [screens objectAtIndex:0];
+            }
+        }
+        if (!screen) {
+            return false;
+        }
+        NSRect visible = [screen visibleFrame];
+        NSRect content = [NSWindow
+            contentRectForFrameRect:visible
+                          styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)];
+        if (content.size.width <= 0.0 || content.size.height <= 0.0) {
+            return false;
+        }
+        if (out_w) {
+            *out_w = (uint32_t)content.size.width;
+        }
+        if (out_h) {
+            *out_h = (uint32_t)content.size.height;
+        }
+        if (out_backing_scale) {
+            CGFloat scale = [screen backingScaleFactor];
+            *out_backing_scale = (scale > 0.0) ? (float)scale : 1.0f;
         }
         return true;
     }
@@ -741,6 +801,47 @@ static void install_fast_key_handlers(NSWindow *win) {
     SEL resignSel = @selector(resignKeyWindow);
     g_orig_resign_key_window = (void (*)(id, SEL))class_getMethodImplementation(cls, resignSel);
     class_replaceMethod(cls, resignSel, (IMP)oxidenes_fast_resign_key_window, "v@:");
+}
+
+void oxidenes_macos_clamp_window_to_visible_frame(void *ns_window_ptr) {
+    if (!ns_window_ptr) {
+        return;
+    }
+    @autoreleasepool {
+        NSWindow *win = (NSWindow *)ns_window_ptr;
+        NSScreen *screen = [win screen] ? [win screen] : [NSScreen mainScreen];
+        if (!screen) {
+            return;
+        }
+        NSRect frame = [win frame];
+        NSRect visible = [screen visibleFrame];
+        if (visible.size.width <= 0.0 || visible.size.height <= 0.0) {
+            return;
+        }
+        bool overflows = frame.origin.x < NSMinX(visible)
+            || NSMaxX(frame) > NSMaxX(visible)
+            || frame.origin.y < NSMinY(visible)
+            || NSMaxY(frame) > NSMaxY(visible);
+        if (!overflows) {
+            return;
+        }
+        if (frame.size.width >= visible.size.width) {
+            frame.origin.x = NSMinX(visible) + (visible.size.width - frame.size.width) * 0.5;
+        } else if (frame.origin.x < NSMinX(visible)) {
+            frame.origin.x = NSMinX(visible);
+        } else if (NSMaxX(frame) > NSMaxX(visible)) {
+            frame.origin.x = NSMaxX(visible) - frame.size.width;
+        }
+
+        if (frame.size.height >= visible.size.height) {
+            frame.origin.y = NSMaxY(visible) - frame.size.height;
+        } else if (frame.origin.y < NSMinY(visible)) {
+            frame.origin.y = NSMinY(visible);
+        } else if (NSMaxY(frame) > NSMaxY(visible)) {
+            frame.origin.y = NSMaxY(visible) - frame.size.height;
+        }
+        [win setFrameOrigin:frame.origin];
+    }
 }
 
 void oxidenes_macos_configure_window_presenter(void *ns_window_ptr) {

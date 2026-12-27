@@ -1280,7 +1280,7 @@ dependencies = [
 
 [[package]]
 name = "oxidenes"
-version = "0.3.78"
+version = "0.3.79"
 dependencies = [
  "blip_buf",
  "cpal",
@@ -1297,7 +1297,9 @@ dependencies = [
  "serde_json",
  "socket2",
  "ureq",
+ "wayland-client",
  "winres",
+ "x11-dl",
 ]
 
 [[package]]
