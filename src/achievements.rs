@@ -33,6 +33,135 @@ struct AchievementDef {
     conditions: String,
 }
 
+enum CompiledOp {
+    Eq(u8),
+    Ne(u8),
+    Gt(u8),
+    Lt(u8),
+    Ge(u8),
+    Le(u8),
+    DeltaNe,
+}
+
+struct CompiledSingleCond {
+    addr: usize,
+    op: CompiledOp,
+}
+
+enum CompiledCondSet {
+    Invalid,
+    All(Vec<CompiledSingleCond>),
+}
+
+impl CompiledCondSet {
+    fn uses_delta(&self) -> bool {
+        match self {
+            CompiledCondSet::Invalid => false,
+            CompiledCondSet::All(conds) => {
+                conds.iter().any(|c| matches!(c.op, CompiledOp::DeltaNe))
+            }
+        }
+    }
+
+    #[inline]
+    fn matches(&self, ram: &[u8], prev_ram: &[u8]) -> bool {
+        let CompiledCondSet::All(conds) = self else {
+            return false;
+        };
+        if conds.is_empty() {
+            return false;
+        }
+        for cond in conds {
+            let actual = ram.get(cond.addr).copied().unwrap_or(0);
+            let ok = match cond.op {
+                CompiledOp::Eq(expected) => actual == expected,
+                CompiledOp::Ne(expected) => actual != expected,
+                CompiledOp::Gt(expected) => actual > expected,
+                CompiledOp::Lt(expected) => actual < expected,
+                CompiledOp::Ge(expected) => actual >= expected,
+                CompiledOp::Le(expected) => actual <= expected,
+                CompiledOp::DeltaNe => {
+                    let prev = prev_ram.get(cond.addr).copied().unwrap_or(0);
+                    actual != prev
+                }
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn compile_single(cond: &str) -> Option<CompiledSingleCond> {
+    if cond.starts_with("d0xH") || cond.starts_with("d0xh") {
+        let pos = cond.find("!=")?;
+        let addr = u16::from_str_radix(&cond[4..pos], 16).ok()? as usize;
+        return Some(CompiledSingleCond {
+            addr,
+            op: CompiledOp::DeltaNe,
+        });
+    }
+
+    if cond.starts_with("0xH") || cond.starts_with("0xh") {
+        let (op_pos, op, op_len) = if let Some(p) = cond.find(">=") {
+            (p, ">=", 2)
+        } else if let Some(p) = cond.find("<=") {
+            (p, "<=", 2)
+        } else if let Some(p) = cond.find("!=") {
+            (p, "!=", 2)
+        } else if let Some(p) = cond.find('>') {
+            (p, ">", 1)
+        } else if let Some(p) = cond.find('<') {
+            (p, "<", 1)
+        } else {
+            let p = cond.find('=')?;
+            (p, "=", 1)
+        };
+
+        let addr = u16::from_str_radix(&cond[3..op_pos], 16).ok()? as usize;
+        let val_str = &cond[op_pos + op_len..];
+        let expected = if val_str.starts_with("0x") || val_str.starts_with("0X") {
+            u8::from_str_radix(&val_str[2..], 16).unwrap_or(0)
+        } else {
+            val_str.parse::<u8>().unwrap_or(0)
+        };
+        let compiled_op = match op {
+            "=" => CompiledOp::Eq(expected),
+            "!=" => CompiledOp::Ne(expected),
+            ">" => CompiledOp::Gt(expected),
+            "<" => CompiledOp::Lt(expected),
+            ">=" => CompiledOp::Ge(expected),
+            "<=" => CompiledOp::Le(expected),
+            _ => return None,
+        };
+        Some(CompiledSingleCond {
+            addr,
+            op: compiled_op,
+        })
+    } else {
+        None
+    }
+}
+
+fn compile_conditions(conditions: &str) -> CompiledCondSet {
+    if conditions.is_empty() {
+        return CompiledCondSet::Invalid;
+    }
+    let mut compiled = Vec::new();
+    for part in conditions.split("_S_") {
+        let Some(single) = compile_single(part.trim()) else {
+            return CompiledCondSet::Invalid;
+        };
+        compiled.push(single);
+    }
+    if compiled.is_empty() {
+        CompiledCondSet::Invalid
+    } else {
+        CompiledCondSet::All(compiled)
+    }
+}
+
 pub struct AchievementEngine {
     pub achievements: Vec<Achievement>,
     pub game_title: String,
@@ -43,6 +172,8 @@ pub struct AchievementEngine {
     enabled: bool,
     prev_ram: Vec<u8>,
     cache_path: Option<PathBuf>,
+    compiled: Vec<CompiledCondSet>,
+    needs_prev_ram: bool,
 }
 
 impl AchievementEngine {
@@ -57,7 +188,26 @@ impl AchievementEngine {
             enabled: false,
             prev_ram: Vec::new(),
             cache_path: None,
+            compiled: Vec::new(),
+            needs_prev_ram: false,
         }
+    }
+
+    fn rebuild_compiled(&mut self) {
+        self.compiled = self
+            .achievements
+            .iter()
+            .map(|a| compile_conditions(&a.conditions))
+            .collect();
+        self.recompute_needs_prev_ram();
+    }
+
+    fn recompute_needs_prev_ram(&mut self) {
+        self.needs_prev_ram = self
+            .achievements
+            .iter()
+            .zip(self.compiled.iter())
+            .any(|(ach, cond)| !ach.unlocked && cond.uses_delta());
     }
 }
 
@@ -136,22 +286,26 @@ impl AchievementEngine {
             .sum();
         engine.enabled = !engine.achievements.is_empty();
         engine.cache_path = state_path;
+        engine.rebuild_compiled();
         engine
     }
 
     /// Evaluate all locked achievements against current RAM state.
     pub fn check_frame(&mut self, ram: &[u8]) {
-        if !self.enabled {
+        if !self.enabled || self.unlocked_count >= self.achievements.len() {
             return;
+        }
+        if self.compiled.len() != self.achievements.len() {
+            self.rebuild_compiled();
         }
 
         let mut to_unlock: Option<Vec<u32>> = None;
 
-        for ach in &self.achievements {
+        for (ach, cond) in self.achievements.iter().zip(self.compiled.iter()) {
             if ach.unlocked {
                 continue;
             }
-            if evaluate_conditions(&ach.conditions, ram, &self.prev_ram) {
+            if cond.matches(ram, &self.prev_ram) {
                 to_unlock.get_or_insert_with(Vec::new).push(ach.id);
             }
         }
@@ -160,13 +314,16 @@ impl AchievementEngine {
             for id in ids {
                 self.unlock(id);
             }
+            self.recompute_needs_prev_ram();
         }
 
-        if self.prev_ram.len() == ram.len() {
-            self.prev_ram.copy_from_slice(ram);
-        } else {
-            self.prev_ram.clear();
-            self.prev_ram.extend_from_slice(ram);
+        if self.needs_prev_ram {
+            if self.prev_ram.len() == ram.len() {
+                self.prev_ram.copy_from_slice(ram);
+            } else {
+                self.prev_ram.clear();
+                self.prev_ram.extend_from_slice(ram);
+            }
         }
     }
 
@@ -192,10 +349,14 @@ impl AchievementEngine {
         });
 
         self.save_unlock_state();
+        self.recompute_needs_prev_ram();
     }
 
     /// Return active notifications, decrement timers, remove expired.
     pub fn tick_notifications(&mut self) {
+        if self.notifications.is_empty() {
+            return;
+        }
         for n in &mut self.notifications {
             if n.frames_remaining > 0 {
                 n.frames_remaining -= 1;
@@ -229,24 +390,24 @@ impl AchievementEngine {
 
 /// Evaluate a RetroAchievements-style condition string against RAM.
 /// Supports basic conditions joined by `_S_` (AND):
-///   `0xHADDR=VALUE`  — byte equals value
-///   `0xHADDR>VALUE`  — byte greater than value
-///   `0xHADDR<VALUE`  — byte less than value
-///   `d0xHADDR!=0xHADDR` — value changed from previous frame (delta)
+///   `0xHADDR=VALUE`  -- byte equals value
+///   `0xHADDR>VALUE`  -- byte greater than value
+///   `0xHADDR<VALUE`  -- byte less than value
+///   `d0xHADDR!=0xHADDR` -- value changed from previous frame (delta)
+#[cfg(test)]
 fn evaluate_conditions(conditions: &str, ram: &[u8], prev_ram: &[u8]) -> bool {
     if conditions.is_empty() {
         return false;
     }
-    let parts: Vec<&str> = conditions.split("_S_").collect();
-    for part in parts {
-        let part = part.trim();
-        if !evaluate_single(part, ram, prev_ram) {
+    for part in conditions.split("_S_") {
+        if !evaluate_single(part.trim(), ram, prev_ram) {
             return false;
         }
     }
     true
 }
 
+#[cfg(test)]
 fn evaluate_single(cond: &str, ram: &[u8], prev_ram: &[u8]) -> bool {
     // Delta condition: d0xHADDR!=0xHADDR
     if cond.starts_with("d0xH") || cond.starts_with("d0xh") {
@@ -577,5 +738,90 @@ mod tests {
         assert_eq!(engine.unlocked_count, 1);
         assert_eq!(engine.total_points, 10);
         assert_eq!(engine.notifications.len(), 1);
+    }
+
+    #[test]
+    fn test_compiled_condition_parity_and_delta_pruning() {
+        let cases = [
+            "0xH0010=5",
+            "0xH0010=0x05",
+            "0xH0010!=5",
+            "0xH0010>4",
+            "0xH0010>5",
+            "0xH0010<6",
+            "0xH0010<5",
+            "0xH0010>=5",
+            "0xH0010>=6",
+            "0xH0010<=5",
+            "0xH0010<=4",
+            "0xH0010=5_S_0xH0011=0xFF",
+            "d0xH0012!=0xH0012",
+            "0xH0010=5_S_d0xH0012!=0xH0012",
+            "",
+            "bad_condition",
+            "0xHZZZZ=1",
+            "d0xH0012",
+            "0xH0010=5_S_bad",
+        ];
+        let mut prev = vec![0u8; 2048];
+        let mut ram = vec![0u8; 2048];
+        prev[0x12] = 1;
+        ram[0x10] = 5;
+        ram[0x11] = 0xFF;
+        ram[0x12] = 2;
+
+        for cond in cases {
+            let compiled = compile_conditions(cond);
+            assert_eq!(
+                compiled.matches(&ram, &prev),
+                evaluate_conditions(cond, &ram, &prev),
+                "compiled mismatch for {cond:?}"
+            );
+        }
+
+        // Verify invalid condition with trailing valid condition stays false
+        assert!(!compile_conditions("bad_S_0xH0010=5").matches(&ram, &prev));
+
+        // Verify lazy compile after direct push and needs_prev_ram clearing after unlock
+        let mut engine = AchievementEngine::new();
+        engine.enabled = true;
+        engine.achievements.push(Achievement {
+            id: 42,
+            title: "Delta".to_string(),
+            description: "Change byte 0x12".to_string(),
+            points: 5,
+            conditions: "d0xH0012!=0xH0012".to_string(),
+            unlocked: false,
+        });
+        assert_eq!(engine.compiled.len(), 0);
+        let mut frame1 = vec![0u8; 2048];
+        frame1[0x12] = 10;
+        engine.check_frame(&frame1);
+        assert_eq!(engine.compiled.len(), 1);
+        assert!(engine.achievements[0].unlocked);
+        assert!(!engine.needs_prev_ram);
+
+        // Delta transition on second frame after seeding prev_ram
+        let mut engine2 = AchievementEngine::new();
+        engine2.enabled = true;
+        engine2.achievements.push(Achievement {
+            id: 43,
+            title: "Delta2".to_string(),
+            description: "Change byte 0x13".to_string(),
+            points: 5,
+            conditions: "d0xH0013!=0xH0013".to_string(),
+            unlocked: false,
+        });
+        let f0 = vec![0u8; 2048];
+        engine2.check_frame(&f0);
+        assert!(!engine2.achievements[0].unlocked);
+        assert!(engine2.needs_prev_ram);
+        assert_eq!(engine2.prev_ram.len(), 2048);
+
+        let mut f1 = vec![0u8; 2048];
+        f1[0x13] = 7;
+        engine2.check_frame(&f1);
+        assert!(engine2.achievements[0].unlocked);
+        assert!(!engine2.needs_prev_ram);
     }
 }

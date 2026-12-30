@@ -19,6 +19,7 @@ pub enum Mirroring {
 pub struct Cartridge {
     pub mapper: MapperEnum,
     pub has_battery: bool,
+    pub has_expansion_audio: bool,
     pub rom_title: Option<String>,
 }
 
@@ -174,9 +175,12 @@ impl Cartridge {
             }
         };
 
+        let has_expansion_audio = mapper.has_expansion_audio();
+
         Ok(Cartridge {
             mapper,
             has_battery,
+            has_expansion_audio,
             rom_title,
         })
     }

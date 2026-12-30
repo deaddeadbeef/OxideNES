@@ -53,6 +53,7 @@ pub struct Ppu {
     open_bus: u8,
     oam_dirty: bool,
     greyscale: bool,
+    greyscale_mask: u8,
     emphasis: u8,
     bg_enabled_scanlines: u8,
     left_bg_clipped_scanlines: u8,
@@ -102,6 +103,38 @@ const NES_PALETTE: [u32; 64] = [
     0x000000,
 ];
 
+const fn build_nes_emphasis_palette() -> [[u32; 64]; 8] {
+    let mut table = [[0u32; 64]; 8];
+    let mut emp = 0usize;
+    while emp < 8 {
+        let mut idx = 0usize;
+        while idx < 64 {
+            let color = NES_PALETTE[idx];
+            let mut r = (color >> 16) & 0xFF;
+            let mut g = (color >> 8) & 0xFF;
+            let mut b = color & 0xFF;
+            if emp & 0x01 != 0 {
+                g = g * 3 / 4;
+                b = b * 3 / 4;
+            }
+            if emp & 0x02 != 0 {
+                r = r * 3 / 4;
+                b = b * 3 / 4;
+            }
+            if emp & 0x04 != 0 {
+                r = r * 3 / 4;
+                g = g * 3 / 4;
+            }
+            table[emp][idx] = (r << 16) | (g << 8) | b;
+            idx += 1;
+        }
+        emp += 1;
+    }
+    table
+}
+
+const NES_EMPHASIS_PALETTE: [[u32; 64]; 8] = build_nes_emphasis_palette();
+
 impl Ppu {
     pub fn new() -> Self {
         Ppu {
@@ -147,6 +180,7 @@ impl Ppu {
             open_bus: 0,
             oam_dirty: true,
             greyscale: false,
+            greyscale_mask: 0x3F,
             emphasis: 0,
             bg_enabled_scanlines: 0,
             left_bg_clipped_scanlines: 0,
@@ -176,23 +210,14 @@ impl Ppu {
     }
 
     #[inline(always)]
-    fn mirror_vram_addr(mirroring: &Mirroring, addr: u16) -> u16 {
-        let mirrored = addr & 0x2FFF;
-        let vram_index = mirrored - 0x2000;
-        let nametable = vram_index / 0x0400;
+    fn mirror_vram_addr(mirroring: Mirroring, addr: u16) -> u16 {
+        let vram_index = addr & 0x0FFF;
         match mirroring {
-            Mirroring::Vertical => match nametable {
-                2 | 3 => vram_index - 0x800,
-                _ => vram_index,
-            },
-            Mirroring::Horizontal => match nametable {
-                1 | 2 => vram_index - 0x400,
-                3 => vram_index - 0x800,
-                _ => vram_index,
-            },
-            Mirroring::SingleScreenLower => vram_index % 0x0400,
-            Mirroring::SingleScreenUpper => (vram_index % 0x0400) + 0x0400,
-            _ => vram_index, // FourScreen
+            Mirroring::Vertical => vram_index & 0x07FF,
+            Mirroring::Horizontal => ((vram_index >> 1) & 0x0400) | (vram_index & 0x03FF),
+            Mirroring::SingleScreenLower => vram_index & 0x03FF,
+            Mirroring::SingleScreenUpper => (vram_index & 0x03FF) | 0x0400,
+            Mirroring::FourScreen => vram_index,
         }
     }
 
@@ -212,7 +237,7 @@ impl Ppu {
             0x0000..=0x1FFF => cart.mapper.read_chr(addr),
             0x2000..=0x3EFF => {
                 let mirroring = cart.mapper.mirroring();
-                let idx = Self::mirror_vram_addr(&mirroring, addr) as usize;
+                let idx = Self::mirror_vram_addr(mirroring, addr) as usize;
                 self.vram[idx]
             }
             0x3F00..=0x3FFF => {
@@ -229,7 +254,7 @@ impl Ppu {
             0x0000..=0x1FFF => cart.mapper.write_chr(addr, data),
             0x2000..=0x3EFF => {
                 let mirroring = cart.mapper.mirroring();
-                let idx = Self::mirror_vram_addr(&mirroring, addr) as usize;
+                let idx = Self::mirror_vram_addr(mirroring, addr) as usize;
                 self.vram[idx] = data;
             }
             0x3F00..=0x3FFF => {
@@ -292,6 +317,7 @@ impl Ppu {
             0x2001 => {
                 self.mask = data;
                 self.greyscale = data & 0x01 != 0;
+                self.greyscale_mask = if self.greyscale { 0x30 } else { 0x3F };
                 self.emphasis = (data >> 5) & 0x07;
             }
             0x2003 => self.oam_addr = data,
@@ -520,7 +546,6 @@ impl Ppu {
 
             // Sprite evaluation with hardware overflow bug emulation
             if self.cycle == 257 && self.scanline >= 0 {
-                self.sprite_scanline = [OamEntry::default(); 8];
                 self.sprite_count = 0;
                 self.sprite_zero_hit_possible = false;
 
@@ -717,43 +742,10 @@ impl Ppu {
             // SAFETY: palette is 0-7 (2 bits for BG palette, or 4-7 for sprite palette)
             // pixel is 0-3 (2 bits). So palette_idx is at most 7*4+3 = 31, which is always valid
             // for palette_table (size = 32 elements)
-            let mut color_index =
-                unsafe { *self.palette_table.get_unchecked(palette_idx) as usize & 0x3F };
-
-            // Greyscale mode: AND with 0x30 to only use grey column colors
-            if self.greyscale {
-                color_index &= 0x30;
-            }
-
-            let mut color = NES_PALETTE[color_index];
-
-            // Color emphasis: attenuate non-emphasized channels
-            // On NTSC NES, emphasis bits dim the OTHER channels
-            let emphasis = self.emphasis;
-            if emphasis != 0 {
-                let mut r = (color >> 16) & 0xFF;
-                let mut g = (color >> 8) & 0xFF;
-                let mut b = color & 0xFF;
-
-                // Each emphasis bit dims the other two channels by ~25%
-                if emphasis & 0x01 != 0 {
-                    // Emphasize red: dim green and blue
-                    g = g * 3 / 4;
-                    b = b * 3 / 4;
-                }
-                if emphasis & 0x02 != 0 {
-                    // Emphasize green: dim red and blue
-                    r = r * 3 / 4;
-                    b = b * 3 / 4;
-                }
-                if emphasis & 0x04 != 0 {
-                    // Emphasize blue: dim red and green
-                    r = r * 3 / 4;
-                    g = g * 3 / 4;
-                }
-
-                color = (r << 16) | (g << 8) | b;
-            }
+            let color_index = unsafe {
+                (*self.palette_table.get_unchecked(palette_idx) & self.greyscale_mask) as usize
+            };
+            let color = NES_EMPHASIS_PALETTE[(self.emphasis & 0x07) as usize][color_index];
 
             let x = (self.cycle - 1) as usize;
             let y = self.scanline as usize;
@@ -920,6 +912,7 @@ impl Ppu {
         self.mask = data[pos];
         pos += 1;
         self.greyscale = self.mask & 0x01 != 0;
+        self.greyscale_mask = if self.greyscale { 0x30 } else { 0x3F };
         self.emphasis = (self.mask >> 5) & 0x07;
         self.bg_enabled_scanlines = 0;
         self.left_bg_clipped_scanlines = 0;
@@ -1012,5 +1005,75 @@ impl Ppu {
         }
 
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emphasis_palette_matches_sequential_attenuation_exhaustively() {
+        for (emp, emp_palette) in NES_EMPHASIS_PALETTE.iter().enumerate() {
+            for (idx, &actual) in emp_palette.iter().enumerate() {
+                let mut color = NES_PALETTE[idx];
+                if emp != 0 {
+                    let mut r = (color >> 16) & 0xFF;
+                    let mut g = (color >> 8) & 0xFF;
+                    let mut b = color & 0xFF;
+                    if emp & 0x01 != 0 {
+                        g = g * 3 / 4;
+                        b = b * 3 / 4;
+                    }
+                    if emp & 0x02 != 0 {
+                        r = r * 3 / 4;
+                        b = b * 3 / 4;
+                    }
+                    if emp & 0x04 != 0 {
+                        r = r * 3 / 4;
+                        g = g * 3 / 4;
+                    }
+                    color = (r << 16) | (g << 8) | b;
+                }
+                assert_eq!(actual, color, "mismatch for emp={emp} idx={idx}");
+            }
+        }
+    }
+
+    #[test]
+    fn mirror_vram_addr_matches_reference_formula_exhaustively() {
+        let modes = [
+            Mirroring::Vertical,
+            Mirroring::Horizontal,
+            Mirroring::SingleScreenLower,
+            Mirroring::SingleScreenUpper,
+            Mirroring::FourScreen,
+        ];
+        for mode in modes {
+            for addr in 0x2000u16..=0x3EFF {
+                let mirrored = addr & 0x2FFF;
+                let vram_index = mirrored - 0x2000;
+                let nametable = vram_index / 0x0400;
+                let expected = match mode {
+                    Mirroring::Vertical => match nametable {
+                        2 | 3 => vram_index - 0x800,
+                        _ => vram_index,
+                    },
+                    Mirroring::Horizontal => match nametable {
+                        1 | 2 => vram_index - 0x400,
+                        3 => vram_index - 0x800,
+                        _ => vram_index,
+                    },
+                    Mirroring::SingleScreenLower => vram_index % 0x0400,
+                    Mirroring::SingleScreenUpper => (vram_index % 0x0400) + 0x0400,
+                    Mirroring::FourScreen => vram_index,
+                };
+                assert_eq!(
+                    Ppu::mirror_vram_addr(mode, addr),
+                    expected,
+                    "mismatch for mode={mode:?} addr=0x{addr:04X}"
+                );
+            }
+        }
     }
 }

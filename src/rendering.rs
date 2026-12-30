@@ -3310,10 +3310,8 @@ fn crt_filter_signal_packed_body(
         && crt_cfg.mask_mode != CrtMaskMode::Off
         && mask_tile.len() >= SCREEN_W * MASK_TILE_ROWS;
 
-    let gamma_lut = build_analog_gamma_lut(crt_cfg.brightness as i32, crt_cfg.contrast as i32);
-    let gamma_lut_1024 = build_gamma_lut_1024(&gamma_lut);
-    let packed_phosphor = if is_mono {
-        build_analog_phosphor_lut_packed(0)
+    let effective_warmth = if is_mono {
+        0
     } else {
         let warmth_bonus = match crt_cfg.signal_mode {
             CrtSignalMode::RfChannel3 => 10,
@@ -3326,7 +3324,7 @@ fn crt_filter_signal_packed_body(
             | CrtSignalMode::GreenPhosphor
             | CrtSignalMode::AmberPhosphor => 0,
         };
-        build_analog_phosphor_lut_packed((crt_cfg.phosphor_warmth as u32 + warmth_bonus).min(100))
+        (crt_cfg.phosphor_warmth as u32 + warmth_bonus).min(100)
     };
     let sat_q8: i32 = if is_mono || crt_cfg.color_saturation == 0 {
         256
@@ -3335,163 +3333,213 @@ fn crt_filter_signal_packed_body(
     };
     let si = (crt_cfg.scanline_intensity as u32).min(100);
     let effective_si = if is_menu { (si * 68) / 100 } else { si };
-    let scan_lut = build_scanline_bloom_lut(effective_si);
+    let brightness = crt_cfg.brightness as i32;
+    let contrast = crt_cfg.contrast as i32;
 
-    if crt_cfg.signal_mode == CrtSignalMode::RgbPvm {
-        fill_padded_crt_input(input, padded_input_256);
-        apply_saturation_in_place(padded_input_256, sat_q8);
-        if !use_blur && packed_dt.is_flat {
-            if use_mask {
-                crt_filter_signal_flat::<false, true>(
-                    padded_input_256,
-                    output,
-                    vignette_table,
-                    packed_dt,
-                    &packed_phosphor,
-                    &scan_lut,
-                    mask_tile,
-                    &gamma_lut_1024,
-                );
-            } else {
-                crt_filter_signal_flat::<false, false>(
-                    padded_input_256,
-                    output,
-                    vignette_table,
-                    packed_dt,
-                    &packed_phosphor,
-                    &scan_lut,
-                    mask_tile,
-                    &gamma_lut_1024,
-                );
+    struct CachedSignalLuts {
+        gamma_key: Option<(i32, i32)>,
+        gamma_lut_1024: [u8; 1024],
+        warmth_key: Option<u32>,
+        packed_phosphor: [u64; 256],
+        scan_key: Option<u32>,
+        scan_lut: [[u16; 64]; 64],
+    }
+
+    impl CachedSignalLuts {
+        const fn new() -> Self {
+            Self {
+                gamma_key: None,
+                gamma_lut_1024: [0u8; 1024],
+                warmth_key: None,
+                packed_phosphor: [0u64; 256],
+                scan_key: None,
+                scan_lut: [[0u16; 64]; 64],
             }
-            return;
-        }
-        match (use_mask, use_blur) {
-            (true, true) => crt_filter_signal_inner::<false, true, true>(
-                padded_input_256,
-                output,
-                vignette_table,
-                packed_dt,
-                &packed_phosphor,
-                &scan_lut,
-                blur_center,
-                blur_side,
-                mask_tile,
-                &gamma_lut_1024,
-            ),
-            (true, false) => crt_filter_signal_inner::<false, true, false>(
-                padded_input_256,
-                output,
-                vignette_table,
-                packed_dt,
-                &packed_phosphor,
-                &scan_lut,
-                blur_center,
-                blur_side,
-                mask_tile,
-                &gamma_lut_1024,
-            ),
-            (false, true) => crt_filter_signal_inner::<false, false, true>(
-                padded_input_256,
-                output,
-                vignette_table,
-                packed_dt,
-                &packed_phosphor,
-                &scan_lut,
-                blur_center,
-                blur_side,
-                mask_tile,
-                &gamma_lut_1024,
-            ),
-            (false, false) => crt_filter_signal_inner::<false, false, false>(
-                padded_input_256,
-                output,
-                vignette_table,
-                packed_dt,
-                &packed_phosphor,
-                &scan_lut,
-                blur_center,
-                blur_side,
-                mask_tile,
-                &gamma_lut_1024,
-            ),
-        }
-    } else {
-        if sat_q8 == 256 {
-            synthesize_analog_ntsc_512x240_with_sat::<false>(
-                input,
-                analog_padded_512,
-                crt_cfg.signal_mode,
-                frame_phase,
-                is_menu,
-                256,
-            );
-        } else {
-            synthesize_analog_ntsc_512x240_with_sat::<true>(
-                input,
-                analog_padded_512,
-                crt_cfg.signal_mode,
-                frame_phase,
-                is_menu,
-                sat_q8,
-            );
-        }
-        if use_blur {
-            apply_blur_3tap_512_in_place(analog_padded_512, blur_center, blur_side);
-        } else if packed_dt.is_flat {
-            if use_mask {
-                crt_filter_signal_flat::<true, true>(
-                    analog_padded_512,
-                    output,
-                    vignette_table,
-                    packed_dt,
-                    &packed_phosphor,
-                    &scan_lut,
-                    mask_tile,
-                    &gamma_lut_1024,
-                );
-            } else {
-                crt_filter_signal_flat::<true, false>(
-                    analog_padded_512,
-                    output,
-                    vignette_table,
-                    packed_dt,
-                    &packed_phosphor,
-                    &scan_lut,
-                    mask_tile,
-                    &gamma_lut_1024,
-                );
-            }
-            return;
-        }
-        if use_mask {
-            crt_filter_signal_inner::<true, true, false>(
-                analog_padded_512,
-                output,
-                vignette_table,
-                packed_dt,
-                &packed_phosphor,
-                &scan_lut,
-                blur_center,
-                blur_side,
-                mask_tile,
-                &gamma_lut_1024,
-            );
-        } else {
-            crt_filter_signal_inner::<true, false, false>(
-                analog_padded_512,
-                output,
-                vignette_table,
-                packed_dt,
-                &packed_phosphor,
-                &scan_lut,
-                blur_center,
-                blur_side,
-                mask_tile,
-                &gamma_lut_1024,
-            );
         }
     }
+
+    thread_local! {
+        static SIGNAL_LUT_CACHE: std::cell::RefCell<[CachedSignalLuts; 2]> =
+            const { std::cell::RefCell::new([CachedSignalLuts::new(), CachedSignalLuts::new()]) };
+    }
+
+    let slot_idx = usize::from(is_menu);
+    SIGNAL_LUT_CACHE.with(|cache| {
+        let mut slots = cache.borrow_mut();
+        let slot = &mut slots[slot_idx];
+        if slot.gamma_key != Some((brightness, contrast)) {
+            let gamma_lut = build_analog_gamma_lut(brightness, contrast);
+            slot.gamma_lut_1024 = build_gamma_lut_1024(&gamma_lut);
+            slot.gamma_key = Some((brightness, contrast));
+        }
+        if slot.warmth_key != Some(effective_warmth) {
+            slot.packed_phosphor = build_analog_phosphor_lut_packed(effective_warmth);
+            slot.warmth_key = Some(effective_warmth);
+        }
+        if slot.scan_key != Some(effective_si) {
+            slot.scan_lut = build_scanline_bloom_lut(effective_si);
+            slot.scan_key = Some(effective_si);
+        }
+        let gamma_lut_1024 = &slot.gamma_lut_1024;
+        let packed_phosphor = &slot.packed_phosphor;
+        let scan_lut = &slot.scan_lut;
+
+        if crt_cfg.signal_mode == CrtSignalMode::RgbPvm {
+            fill_padded_crt_input(input, padded_input_256);
+            apply_saturation_in_place(padded_input_256, sat_q8);
+            if !use_blur && packed_dt.is_flat {
+                if use_mask {
+                    crt_filter_signal_flat::<false, true>(
+                        padded_input_256,
+                        output,
+                        vignette_table,
+                        packed_dt,
+                        packed_phosphor,
+                        scan_lut,
+                        mask_tile,
+                        gamma_lut_1024,
+                    );
+                } else {
+                    crt_filter_signal_flat::<false, false>(
+                        padded_input_256,
+                        output,
+                        vignette_table,
+                        packed_dt,
+                        packed_phosphor,
+                        scan_lut,
+                        mask_tile,
+                        gamma_lut_1024,
+                    );
+                }
+                return;
+            }
+            match (use_mask, use_blur) {
+                (true, true) => crt_filter_signal_inner::<false, true, true>(
+                    padded_input_256,
+                    output,
+                    vignette_table,
+                    packed_dt,
+                    packed_phosphor,
+                    scan_lut,
+                    blur_center,
+                    blur_side,
+                    mask_tile,
+                    gamma_lut_1024,
+                ),
+                (true, false) => crt_filter_signal_inner::<false, true, false>(
+                    padded_input_256,
+                    output,
+                    vignette_table,
+                    packed_dt,
+                    packed_phosphor,
+                    scan_lut,
+                    blur_center,
+                    blur_side,
+                    mask_tile,
+                    gamma_lut_1024,
+                ),
+                (false, true) => crt_filter_signal_inner::<false, false, true>(
+                    padded_input_256,
+                    output,
+                    vignette_table,
+                    packed_dt,
+                    packed_phosphor,
+                    scan_lut,
+                    blur_center,
+                    blur_side,
+                    mask_tile,
+                    gamma_lut_1024,
+                ),
+                (false, false) => crt_filter_signal_inner::<false, false, false>(
+                    padded_input_256,
+                    output,
+                    vignette_table,
+                    packed_dt,
+                    packed_phosphor,
+                    scan_lut,
+                    blur_center,
+                    blur_side,
+                    mask_tile,
+                    gamma_lut_1024,
+                ),
+            }
+        } else {
+            if sat_q8 == 256 {
+                synthesize_analog_ntsc_512x240_with_sat::<false>(
+                    input,
+                    analog_padded_512,
+                    crt_cfg.signal_mode,
+                    frame_phase,
+                    is_menu,
+                    256,
+                );
+            } else {
+                synthesize_analog_ntsc_512x240_with_sat::<true>(
+                    input,
+                    analog_padded_512,
+                    crt_cfg.signal_mode,
+                    frame_phase,
+                    is_menu,
+                    sat_q8,
+                );
+            }
+            if use_blur {
+                apply_blur_3tap_512_in_place(analog_padded_512, blur_center, blur_side);
+            } else if packed_dt.is_flat {
+                if use_mask {
+                    crt_filter_signal_flat::<true, true>(
+                        analog_padded_512,
+                        output,
+                        vignette_table,
+                        packed_dt,
+                        packed_phosphor,
+                        scan_lut,
+                        mask_tile,
+                        gamma_lut_1024,
+                    );
+                } else {
+                    crt_filter_signal_flat::<true, false>(
+                        analog_padded_512,
+                        output,
+                        vignette_table,
+                        packed_dt,
+                        packed_phosphor,
+                        scan_lut,
+                        mask_tile,
+                        gamma_lut_1024,
+                    );
+                }
+                return;
+            }
+            if use_mask {
+                crt_filter_signal_inner::<true, true, false>(
+                    analog_padded_512,
+                    output,
+                    vignette_table,
+                    packed_dt,
+                    packed_phosphor,
+                    scan_lut,
+                    blur_center,
+                    blur_side,
+                    mask_tile,
+                    gamma_lut_1024,
+                );
+            } else {
+                crt_filter_signal_inner::<true, false, false>(
+                    analog_padded_512,
+                    output,
+                    vignette_table,
+                    packed_dt,
+                    packed_phosphor,
+                    scan_lut,
+                    blur_center,
+                    blur_side,
+                    mask_tile,
+                    gamma_lut_1024,
+                );
+            }
+        }
+    });
 }
 
 // ── Combined gamma + brightness + contrast pass ──────────────────────────────
@@ -5492,5 +5540,123 @@ mod tests {
             apply_crt_halation_glow_avx2(&mut bl_a, &mut sc_a, 65);
         }
         assert_eq!(bl_a, bl_s, "halation AVX2 mismatch");
+    }
+
+    #[test]
+    fn crt_filter_signal_packed_lut_cache_matches_across_param_changes() {
+        let mut input = vec![0u32; 256 * 240];
+        for y in 0..240usize {
+            for x in 0..256usize {
+                let r = ((x * 5 + y * 3) & 0xFF) as u32;
+                let g = ((x * 7 + y * 11) & 0xFF) as u32;
+                let b = ((x * 13 + y * 2) & 0xFF) as u32;
+                input[y * 256 + x] = (r << 16) | (g << 8) | b;
+            }
+        }
+        let dt = build_test_distortion_table(true);
+        let packed_curved = PackedDistortionTable::from_distortion_table(&dt);
+        let vignette = Vec::from_iter((0..SCREEN_W * SCREEN_H).map(|i| 175 + (i % 81) as u16));
+        let (_, mask_tile) = build_test_mask_and_tile(&CrtMaskMode::SlotMask, 65);
+        let mut p256 = Vec::new();
+        let mut p512 = Vec::new();
+        let mut out_a = Vec::new();
+        let mut out_b = Vec::new();
+
+        let configs = [
+            (
+                CrtConfig {
+                    signal_mode: CrtSignalMode::NtscComposite,
+                    brightness: 0,
+                    contrast: 0,
+                    phosphor_warmth: 0,
+                    scanline_intensity: 35,
+                    ..CrtConfig::default()
+                },
+                false,
+            ),
+            (
+                CrtConfig {
+                    signal_mode: CrtSignalMode::RfChannel3,
+                    brightness: 15,
+                    contrast: -10,
+                    phosphor_warmth: 22,
+                    scanline_intensity: 75,
+                    ..CrtConfig::default()
+                },
+                true,
+            ),
+            (
+                CrtConfig {
+                    signal_mode: CrtSignalMode::RgbPvm,
+                    brightness: -12,
+                    contrast: 25,
+                    phosphor_warmth: 5,
+                    scanline_intensity: 15,
+                    ..CrtConfig::default()
+                },
+                false,
+            ),
+            (
+                CrtConfig {
+                    signal_mode: CrtSignalMode::GreenPhosphor,
+                    brightness: 8,
+                    contrast: 10,
+                    phosphor_warmth: 40,
+                    scanline_intensity: 50,
+                    ..CrtConfig::default()
+                },
+                true,
+            ),
+        ];
+
+        let mut expected = Vec::with_capacity(configs.len());
+        for (cfg, is_menu) in &configs {
+            crt_filter_signal_packed_scalar(
+                &input,
+                &mut p256,
+                &mut p512,
+                &mut out_a,
+                &vignette,
+                &packed_curved,
+                cfg,
+                &mask_tile,
+                1,
+                *is_menu,
+            );
+            expected.push(out_a.clone());
+        }
+
+        // Toggle back and forth across configs and menu slots via public entry point
+        for (idx, (cfg, is_menu)) in configs.iter().enumerate().rev() {
+            crt_filter_signal_packed(
+                &input,
+                &mut p256,
+                &mut p512,
+                &mut out_b,
+                &vignette,
+                &packed_curved,
+                cfg,
+                &mask_tile,
+                1,
+                *is_menu,
+            );
+            assert_eq!(out_b, expected[idx], "cache mismatch on reverse pass {idx}");
+        }
+        // Repeat identical config twice to exercise warm cache hit path
+        for (idx, (cfg, is_menu)) in configs.iter().enumerate() {
+            crt_filter_signal_packed(
+                &input,
+                &mut p256,
+                &mut p512,
+                &mut out_b,
+                &vignette,
+                &packed_curved,
+                cfg,
+                &mask_tile,
+                1,
+                *is_menu,
+            );
+            assert_eq!(out_b, expected[idx], "cache mismatch on hit pass {idx}");
+        }
     }
 }

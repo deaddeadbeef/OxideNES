@@ -61,6 +61,11 @@ pub enum MapperEnum {
 }
 
 impl MapperEnum {
+    #[inline(always)]
+    pub const fn has_expansion_audio(&self) -> bool {
+        matches!(self, MapperEnum::Mapper024(_) | MapperEnum::Mapper026(_))
+    }
+
     #[inline]
     pub fn read_prg(&self, addr: u16) -> u8 {
         match self {
@@ -891,13 +896,15 @@ pub struct Mapper002 {
     mirroring: crate::cartridge::Mirroring,
     prg_banks: usize,
     bank_select: u8,
+    prg_lo_offset: usize,
+    prg_hi_offset: usize,
 }
 
 impl Mapper002 {
     pub fn new(prg_rom: Vec<u8>, chr_rom: Vec<u8>, mirroring: crate::cartridge::Mirroring) -> Self {
         let prg_banks = prg_rom.len() / 0x4000;
         let has_chr_ram = chr_rom.is_empty();
-        Mapper002 {
+        let mut mapper = Mapper002 {
             prg_rom,
             chr_rom: if has_chr_ram {
                 vec![0; 0x2000]
@@ -909,7 +916,17 @@ impl Mapper002 {
             mirroring,
             prg_banks,
             bank_select: 0,
-        }
+            prg_lo_offset: 0,
+            prg_hi_offset: 0,
+        };
+        mapper.refresh_bank_offsets();
+        mapper
+    }
+
+    #[inline]
+    fn refresh_bank_offsets(&mut self) {
+        self.prg_lo_offset = (self.bank_select as usize) * 0x4000;
+        self.prg_hi_offset = self.prg_banks.saturating_sub(1) * 0x4000;
     }
 }
 
@@ -918,14 +935,10 @@ impl Mapper for Mapper002 {
     fn read_prg(&self, addr: u16) -> u8 {
         match addr {
             0x6000..=0x7FFF => self.prg_ram[(addr - 0x6000) as usize],
-            0x8000..=0xBFFF => {
-                let offset = self.bank_select as usize * 0x4000;
-                self.prg_rom[offset + (addr - 0x8000) as usize]
-            }
+            0x8000..=0xBFFF => self.prg_rom[self.prg_lo_offset + (addr - 0x8000) as usize],
             0xC000..=0xFFFF => {
                 // Last bank is fixed
-                let offset = (self.prg_banks - 1) * 0x4000;
-                self.prg_rom[offset + (addr - 0xC000) as usize]
+                self.prg_rom[self.prg_hi_offset + (addr - 0xC000) as usize]
             }
             _ => 0,
         }
@@ -938,6 +951,7 @@ impl Mapper for Mapper002 {
             0x8000..=0xFFFF => {
                 if self.prg_banks > 0 {
                     self.bank_select = (data as usize % self.prg_banks) as u8;
+                    self.refresh_bank_offsets();
                 }
             }
             _ => {}
@@ -1003,6 +1017,7 @@ impl Mapper for Mapper002 {
             if self.has_chr_ram && data.len() > chr_len {
                 self.chr_rom.copy_from_slice(&data[1..1 + chr_len]);
             }
+            self.refresh_bank_offsets();
         }
     }
 }
@@ -1296,7 +1311,13 @@ impl Mapper for Mapper003 {
     #[inline]
     fn read_prg(&self, addr: u16) -> u8 {
         match addr {
-            0x8000..=0xBFFF => self.prg_rom[(addr - 0x8000) as usize % self.prg_rom.len()],
+            0x8000..=0xBFFF => {
+                if self.prg_rom.is_empty() {
+                    0
+                } else {
+                    self.prg_rom[(addr - 0x8000) as usize]
+                }
+            }
             0xC000..=0xFFFF => {
                 if self.prg_banks > 1 {
                     self.prg_rom[(addr - 0x8000) as usize]
@@ -1359,6 +1380,8 @@ impl Mapper for Mapper003 {
 pub struct Mapper007 {
     prg_rom: Vec<u8>,
     chr_ram: Vec<u8>,
+    prg_banks: usize,
+    prg_offset: usize,
     prg_bank: u8,
     mirroring_bit: bool, // false = lower, true = upper
 }
@@ -1369,12 +1392,26 @@ impl Mapper007 {
         _chr_rom: Vec<u8>,
         _mirroring: crate::cartridge::Mirroring,
     ) -> Self {
-        Mapper007 {
+        let prg_banks = prg_rom.len() / 0x8000; // 32KB banks
+        let mut mapper = Mapper007 {
             prg_rom,
             chr_ram: vec![0; 0x2000],
+            prg_banks,
+            prg_offset: 0,
             prg_bank: 0,
             mirroring_bit: false,
-        }
+        };
+        mapper.refresh_bank_offsets();
+        mapper
+    }
+
+    #[inline]
+    fn refresh_bank_offsets(&mut self) {
+        self.prg_offset = if self.prg_banks == 0 {
+            0
+        } else {
+            (self.prg_bank as usize % self.prg_banks) * 0x8000
+        };
     }
 }
 
@@ -1382,10 +1419,7 @@ impl Mapper for Mapper007 {
     #[inline]
     fn read_prg(&self, addr: u16) -> u8 {
         if addr >= 0x8000 {
-            let bank = self.prg_bank as usize;
-            let prg_banks = self.prg_rom.len() / 0x8000; // 32KB banks
-            let bank = bank % prg_banks;
-            let offset = bank * 0x8000 + (addr - 0x8000) as usize;
+            let offset = self.prg_offset + (addr - 0x8000) as usize;
             if offset < self.prg_rom.len() {
                 self.prg_rom[offset]
             } else {
@@ -1401,6 +1435,7 @@ impl Mapper for Mapper007 {
         if addr >= 0x8000 {
             self.prg_bank = data & 0x07; // bits 0-2: PRG bank
             self.mirroring_bit = data & 0x10 != 0; // bit 4: mirroring
+            self.refresh_bank_offsets();
         }
     }
 
@@ -1423,14 +1458,22 @@ impl Mapper for Mapper007 {
         }
     }
 
+    fn save_state_into(&self, data: &mut Vec<u8>) {
+        data.push(self.prg_bank);
+        data.push(if self.mirroring_bit { 1 } else { 0 });
+    }
+
     fn save_state(&self) -> Vec<u8> {
-        vec![self.prg_bank, if self.mirroring_bit { 1 } else { 0 }]
+        let mut data = Vec::with_capacity(2);
+        self.save_state_into(&mut data);
+        data
     }
 
     fn load_state(&mut self, data: &[u8]) {
         if data.len() >= 2 {
             self.prg_bank = data[0];
             self.mirroring_bit = data[1] != 0;
+            self.refresh_bank_offsets();
         }
     }
 }
@@ -1444,6 +1487,10 @@ pub struct Mapper009 {
     chr_rom: Vec<u8>,
     prg_ram: Vec<u8>,
     prg_banks: usize,
+    chr_bank_count: usize,
+    prg_offsets: [usize; 4],
+    chr_offsets_0: [usize; 2],
+    chr_offsets_1: [usize; 2],
 
     prg_bank: u8,
 
@@ -1465,11 +1512,16 @@ impl Mapper009 {
         _mirroring: crate::cartridge::Mirroring,
     ) -> Self {
         let prg_banks = prg_rom.len() / 0x2000;
-        Mapper009 {
+        let chr_bank_count = chr_rom.len() / 0x1000;
+        let mut mapper = Mapper009 {
             prg_rom,
             chr_rom,
             prg_ram: vec![0; 0x2000],
             prg_banks,
+            chr_bank_count,
+            prg_offsets: [0; 4],
+            chr_offsets_0: [0; 2],
+            chr_offsets_1: [0; 2],
             prg_bank: 0,
             chr_bank_0_fd: 0,
             chr_bank_0_fe: 0,
@@ -1478,6 +1530,35 @@ impl Mapper009 {
             latch_0: std::cell::Cell::new(true),
             latch_1: std::cell::Cell::new(true),
             mirror_mode: 0,
+        };
+        mapper.refresh_bank_offsets();
+        mapper
+    }
+
+    #[inline]
+    fn refresh_bank_offsets(&mut self) {
+        if self.prg_banks > 0 {
+            self.prg_offsets = [
+                (self.prg_bank as usize % self.prg_banks) * 0x2000,
+                (self.prg_banks.saturating_sub(3) % self.prg_banks) * 0x2000,
+                (self.prg_banks.saturating_sub(2) % self.prg_banks) * 0x2000,
+                self.prg_banks.saturating_sub(1) * 0x2000,
+            ];
+        } else {
+            self.prg_offsets = [0; 4];
+        }
+        if self.chr_bank_count > 0 {
+            self.chr_offsets_0 = [
+                (self.chr_bank_0_fd as usize % self.chr_bank_count) * 0x1000,
+                (self.chr_bank_0_fe as usize % self.chr_bank_count) * 0x1000,
+            ];
+            self.chr_offsets_1 = [
+                (self.chr_bank_1_fd as usize % self.chr_bank_count) * 0x1000,
+                (self.chr_bank_1_fe as usize % self.chr_bank_count) * 0x1000,
+            ];
+        } else {
+            self.chr_offsets_0 = [0; 2];
+            self.chr_offsets_1 = [0; 2];
         }
     }
 }
@@ -1487,21 +1568,9 @@ impl Mapper for Mapper009 {
     fn read_prg(&self, addr: u16) -> u8 {
         match addr {
             0x6000..=0x7FFF => self.prg_ram[(addr - 0x6000) as usize],
-            0x8000..=0x9FFF => {
-                let bank = self.prg_bank as usize % self.prg_banks;
-                self.prg_rom[bank * 0x2000 + (addr - 0x8000) as usize]
-            }
-            0xA000..=0xBFFF => {
-                let bank = (self.prg_banks - 3) % self.prg_banks;
-                self.prg_rom[bank * 0x2000 + (addr - 0xA000) as usize]
-            }
-            0xC000..=0xDFFF => {
-                let bank = (self.prg_banks - 2) % self.prg_banks;
-                self.prg_rom[bank * 0x2000 + (addr - 0xC000) as usize]
-            }
-            0xE000..=0xFFFF => {
-                let bank = self.prg_banks - 1;
-                self.prg_rom[bank * 0x2000 + (addr - 0xE000) as usize]
+            0x8000..=0xFFFF => {
+                let slot = ((addr - 0x8000) >> 13) as usize;
+                self.prg_rom[self.prg_offsets[slot] + (addr & 0x1FFF) as usize]
             }
             _ => 0,
         }
@@ -1511,11 +1580,26 @@ impl Mapper for Mapper009 {
     fn write_prg(&mut self, addr: u16, data: u8) {
         match addr {
             0x6000..=0x7FFF => self.prg_ram[(addr - 0x6000) as usize] = data,
-            0xA000..=0xAFFF => self.prg_bank = data & 0x0F,
-            0xB000..=0xBFFF => self.chr_bank_0_fd = data & 0x1F,
-            0xC000..=0xCFFF => self.chr_bank_0_fe = data & 0x1F,
-            0xD000..=0xDFFF => self.chr_bank_1_fd = data & 0x1F,
-            0xE000..=0xEFFF => self.chr_bank_1_fe = data & 0x1F,
+            0xA000..=0xAFFF => {
+                self.prg_bank = data & 0x0F;
+                self.refresh_bank_offsets();
+            }
+            0xB000..=0xBFFF => {
+                self.chr_bank_0_fd = data & 0x1F;
+                self.refresh_bank_offsets();
+            }
+            0xC000..=0xCFFF => {
+                self.chr_bank_0_fe = data & 0x1F;
+                self.refresh_bank_offsets();
+            }
+            0xD000..=0xDFFF => {
+                self.chr_bank_1_fd = data & 0x1F;
+                self.refresh_bank_offsets();
+            }
+            0xE000..=0xEFFF => {
+                self.chr_bank_1_fe = data & 0x1F;
+                self.refresh_bank_offsets();
+            }
             0xF000..=0xFFFF => self.mirror_mode = data & 0x01,
             _ => {}
         }
@@ -1523,30 +1607,15 @@ impl Mapper for Mapper009 {
 
     #[inline]
     fn read_chr(&self, addr: u16) -> u8 {
-        let bank = match addr {
-            0x0000..=0x0FFF => {
-                if self.latch_0.get() {
-                    self.chr_bank_0_fe
-                } else {
-                    self.chr_bank_0_fd
-                }
-            }
-            0x1000..=0x1FFF => {
-                if self.latch_1.get() {
-                    self.chr_bank_1_fe
-                } else {
-                    self.chr_bank_1_fd
-                }
-            }
-            _ => 0,
-        } as usize;
-
-        let chr_banks = self.chr_rom.len() / 0x1000;
-        if chr_banks == 0 {
+        if self.chr_bank_count == 0 {
             return 0;
         }
-        let bank = bank % chr_banks;
-        let offset = bank * 0x1000 + (addr & 0x0FFF) as usize;
+        let base = match addr {
+            0x0000..=0x0FFF => self.chr_offsets_0[usize::from(self.latch_0.get())],
+            0x1000..=0x1FFF => self.chr_offsets_1[usize::from(self.latch_1.get())],
+            _ => 0,
+        };
+        let offset = base + (addr & 0x0FFF) as usize;
         let result = if offset < self.chr_rom.len() {
             self.chr_rom[offset]
         } else {
@@ -1588,8 +1657,8 @@ impl Mapper for Mapper009 {
         self.prg_ram[..len].copy_from_slice(&data[..len]);
     }
 
-    fn save_state(&self) -> Vec<u8> {
-        vec![
+    fn save_state_into(&self, data: &mut Vec<u8>) {
+        data.extend_from_slice(&[
             self.prg_bank,
             self.chr_bank_0_fd,
             self.chr_bank_0_fe,
@@ -1598,7 +1667,12 @@ impl Mapper for Mapper009 {
             if self.latch_0.get() { 1 } else { 0 },
             if self.latch_1.get() { 1 } else { 0 },
             self.mirror_mode,
-        ]
+        ]);
+    }
+    fn save_state(&self) -> Vec<u8> {
+        let mut data = Vec::with_capacity(8);
+        self.save_state_into(&mut data);
+        data
     }
     fn load_state(&mut self, data: &[u8]) {
         if data.len() >= 8 {
@@ -1610,6 +1684,7 @@ impl Mapper for Mapper009 {
             self.latch_0.set(data[5] != 0);
             self.latch_1.set(data[6] != 0);
             self.mirror_mode = data[7];
+            self.refresh_bank_offsets();
         }
     }
 }
@@ -1620,6 +1695,10 @@ impl Mapper for Mapper009 {
 pub struct Mapper011 {
     prg_rom: Vec<u8>,
     chr_rom: Vec<u8>,
+    prg_banks: usize,
+    chr_banks: usize,
+    prg_offset: usize,
+    chr_offset: usize,
     prg_bank: u8,
     chr_bank: u8,
     mirroring: crate::cartridge::Mirroring,
@@ -1627,13 +1706,35 @@ pub struct Mapper011 {
 
 impl Mapper011 {
     pub fn new(prg_rom: Vec<u8>, chr_rom: Vec<u8>, mirroring: crate::cartridge::Mirroring) -> Self {
-        Mapper011 {
+        let prg_banks = prg_rom.len() / 0x8000;
+        let chr_banks = chr_rom.len() / 0x2000;
+        let mut mapper = Mapper011 {
             prg_rom,
             chr_rom,
+            prg_banks,
+            chr_banks,
+            prg_offset: 0,
+            chr_offset: 0,
             prg_bank: 0,
             chr_bank: 0,
             mirroring,
-        }
+        };
+        mapper.refresh_bank_offsets();
+        mapper
+    }
+
+    #[inline]
+    fn refresh_bank_offsets(&mut self) {
+        self.prg_offset = if self.prg_banks == 0 {
+            0
+        } else {
+            (self.prg_bank as usize % self.prg_banks) * 0x8000
+        };
+        self.chr_offset = if self.chr_banks == 0 {
+            0
+        } else {
+            (self.chr_bank as usize % self.chr_banks) * 0x2000
+        };
     }
 }
 
@@ -1641,12 +1742,10 @@ impl Mapper for Mapper011 {
     #[inline]
     fn read_prg(&self, addr: u16) -> u8 {
         if addr >= 0x8000 {
-            let prg_banks = self.prg_rom.len() / 0x8000;
-            if prg_banks == 0 {
+            if self.prg_banks == 0 {
                 return 0;
             }
-            let bank = (self.prg_bank as usize) % prg_banks;
-            let offset = bank * 0x8000 + (addr - 0x8000) as usize;
+            let offset = self.prg_offset + (addr - 0x8000) as usize;
             if offset < self.prg_rom.len() {
                 self.prg_rom[offset]
             } else {
@@ -1661,19 +1760,15 @@ impl Mapper for Mapper011 {
         if addr >= 0x8000 {
             self.prg_bank = (data >> 4) & 0x03;
             self.chr_bank = data & 0x0F;
+            self.refresh_bank_offsets();
         }
     }
     #[inline]
     fn read_chr(&self, addr: u16) -> u8 {
-        if self.chr_rom.is_empty() {
+        if self.chr_banks == 0 {
             return 0;
         }
-        let chr_banks = self.chr_rom.len() / 0x2000;
-        if chr_banks == 0 {
-            return 0;
-        }
-        let bank = (self.chr_bank as usize) % chr_banks;
-        let offset = bank * 0x2000 + (addr as usize & 0x1FFF);
+        let offset = self.chr_offset + (addr as usize & 0x1FFF);
         if offset < self.chr_rom.len() {
             self.chr_rom[offset]
         } else {
@@ -1686,13 +1781,20 @@ impl Mapper for Mapper011 {
     fn mirroring(&self) -> crate::cartridge::Mirroring {
         self.mirroring
     }
+    fn save_state_into(&self, data: &mut Vec<u8>) {
+        data.push(self.prg_bank);
+        data.push(self.chr_bank);
+    }
     fn save_state(&self) -> Vec<u8> {
-        vec![self.prg_bank, self.chr_bank]
+        let mut data = Vec::with_capacity(2);
+        self.save_state_into(&mut data);
+        data
     }
     fn load_state(&mut self, data: &[u8]) {
         if data.len() >= 2 {
             self.prg_bank = data[0];
             self.chr_bank = data[1];
+            self.refresh_bank_offsets();
         }
     }
 }
@@ -1703,6 +1805,10 @@ impl Mapper for Mapper011 {
 pub struct Mapper066 {
     prg_rom: Vec<u8>,
     chr_rom: Vec<u8>,
+    prg_banks: usize,
+    chr_banks: usize,
+    prg_offset: usize,
+    chr_offset: usize,
     prg_bank: u8,
     chr_bank: u8,
     mirroring: crate::cartridge::Mirroring,
@@ -1710,13 +1816,35 @@ pub struct Mapper066 {
 
 impl Mapper066 {
     pub fn new(prg_rom: Vec<u8>, chr_rom: Vec<u8>, mirroring: crate::cartridge::Mirroring) -> Self {
-        Mapper066 {
+        let prg_banks = prg_rom.len() / 0x8000;
+        let chr_banks = chr_rom.len() / 0x2000;
+        let mut mapper = Mapper066 {
             prg_rom,
             chr_rom,
+            prg_banks,
+            chr_banks,
+            prg_offset: 0,
+            chr_offset: 0,
             prg_bank: 0,
             chr_bank: 0,
             mirroring,
-        }
+        };
+        mapper.refresh_bank_offsets();
+        mapper
+    }
+
+    #[inline]
+    fn refresh_bank_offsets(&mut self) {
+        self.prg_offset = if self.prg_banks == 0 {
+            0
+        } else {
+            (self.prg_bank as usize % self.prg_banks) * 0x8000
+        };
+        self.chr_offset = if self.chr_banks == 0 {
+            0
+        } else {
+            (self.chr_bank as usize % self.chr_banks) * 0x2000
+        };
     }
 }
 
@@ -1724,12 +1852,10 @@ impl Mapper for Mapper066 {
     #[inline]
     fn read_prg(&self, addr: u16) -> u8 {
         if addr >= 0x8000 {
-            let prg_banks = self.prg_rom.len() / 0x8000;
-            if prg_banks == 0 {
+            if self.prg_banks == 0 {
                 return 0;
             }
-            let bank = (self.prg_bank as usize) % prg_banks;
-            let offset = bank * 0x8000 + (addr - 0x8000) as usize;
+            let offset = self.prg_offset + (addr - 0x8000) as usize;
             if offset < self.prg_rom.len() {
                 self.prg_rom[offset]
             } else {
@@ -1744,19 +1870,15 @@ impl Mapper for Mapper066 {
         if addr >= 0x8000 {
             self.chr_bank = data & 0x03;
             self.prg_bank = (data >> 4) & 0x03;
+            self.refresh_bank_offsets();
         }
     }
     #[inline]
     fn read_chr(&self, addr: u16) -> u8 {
-        if self.chr_rom.is_empty() {
+        if self.chr_banks == 0 {
             return 0;
         }
-        let chr_banks = self.chr_rom.len() / 0x2000;
-        if chr_banks == 0 {
-            return 0;
-        }
-        let bank = (self.chr_bank as usize) % chr_banks;
-        let offset = bank * 0x2000 + (addr as usize & 0x1FFF);
+        let offset = self.chr_offset + (addr as usize & 0x1FFF);
         if offset < self.chr_rom.len() {
             self.chr_rom[offset]
         } else {
@@ -1769,13 +1891,20 @@ impl Mapper for Mapper066 {
     fn mirroring(&self) -> crate::cartridge::Mirroring {
         self.mirroring
     }
+    fn save_state_into(&self, data: &mut Vec<u8>) {
+        data.push(self.prg_bank);
+        data.push(self.chr_bank);
+    }
     fn save_state(&self) -> Vec<u8> {
-        vec![self.prg_bank, self.chr_bank]
+        let mut data = Vec::with_capacity(2);
+        self.save_state_into(&mut data);
+        data
     }
     fn load_state(&mut self, data: &[u8]) {
         if data.len() >= 2 {
             self.prg_bank = data[0];
             self.chr_bank = data[1];
+            self.refresh_bank_offsets();
         }
     }
 }
@@ -1788,6 +1917,7 @@ pub struct Mapper071 {
     chr_ram: Vec<u8>,
     prg_bank: u8,
     prg_banks: usize,
+    prg_offsets: [usize; 2],
     mirroring: crate::cartridge::Mirroring,
     mirror_override: Option<bool>,
 }
@@ -1799,14 +1929,29 @@ impl Mapper071 {
         mirroring: crate::cartridge::Mirroring,
     ) -> Self {
         let prg_banks = prg_rom.len() / 0x4000;
-        Mapper071 {
+        let mut mapper = Mapper071 {
             prg_rom,
             chr_ram: vec![0; 0x2000],
             prg_bank: 0,
             prg_banks,
+            prg_offsets: [0, 0],
             mirroring,
             mirror_override: None,
-        }
+        };
+        mapper.refresh_bank_offsets();
+        mapper
+    }
+
+    #[inline]
+    fn refresh_bank_offsets(&mut self) {
+        self.prg_offsets = if self.prg_banks == 0 {
+            [0, 0]
+        } else {
+            [
+                (self.prg_bank as usize % self.prg_banks) * 0x4000,
+                (self.prg_banks - 1) * 0x4000,
+            ]
+        };
     }
 }
 
@@ -1814,14 +1959,8 @@ impl Mapper for Mapper071 {
     #[inline]
     fn read_prg(&self, addr: u16) -> u8 {
         match addr {
-            0x8000..=0xBFFF => {
-                let bank = (self.prg_bank as usize) % self.prg_banks;
-                self.prg_rom[bank * 0x4000 + (addr - 0x8000) as usize]
-            }
-            0xC000..=0xFFFF => {
-                let bank = self.prg_banks - 1;
-                self.prg_rom[bank * 0x4000 + (addr - 0xC000) as usize]
-            }
+            0x8000..=0xBFFF => self.prg_rom[self.prg_offsets[0] + (addr - 0x8000) as usize],
+            0xC000..=0xFFFF => self.prg_rom[self.prg_offsets[1] + (addr - 0xC000) as usize],
             _ => 0,
         }
     }
@@ -1834,6 +1973,7 @@ impl Mapper for Mapper071 {
             }
             0xC000..=0xFFFF => {
                 self.prg_bank = data & 0x0F;
+                self.refresh_bank_offsets();
             }
             _ => {}
         }
@@ -1854,15 +1994,18 @@ impl Mapper for Mapper071 {
             None => self.mirroring,
         }
     }
+    fn save_state_into(&self, data: &mut Vec<u8>) {
+        data.push(self.prg_bank);
+        data.push(match self.mirror_override {
+            Some(true) => 2,
+            Some(false) => 1,
+            None => 0,
+        });
+    }
     fn save_state(&self) -> Vec<u8> {
-        vec![
-            self.prg_bank,
-            match self.mirror_override {
-                Some(true) => 2,
-                Some(false) => 1,
-                None => 0,
-            },
-        ]
+        let mut data = Vec::with_capacity(2);
+        self.save_state_into(&mut data);
+        data
     }
     fn load_state(&mut self, data: &[u8]) {
         if data.len() >= 2 {
@@ -1872,6 +2015,7 @@ impl Mapper for Mapper071 {
                 1 => Some(false),
                 _ => None,
             };
+            self.refresh_bank_offsets();
         }
     }
 }
@@ -1886,6 +2030,10 @@ pub struct Mapper069 {
     prg_ram: Vec<u8>,
     mirroring: crate::cartridge::Mirroring,
     prg_banks: usize,
+    chr_bank_count: usize,
+    prg_bank_6_offset: usize,
+    prg_offsets: [usize; 4],
+    chr_offsets: [usize; 8],
 
     command: u8,
     chr_banks: [u8; 8],
@@ -1907,16 +2055,22 @@ impl Mapper069 {
     pub fn new(prg_rom: Vec<u8>, chr_rom: Vec<u8>, mirroring: crate::cartridge::Mirroring) -> Self {
         let prg_banks = prg_rom.len() / 0x2000;
         let has_chr_ram = chr_rom.is_empty();
-        Mapper069 {
+        let chr_rom = if has_chr_ram {
+            vec![0; 0x2000]
+        } else {
+            chr_rom
+        };
+        let chr_bank_count = chr_rom.len() / 0x0400;
+        let mut mapper = Mapper069 {
             prg_rom,
-            chr_rom: if has_chr_ram {
-                vec![0; 0x2000]
-            } else {
-                chr_rom
-            },
+            chr_rom,
             prg_ram: vec![0; 0x2000],
             mirroring,
             prg_banks,
+            chr_bank_count,
+            prg_bank_6_offset: 0,
+            prg_offsets: [0; 4],
+            chr_offsets: [0; 8],
             command: 0,
             chr_banks: [0; 8],
             prg_bank_6: 0,
@@ -1930,6 +2084,31 @@ impl Mapper069 {
             irq_counter_enabled: false,
             irq_counter: 0,
             irq_pending_flag: false,
+        };
+        mapper.refresh_bank_offsets();
+        mapper
+    }
+
+    #[inline]
+    fn refresh_bank_offsets(&mut self) {
+        if self.prg_banks > 0 {
+            self.prg_bank_6_offset = (self.prg_bank_6 as usize % self.prg_banks) * 0x2000;
+            self.prg_offsets = [
+                (self.prg_bank_8 as usize % self.prg_banks) * 0x2000,
+                (self.prg_bank_a as usize % self.prg_banks) * 0x2000,
+                (self.prg_bank_c as usize % self.prg_banks) * 0x2000,
+                ((self.prg_banks - 1) % self.prg_banks) * 0x2000,
+            ];
+        } else {
+            self.prg_bank_6_offset = 0;
+            self.prg_offsets = [0; 4];
+        }
+        if self.chr_bank_count > 0 {
+            for (slot, dst) in self.chr_offsets.iter_mut().enumerate() {
+                *dst = (self.chr_banks[slot] as usize % self.chr_bank_count) * 0x0400;
+            }
+        } else {
+            self.chr_offsets = [0; 8];
         }
     }
 }
@@ -1942,8 +2121,7 @@ impl Mapper for Mapper069 {
                 if self.prg_ram_select {
                     self.prg_ram[(addr - 0x6000) as usize]
                 } else {
-                    let bank = (self.prg_bank_6 as usize) % self.prg_banks;
-                    let offset = bank * 0x2000 + (addr - 0x6000) as usize;
+                    let offset = self.prg_bank_6_offset + (addr - 0x6000) as usize;
                     if offset < self.prg_rom.len() {
                         self.prg_rom[offset]
                     } else {
@@ -1951,21 +2129,9 @@ impl Mapper for Mapper069 {
                     }
                 }
             }
-            0x8000..=0x9FFF => {
-                let bank = (self.prg_bank_8 as usize) % self.prg_banks;
-                self.prg_rom[bank * 0x2000 + (addr - 0x8000) as usize]
-            }
-            0xA000..=0xBFFF => {
-                let bank = (self.prg_bank_a as usize) % self.prg_banks;
-                self.prg_rom[bank * 0x2000 + (addr - 0xA000) as usize]
-            }
-            0xC000..=0xDFFF => {
-                let bank = (self.prg_bank_c as usize) % self.prg_banks;
-                self.prg_rom[bank * 0x2000 + (addr - 0xC000) as usize]
-            }
-            0xE000..=0xFFFF => {
-                let bank = (self.prg_banks - 1) % self.prg_banks;
-                self.prg_rom[bank * 0x2000 + (addr - 0xE000) as usize]
+            0x8000..=0xFFFF => {
+                let slot = ((addr - 0x8000) >> 13) as usize;
+                self.prg_rom[self.prg_offsets[slot] + (addr & 0x1FFF) as usize]
             }
             _ => 0,
         }
@@ -1981,15 +2147,28 @@ impl Mapper for Mapper069 {
             }
             0x8000..=0x9FFF => self.command = data & 0x0F,
             0xA000..=0xBFFF => match self.command {
-                0x00..=0x07 => self.chr_banks[self.command as usize] = data,
+                0x00..=0x07 => {
+                    self.chr_banks[self.command as usize] = data;
+                    self.refresh_bank_offsets();
+                }
                 0x08 => {
                     self.prg_ram_select = data & 0x40 != 0;
                     self.prg_ram_enabled = data & 0x80 != 0;
                     self.prg_bank_6 = data & 0x3F;
+                    self.refresh_bank_offsets();
                 }
-                0x09 => self.prg_bank_8 = data & 0x3F,
-                0x0A => self.prg_bank_a = data & 0x3F,
-                0x0B => self.prg_bank_c = data & 0x3F,
+                0x09 => {
+                    self.prg_bank_8 = data & 0x3F;
+                    self.refresh_bank_offsets();
+                }
+                0x0A => {
+                    self.prg_bank_a = data & 0x3F;
+                    self.refresh_bank_offsets();
+                }
+                0x0B => {
+                    self.prg_bank_c = data & 0x3F;
+                    self.refresh_bank_offsets();
+                }
                 0x0C => self.mirror_mode = data & 0x03,
                 0x0D => {
                     self.irq_enabled = data & 0x01 != 0;
@@ -2010,17 +2189,14 @@ impl Mapper for Mapper069 {
 
     #[inline]
     fn read_chr(&self, addr: u16) -> u8 {
-        let bank_idx = (addr / 0x0400) as usize;
+        if self.chr_bank_count == 0 {
+            return 0;
+        }
+        let bank_idx = (addr >> 10) as usize;
         if bank_idx >= 8 {
             return 0;
         }
-        let bank = self.chr_banks[bank_idx] as usize;
-        let chr_banks = self.chr_rom.len() / 0x0400;
-        if chr_banks == 0 {
-            return 0;
-        }
-        let bank = bank % chr_banks;
-        let offset = bank * 0x0400 + (addr & 0x03FF) as usize;
+        let offset = self.chr_offsets[bank_idx] + (addr & 0x03FF) as usize;
         if offset < self.chr_rom.len() {
             self.chr_rom[offset]
         } else {
@@ -2076,8 +2252,7 @@ impl Mapper for Mapper069 {
         self.prg_ram[..len].copy_from_slice(&data[..len]);
     }
 
-    fn save_state(&self) -> Vec<u8> {
-        let mut data = Vec::new();
+    fn save_state_into(&self, data: &mut Vec<u8>) {
         data.push(self.command);
         data.extend_from_slice(&self.chr_banks);
         data.push(self.prg_bank_6);
@@ -2091,6 +2266,10 @@ impl Mapper for Mapper069 {
         data.push(if self.irq_counter_enabled { 1 } else { 0 });
         data.extend_from_slice(&self.irq_counter.to_le_bytes());
         data.push(if self.irq_pending_flag { 1 } else { 0 });
+    }
+    fn save_state(&self) -> Vec<u8> {
+        let mut data = Vec::with_capacity(21);
+        self.save_state_into(&mut data);
         data
     }
     fn load_state(&mut self, data: &[u8]) {
@@ -2121,6 +2300,7 @@ impl Mapper for Mapper069 {
             self.irq_counter = u16::from_le_bytes([data[pos], data[pos + 1]]);
             pos += 2;
             self.irq_pending_flag = data[pos] != 0;
+            self.refresh_bank_offsets();
         }
     }
 }
@@ -2131,11 +2311,15 @@ pub struct Mapper010 {
     chr_rom: Vec<u8>,
     prg_ram: Vec<u8>,
     prg_banks: usize,
+    chr_bank_count: usize,
     prg_bank: u8,
     chr_bank_0_fd: u8,
     chr_bank_0_fe: u8,
     chr_bank_1_fd: u8,
     chr_bank_1_fe: u8,
+    prg_offsets: [usize; 2],
+    chr_offsets_0: [usize; 2],
+    chr_offsets_1: [usize; 2],
     latch_0: std::cell::Cell<bool>,
     latch_1: std::cell::Cell<bool>,
     mirror_mode: u8,
@@ -2148,19 +2332,45 @@ impl Mapper010 {
         _mirroring: crate::cartridge::Mirroring,
     ) -> Self {
         let prg_banks = prg_rom.len() / 0x4000;
-        Mapper010 {
+        let chr_bank_count = chr_rom.len() / 0x1000;
+        let mut mapper = Mapper010 {
             prg_rom,
             chr_rom,
             prg_ram: vec![0; 0x2000],
             prg_banks,
+            chr_bank_count,
             prg_bank: 0,
             chr_bank_0_fd: 0,
             chr_bank_0_fe: 0,
             chr_bank_1_fd: 0,
             chr_bank_1_fe: 0,
+            prg_offsets: [0; 2],
+            chr_offsets_0: [0; 2],
+            chr_offsets_1: [0; 2],
             latch_0: std::cell::Cell::new(true),
             latch_1: std::cell::Cell::new(true),
             mirror_mode: 0,
+        };
+        mapper.refresh_bank_offsets();
+        mapper
+    }
+
+    #[inline]
+    fn refresh_bank_offsets(&mut self) {
+        if self.prg_banks > 0 {
+            self.prg_offsets[0] = ((self.prg_bank as usize) % self.prg_banks) * 0x4000;
+            self.prg_offsets[1] = (self.prg_banks - 1) * 0x4000;
+        } else {
+            self.prg_offsets = [0; 2];
+        }
+        if self.chr_bank_count > 0 {
+            self.chr_offsets_0[0] = ((self.chr_bank_0_fd as usize) % self.chr_bank_count) * 0x1000;
+            self.chr_offsets_0[1] = ((self.chr_bank_0_fe as usize) % self.chr_bank_count) * 0x1000;
+            self.chr_offsets_1[0] = ((self.chr_bank_1_fd as usize) % self.chr_bank_count) * 0x1000;
+            self.chr_offsets_1[1] = ((self.chr_bank_1_fe as usize) % self.chr_bank_count) * 0x1000;
+        } else {
+            self.chr_offsets_0 = [0; 2];
+            self.chr_offsets_1 = [0; 2];
         }
     }
 }
@@ -2170,14 +2380,8 @@ impl Mapper for Mapper010 {
     fn read_prg(&self, addr: u16) -> u8 {
         match addr {
             0x6000..=0x7FFF => self.prg_ram[(addr - 0x6000) as usize],
-            0x8000..=0xBFFF => {
-                let bank = (self.prg_bank as usize) % self.prg_banks;
-                self.prg_rom[bank * 0x4000 + (addr - 0x8000) as usize]
-            }
-            0xC000..=0xFFFF => {
-                let bank = self.prg_banks - 1;
-                self.prg_rom[bank * 0x4000 + (addr - 0xC000) as usize]
-            }
+            0x8000..=0xBFFF => self.prg_rom[self.prg_offsets[0] + (addr - 0x8000) as usize],
+            0xC000..=0xFFFF => self.prg_rom[self.prg_offsets[1] + (addr - 0xC000) as usize],
             _ => 0,
         }
     }
@@ -2185,40 +2389,41 @@ impl Mapper for Mapper010 {
     fn write_prg(&mut self, addr: u16, data: u8) {
         match addr {
             0x6000..=0x7FFF => self.prg_ram[(addr - 0x6000) as usize] = data,
-            0xA000..=0xAFFF => self.prg_bank = data & 0x0F,
-            0xB000..=0xBFFF => self.chr_bank_0_fd = data & 0x1F,
-            0xC000..=0xCFFF => self.chr_bank_0_fe = data & 0x1F,
-            0xD000..=0xDFFF => self.chr_bank_1_fd = data & 0x1F,
-            0xE000..=0xEFFF => self.chr_bank_1_fe = data & 0x1F,
+            0xA000..=0xAFFF => {
+                self.prg_bank = data & 0x0F;
+                self.refresh_bank_offsets();
+            }
+            0xB000..=0xBFFF => {
+                self.chr_bank_0_fd = data & 0x1F;
+                self.refresh_bank_offsets();
+            }
+            0xC000..=0xCFFF => {
+                self.chr_bank_0_fe = data & 0x1F;
+                self.refresh_bank_offsets();
+            }
+            0xD000..=0xDFFF => {
+                self.chr_bank_1_fd = data & 0x1F;
+                self.refresh_bank_offsets();
+            }
+            0xE000..=0xEFFF => {
+                self.chr_bank_1_fe = data & 0x1F;
+                self.refresh_bank_offsets();
+            }
             0xF000..=0xFFFF => self.mirror_mode = data & 0x01,
             _ => {}
         }
     }
     #[inline]
     fn read_chr(&self, addr: u16) -> u8 {
-        let bank = match addr {
-            0x0000..=0x0FFF => {
-                if self.latch_0.get() {
-                    self.chr_bank_0_fe
-                } else {
-                    self.chr_bank_0_fd
-                }
-            }
-            0x1000..=0x1FFF => {
-                if self.latch_1.get() {
-                    self.chr_bank_1_fe
-                } else {
-                    self.chr_bank_1_fd
-                }
-            }
-            _ => 0,
-        } as usize;
-        let chr_banks = self.chr_rom.len() / 0x1000;
-        if chr_banks == 0 {
+        if self.chr_bank_count == 0 {
             return 0;
         }
-        let bank = bank % chr_banks;
-        let offset = bank * 0x1000 + (addr & 0x0FFF) as usize;
+        let base = match addr {
+            0x0000..=0x0FFF => self.chr_offsets_0[self.latch_0.get() as usize],
+            0x1000..=0x1FFF => self.chr_offsets_1[self.latch_1.get() as usize],
+            _ => 0,
+        };
+        let offset = base + (addr & 0x0FFF) as usize;
         let result = if offset < self.chr_rom.len() {
             self.chr_rom[offset]
         } else {
@@ -2253,17 +2458,20 @@ impl Mapper for Mapper010 {
         let len = data.len().min(self.prg_ram.len());
         self.prg_ram[..len].copy_from_slice(&data[..len]);
     }
+    fn save_state_into(&self, data: &mut Vec<u8>) {
+        data.push(self.prg_bank);
+        data.push(self.chr_bank_0_fd);
+        data.push(self.chr_bank_0_fe);
+        data.push(self.chr_bank_1_fd);
+        data.push(self.chr_bank_1_fe);
+        data.push(if self.latch_0.get() { 1 } else { 0 });
+        data.push(if self.latch_1.get() { 1 } else { 0 });
+        data.push(self.mirror_mode);
+    }
     fn save_state(&self) -> Vec<u8> {
-        vec![
-            self.prg_bank,
-            self.chr_bank_0_fd,
-            self.chr_bank_0_fe,
-            self.chr_bank_1_fd,
-            self.chr_bank_1_fe,
-            if self.latch_0.get() { 1 } else { 0 },
-            if self.latch_1.get() { 1 } else { 0 },
-            self.mirror_mode,
-        ]
+        let mut data = Vec::with_capacity(8);
+        self.save_state_into(&mut data);
+        data
     }
     fn load_state(&mut self, data: &[u8]) {
         if data.len() >= 8 {
@@ -2275,6 +2483,7 @@ impl Mapper for Mapper010 {
             self.latch_0.set(data[5] != 0);
             self.latch_1.set(data[6] != 0);
             self.mirror_mode = data[7];
+            self.refresh_bank_offsets();
         }
     }
 }
@@ -2282,6 +2491,10 @@ impl Mapper for Mapper010 {
 pub struct Mapper079 {
     prg_rom: Vec<u8>,
     chr_rom: Vec<u8>,
+    prg_banks: usize,
+    chr_banks: usize,
+    prg_offset: usize,
+    chr_offset: usize,
     prg_bank: u8,
     chr_bank: u8,
     mirroring: crate::cartridge::Mirroring,
@@ -2289,13 +2502,35 @@ pub struct Mapper079 {
 
 impl Mapper079 {
     pub fn new(prg_rom: Vec<u8>, chr_rom: Vec<u8>, mirroring: crate::cartridge::Mirroring) -> Self {
-        Mapper079 {
+        let prg_banks = prg_rom.len() / 0x8000;
+        let chr_banks = chr_rom.len() / 0x2000;
+        let mut mapper = Mapper079 {
             prg_rom,
             chr_rom,
+            prg_banks,
+            chr_banks,
+            prg_offset: 0,
+            chr_offset: 0,
             prg_bank: 0,
             chr_bank: 0,
             mirroring,
-        }
+        };
+        mapper.refresh_bank_offsets();
+        mapper
+    }
+
+    #[inline]
+    fn refresh_bank_offsets(&mut self) {
+        self.prg_offset = if self.prg_banks == 0 {
+            0
+        } else {
+            ((self.prg_bank as usize) % self.prg_banks) * 0x8000
+        };
+        self.chr_offset = if self.chr_banks == 0 {
+            0
+        } else {
+            ((self.chr_bank as usize) % self.chr_banks) * 0x2000
+        };
     }
 }
 
@@ -2303,12 +2538,10 @@ impl Mapper for Mapper079 {
     #[inline]
     fn read_prg(&self, addr: u16) -> u8 {
         if addr >= 0x8000 {
-            let prg_banks = self.prg_rom.len() / 0x8000;
-            if prg_banks == 0 {
+            if self.prg_banks == 0 {
                 return 0;
             }
-            let bank = (self.prg_bank as usize) % prg_banks;
-            let offset = bank * 0x8000 + (addr - 0x8000) as usize;
+            let offset = self.prg_offset + (addr - 0x8000) as usize;
             if offset < self.prg_rom.len() {
                 self.prg_rom[offset]
             } else {
@@ -2323,19 +2556,15 @@ impl Mapper for Mapper079 {
         if (0x4100..=0x5FFF).contains(&addr) {
             self.chr_bank = data & 0x07;
             self.prg_bank = (data >> 3) & 0x01;
+            self.refresh_bank_offsets();
         }
     }
     #[inline]
     fn read_chr(&self, addr: u16) -> u8 {
-        if self.chr_rom.is_empty() {
+        if self.chr_banks == 0 {
             return 0;
         }
-        let chr_banks = self.chr_rom.len() / 0x2000;
-        if chr_banks == 0 {
-            return 0;
-        }
-        let bank = (self.chr_bank as usize) % chr_banks;
-        let offset = bank * 0x2000 + (addr as usize & 0x1FFF);
+        let offset = self.chr_offset + (addr as usize & 0x1FFF);
         if offset < self.chr_rom.len() {
             self.chr_rom[offset]
         } else {
@@ -2348,13 +2577,20 @@ impl Mapper for Mapper079 {
     fn mirroring(&self) -> crate::cartridge::Mirroring {
         self.mirroring
     }
+    fn save_state_into(&self, data: &mut Vec<u8>) {
+        data.push(self.prg_bank);
+        data.push(self.chr_bank);
+    }
     fn save_state(&self) -> Vec<u8> {
-        vec![self.prg_bank, self.chr_bank]
+        let mut data = Vec::with_capacity(2);
+        self.save_state_into(&mut data);
+        data
     }
     fn load_state(&mut self, data: &[u8]) {
         if data.len() >= 2 {
             self.prg_bank = data[0];
             self.chr_bank = data[1];
+            self.refresh_bank_offsets();
         }
     }
 }
@@ -2366,23 +2602,61 @@ pub struct Mapper206 {
     bank_select: u8,
     registers: [u8; 8],
     prg_banks: usize,
+    chr_bank_count: usize,
+    prg_offsets: [usize; 4],
+    chr_offsets: [usize; 8],
 }
 
 impl Mapper206 {
     pub fn new(prg_rom: Vec<u8>, chr_rom: Vec<u8>, mirroring: crate::cartridge::Mirroring) -> Self {
         let prg_banks = prg_rom.len() / 0x2000;
         let has_chr_ram = chr_rom.is_empty();
-        Mapper206 {
+        let chr_rom = if has_chr_ram {
+            vec![0; 0x2000]
+        } else {
+            chr_rom
+        };
+        let chr_bank_count = chr_rom.len() / 0x0400;
+        let mut mapper = Mapper206 {
             prg_rom,
-            chr_rom: if has_chr_ram {
-                vec![0; 0x2000]
-            } else {
-                chr_rom
-            },
+            chr_rom,
             mirroring,
             bank_select: 0,
             registers: [0; 8],
             prg_banks,
+            chr_bank_count,
+            prg_offsets: [0; 4],
+            chr_offsets: [0; 8],
+        };
+        mapper.refresh_bank_offsets();
+        mapper
+    }
+
+    #[inline]
+    fn refresh_bank_offsets(&mut self) {
+        if self.prg_banks > 0 {
+            self.prg_offsets[0] = ((self.registers[6] as usize) % self.prg_banks) * 0x2000;
+            self.prg_offsets[1] = ((self.registers[7] as usize) % self.prg_banks) * 0x2000;
+            self.prg_offsets[2] = (self.prg_banks.saturating_sub(2) % self.prg_banks) * 0x2000;
+            self.prg_offsets[3] = self.prg_banks.saturating_sub(1) * 0x2000;
+        } else {
+            self.prg_offsets = [0; 4];
+        }
+        if self.chr_bank_count > 0 {
+            self.chr_offsets[0] =
+                (((self.registers[0] & 0xFE) as usize) % self.chr_bank_count) * 0x0400;
+            self.chr_offsets[1] =
+                (((self.registers[0] | 0x01) as usize) % self.chr_bank_count) * 0x0400;
+            self.chr_offsets[2] =
+                (((self.registers[1] & 0xFE) as usize) % self.chr_bank_count) * 0x0400;
+            self.chr_offsets[3] =
+                (((self.registers[1] | 0x01) as usize) % self.chr_bank_count) * 0x0400;
+            self.chr_offsets[4] = ((self.registers[2] as usize) % self.chr_bank_count) * 0x0400;
+            self.chr_offsets[5] = ((self.registers[3] as usize) % self.chr_bank_count) * 0x0400;
+            self.chr_offsets[6] = ((self.registers[4] as usize) % self.chr_bank_count) * 0x0400;
+            self.chr_offsets[7] = ((self.registers[5] as usize) % self.chr_bank_count) * 0x0400;
+        } else {
+            self.chr_offsets = [0; 8];
         }
     }
 }
@@ -2391,22 +2665,10 @@ impl Mapper for Mapper206 {
     #[inline]
     fn read_prg(&self, addr: u16) -> u8 {
         match addr {
-            0x8000..=0x9FFF => {
-                let bank = (self.registers[6] as usize) % self.prg_banks;
-                self.prg_rom[bank * 0x2000 + (addr - 0x8000) as usize]
-            }
-            0xA000..=0xBFFF => {
-                let bank = (self.registers[7] as usize) % self.prg_banks;
-                self.prg_rom[bank * 0x2000 + (addr - 0xA000) as usize]
-            }
-            0xC000..=0xDFFF => {
-                let bank = (self.prg_banks - 2) % self.prg_banks;
-                self.prg_rom[bank * 0x2000 + (addr - 0xC000) as usize]
-            }
-            0xE000..=0xFFFF => {
-                let bank = self.prg_banks - 1;
-                self.prg_rom[bank * 0x2000 + (addr - 0xE000) as usize]
-            }
+            0x8000..=0x9FFF => self.prg_rom[self.prg_offsets[0] + (addr - 0x8000) as usize],
+            0xA000..=0xBFFF => self.prg_rom[self.prg_offsets[1] + (addr - 0xA000) as usize],
+            0xC000..=0xDFFF => self.prg_rom[self.prg_offsets[2] + (addr - 0xC000) as usize],
+            0xE000..=0xFFFF => self.prg_rom[self.prg_offsets[3] + (addr - 0xE000) as usize],
             _ => 0,
         }
     }
@@ -2417,28 +2679,20 @@ impl Mapper for Mapper206 {
                 self.bank_select = data & 0x07;
             } else {
                 self.registers[self.bank_select as usize] = data & 0x3F;
+                self.refresh_bank_offsets();
             }
         }
     }
     #[inline]
     fn read_chr(&self, addr: u16) -> u8 {
-        let bank = match addr {
-            0x0000..=0x03FF => (self.registers[0] & 0xFE) as usize,
-            0x0400..=0x07FF => (self.registers[0] | 0x01) as usize,
-            0x0800..=0x0BFF => (self.registers[1] & 0xFE) as usize,
-            0x0C00..=0x0FFF => (self.registers[1] | 0x01) as usize,
-            0x1000..=0x13FF => self.registers[2] as usize,
-            0x1400..=0x17FF => self.registers[3] as usize,
-            0x1800..=0x1BFF => self.registers[4] as usize,
-            0x1C00..=0x1FFF => self.registers[5] as usize,
-            _ => 0,
-        };
-        let chr_banks = self.chr_rom.len() / 0x0400;
-        if chr_banks == 0 {
+        if self.chr_bank_count == 0 {
             return 0;
         }
-        let bank = bank % chr_banks;
-        let offset = bank * 0x0400 + (addr & 0x03FF) as usize;
+        let bank_idx = (addr >> 10) as usize;
+        if bank_idx >= 8 {
+            return 0;
+        }
+        let offset = self.chr_offsets[bank_idx] + (addr & 0x03FF) as usize;
         if offset < self.chr_rom.len() {
             self.chr_rom[offset]
         } else {
@@ -2455,15 +2709,20 @@ impl Mapper for Mapper206 {
     fn mirroring(&self) -> crate::cartridge::Mirroring {
         self.mirroring
     }
-    fn save_state(&self) -> Vec<u8> {
-        let mut data = vec![self.bank_select];
+    fn save_state_into(&self, data: &mut Vec<u8>) {
+        data.push(self.bank_select);
         data.extend_from_slice(&self.registers);
+    }
+    fn save_state(&self) -> Vec<u8> {
+        let mut data = Vec::with_capacity(9);
+        self.save_state_into(&mut data);
         data
     }
     fn load_state(&mut self, data: &[u8]) {
         if data.len() >= 9 {
             self.bank_select = data[0];
             self.registers.copy_from_slice(&data[1..9]);
+            self.refresh_bank_offsets();
         }
     }
 }
@@ -2477,13 +2736,14 @@ pub struct Mapper034 {
     prg_ram: Vec<u8>,
     mirroring: crate::cartridge::Mirroring,
     prg_banks: usize,
+    prg_offset: usize,
     bank_select: u8,
 }
 
 impl Mapper034 {
     pub fn new(prg_rom: Vec<u8>, chr_rom: Vec<u8>, mirroring: crate::cartridge::Mirroring) -> Self {
         let prg_banks = prg_rom.len() / 0x8000;
-        Mapper034 {
+        let mut mapper = Mapper034 {
             prg_rom,
             chr_ram: if chr_rom.is_empty() {
                 vec![0; 0x2000]
@@ -2493,8 +2753,16 @@ impl Mapper034 {
             prg_ram: vec![0; 0x2000],
             mirroring,
             prg_banks: prg_banks.max(1),
+            prg_offset: 0,
             bank_select: 0,
-        }
+        };
+        mapper.refresh_bank_offsets();
+        mapper
+    }
+
+    #[inline]
+    fn refresh_bank_offsets(&mut self) {
+        self.prg_offset = ((self.bank_select as usize) % self.prg_banks) * 0x8000;
     }
 }
 
@@ -2504,8 +2772,7 @@ impl Mapper for Mapper034 {
         match addr {
             0x6000..=0x7FFF => self.prg_ram[(addr - 0x6000) as usize],
             0x8000..=0xFFFF => {
-                let bank = (self.bank_select as usize) % self.prg_banks;
-                let offset = bank * 0x8000 + (addr - 0x8000) as usize;
+                let offset = self.prg_offset + (addr - 0x8000) as usize;
                 if offset < self.prg_rom.len() {
                     self.prg_rom[offset]
                 } else {
@@ -2521,6 +2788,7 @@ impl Mapper for Mapper034 {
             0x6000..=0x7FFF => self.prg_ram[(addr - 0x6000) as usize] = data,
             0x8000..=0xFFFF => {
                 self.bank_select = (data as usize % self.prg_banks) as u8;
+                self.refresh_bank_offsets();
             }
             _ => {}
         }
@@ -2547,12 +2815,18 @@ impl Mapper for Mapper034 {
         let len = data.len().min(self.prg_ram.len());
         self.prg_ram[..len].copy_from_slice(&data[..len]);
     }
+    fn save_state_into(&self, data: &mut Vec<u8>) {
+        data.push(self.bank_select);
+    }
     fn save_state(&self) -> Vec<u8> {
-        vec![self.bank_select]
+        let mut data = Vec::with_capacity(1);
+        self.save_state_into(&mut data);
+        data
     }
     fn load_state(&mut self, data: &[u8]) {
         if !data.is_empty() {
             self.bank_select = (data[0] as usize % self.prg_banks) as u8;
+            self.refresh_bank_offsets();
         }
     }
 }
@@ -2569,6 +2843,11 @@ pub struct MapperVRC6 {
     chr_rom: Vec<u8>,
     prg_ram: Vec<u8>,
     prg_banks: usize,
+    chr_bank_count: usize,
+    prg_offset_16k: usize,
+    prg_offset_8k: usize,
+    prg_offset_last: usize,
+    chr_offsets: [usize; 8],
 
     // PRG bank registers
     prg_bank_16k: u8, // $8000-$BFFF (16KB)
@@ -2625,17 +2904,24 @@ impl MapperVRC6 {
         mirroring: crate::cartridge::Mirroring,
         is_vrc6b: bool,
     ) -> Self {
-        let prg_banks = prg_rom.len() / 0x2000; // 8KB banks
+        let prg_banks = (prg_rom.len() / 0x2000).max(1); // 8KB banks
         let has_chr_ram = chr_rom.is_empty();
-        MapperVRC6 {
+        let chr_rom = if has_chr_ram {
+            vec![0; 0x2000]
+        } else {
+            chr_rom
+        };
+        let chr_bank_count = chr_rom.len() / 0x0400;
+        let mut mapper = MapperVRC6 {
             prg_rom,
-            chr_rom: if has_chr_ram {
-                vec![0; 0x2000]
-            } else {
-                chr_rom
-            },
+            chr_rom,
             prg_ram: vec![0; 0x2000],
-            prg_banks: prg_banks.max(1),
+            prg_banks,
+            chr_bank_count,
+            prg_offset_16k: 0,
+            prg_offset_8k: 0,
+            prg_offset_last: 0,
+            chr_offsets: [0; 8],
             prg_bank_16k: 0,
             prg_bank_8k: 0,
             chr_banks: [0; 8],
@@ -2671,6 +2957,22 @@ impl MapperVRC6 {
             saw_accum: 0,
             saw_step: 0,
             is_vrc6b,
+        };
+        mapper.refresh_bank_offsets();
+        mapper
+    }
+
+    #[inline]
+    fn refresh_bank_offsets(&mut self) {
+        self.prg_offset_16k = ((self.prg_bank_16k as usize * 2) % self.prg_banks) * 0x2000;
+        self.prg_offset_8k = ((self.prg_bank_8k as usize) % self.prg_banks) * 0x2000;
+        self.prg_offset_last = (self.prg_banks - 1) * 0x2000;
+        if self.chr_bank_count > 0 {
+            for (dst, &bank) in self.chr_offsets.iter_mut().zip(self.chr_banks.iter()) {
+                *dst = ((bank as usize) % self.chr_bank_count) * 0x0400;
+            }
+        } else {
+            self.chr_offsets = [0; 8];
         }
     }
 
@@ -2731,8 +3033,7 @@ impl Mapper for MapperVRC6 {
             0x6000..=0x7FFF => self.prg_ram[(addr - 0x6000) as usize],
             0x8000..=0xBFFF => {
                 // 16KB bank
-                let bank = (self.prg_bank_16k as usize * 2) % self.prg_banks;
-                let offset = bank * 0x2000 + (addr - 0x8000) as usize;
+                let offset = self.prg_offset_16k + (addr - 0x8000) as usize;
                 if offset < self.prg_rom.len() {
                     self.prg_rom[offset]
                 } else {
@@ -2740,8 +3041,7 @@ impl Mapper for MapperVRC6 {
                 }
             }
             0xC000..=0xDFFF => {
-                let bank = (self.prg_bank_8k as usize) % self.prg_banks;
-                let offset = bank * 0x2000 + (addr - 0xC000) as usize;
+                let offset = self.prg_offset_8k + (addr - 0xC000) as usize;
                 if offset < self.prg_rom.len() {
                     self.prg_rom[offset]
                 } else {
@@ -2749,8 +3049,7 @@ impl Mapper for MapperVRC6 {
                 }
             }
             0xE000..=0xFFFF => {
-                let bank = self.prg_banks - 1;
-                let offset = bank * 0x2000 + (addr - 0xE000) as usize;
+                let offset = self.prg_offset_last + (addr - 0xE000) as usize;
                 if offset < self.prg_rom.len() {
                     self.prg_rom[offset]
                 } else {
@@ -2768,7 +3067,10 @@ impl Mapper for MapperVRC6 {
             0x6000..=0x7FFF => self.prg_ram[(addr - 0x6000) as usize] = data,
 
             // $8000-$8003: PRG 16KB bank select
-            0x8000..=0x8003 => self.prg_bank_16k = data & 0x0F,
+            0x8000..=0x8003 => {
+                self.prg_bank_16k = data & 0x0F;
+                self.refresh_bank_offsets();
+            }
 
             // $9000-$9002: Pulse 1 audio
             0x9000 => {
@@ -2819,19 +3121,46 @@ impl Mapper for MapperVRC6 {
             }
 
             // $C000-$C003: PRG 8KB bank select
-            0xC000..=0xC003 => self.prg_bank_8k = data & 0x1F,
+            0xC000..=0xC003 => {
+                self.prg_bank_8k = data & 0x1F;
+                self.refresh_bank_offsets();
+            }
 
             // $D000-$D003: CHR banks 0-3
-            0xD000 => self.chr_banks[0] = data,
-            0xD001 => self.chr_banks[1] = data,
-            0xD002 => self.chr_banks[2] = data,
-            0xD003 => self.chr_banks[3] = data,
+            0xD000 => {
+                self.chr_banks[0] = data;
+                self.refresh_bank_offsets();
+            }
+            0xD001 => {
+                self.chr_banks[1] = data;
+                self.refresh_bank_offsets();
+            }
+            0xD002 => {
+                self.chr_banks[2] = data;
+                self.refresh_bank_offsets();
+            }
+            0xD003 => {
+                self.chr_banks[3] = data;
+                self.refresh_bank_offsets();
+            }
 
             // $E000-$E003: CHR banks 4-7
-            0xE000 => self.chr_banks[4] = data,
-            0xE001 => self.chr_banks[5] = data,
-            0xE002 => self.chr_banks[6] = data,
-            0xE003 => self.chr_banks[7] = data,
+            0xE000 => {
+                self.chr_banks[4] = data;
+                self.refresh_bank_offsets();
+            }
+            0xE001 => {
+                self.chr_banks[5] = data;
+                self.refresh_bank_offsets();
+            }
+            0xE002 => {
+                self.chr_banks[6] = data;
+                self.refresh_bank_offsets();
+            }
+            0xE003 => {
+                self.chr_banks[7] = data;
+                self.refresh_bank_offsets();
+            }
 
             // $F000: IRQ latch
             0xF000 => self.irq_latch = data,
@@ -2858,17 +3187,14 @@ impl Mapper for MapperVRC6 {
 
     #[inline]
     fn read_chr(&self, addr: u16) -> u8 {
-        let bank_idx = (addr / 0x0400) as usize;
+        if self.chr_bank_count == 0 {
+            return 0;
+        }
+        let bank_idx = (addr >> 10) as usize;
         if bank_idx >= 8 {
             return 0;
         }
-        let bank = self.chr_banks[bank_idx] as usize;
-        let chr_banks = self.chr_rom.len() / 0x0400;
-        if chr_banks == 0 {
-            return 0;
-        }
-        let bank = bank % chr_banks;
-        let offset = bank * 0x0400 + (addr & 0x03FF) as usize;
+        let offset = self.chr_offsets[bank_idx] + (addr & 0x03FF) as usize;
         if offset < self.chr_rom.len() {
             self.chr_rom[offset]
         } else {
@@ -2894,7 +3220,6 @@ impl Mapper for MapperVRC6 {
         }
     }
 
-    #[allow(clippy::manual_is_multiple_of)]
     fn clock_scanline(&mut self) {
         if !self.irq_enabled {
             return;
@@ -2917,7 +3242,7 @@ impl Mapper for MapperVRC6 {
             if self.pulse1_enabled && self.pulse1_period > 0 {
                 if self.pulse1_timer == 0 {
                     self.pulse1_timer = self.pulse1_period;
-                    self.pulse1_step = (self.pulse1_step + 1) % 16;
+                    self.pulse1_step = (self.pulse1_step + 1) & 15;
                 } else {
                     self.pulse1_timer -= 1;
                 }
@@ -2926,7 +3251,7 @@ impl Mapper for MapperVRC6 {
             if self.pulse2_enabled && self.pulse2_period > 0 {
                 if self.pulse2_timer == 0 {
                     self.pulse2_timer = self.pulse2_period;
-                    self.pulse2_step = (self.pulse2_step + 1) % 16;
+                    self.pulse2_step = (self.pulse2_step + 1) & 15;
                 } else {
                     self.pulse2_timer -= 1;
                 }
@@ -2939,7 +3264,7 @@ impl Mapper for MapperVRC6 {
                     if self.saw_step >= 14 {
                         self.saw_step = 0;
                         self.saw_accum = 0;
-                    } else if self.saw_step % 2 == 0 {
+                    } else if (self.saw_step & 1) == 0 {
                         self.saw_accum = self.saw_accum.wrapping_add(self.saw_accum_rate);
                     }
                 } else {
@@ -2987,8 +3312,7 @@ impl Mapper for MapperVRC6 {
         self.prg_ram[..len].copy_from_slice(&data[..len]);
     }
 
-    fn save_state(&self) -> Vec<u8> {
-        let mut s = Vec::new();
+    fn save_state_into(&self, s: &mut Vec<u8>) {
         s.push(self.prg_bank_16k);
         s.push(self.prg_bank_8k);
         s.extend_from_slice(&self.chr_banks);
@@ -3017,6 +3341,11 @@ impl Mapper for MapperVRC6 {
         s.push(if self.saw_enabled { 1 } else { 0 });
         s.push(self.saw_accum);
         s.push(self.saw_step);
+    }
+
+    fn save_state(&self) -> Vec<u8> {
+        let mut s = Vec::with_capacity(35);
+        self.save_state_into(&mut s);
         s
     }
 
@@ -3081,6 +3410,7 @@ impl Mapper for MapperVRC6 {
             p += 1;
             self.saw_step = data[p];
         }
+        self.refresh_bank_offsets();
     }
 }
 
@@ -3713,6 +4043,9 @@ pub struct Mapper019 {
     chr_rom: Vec<u8>,
     prg_ram: Vec<u8>,
     prg_banks_8k: usize,
+    chr_bank_count: usize,
+    prg_offsets: [usize; 4],
+    chr_offsets: [usize; 8],
 
     // CHR bank registers (8 × 1KB)
     chr_banks: [u8; 8],
@@ -3739,17 +4072,22 @@ pub struct Mapper019 {
 
 impl Mapper019 {
     pub fn new(prg_rom: Vec<u8>, chr_rom: Vec<u8>, mirroring: crate::cartridge::Mirroring) -> Self {
-        let prg_banks_8k = prg_rom.len() / 0x2000;
+        let prg_banks_8k = (prg_rom.len() / 0x2000).max(1);
         let has_chr_ram = chr_rom.is_empty();
-        Mapper019 {
+        let chr_rom = if has_chr_ram {
+            vec![0; 0x2000]
+        } else {
+            chr_rom
+        };
+        let chr_bank_count = chr_rom.len() / 0x0400;
+        let mut mapper = Mapper019 {
             prg_rom,
-            chr_rom: if has_chr_ram {
-                vec![0; 0x2000]
-            } else {
-                chr_rom
-            },
+            chr_rom,
             prg_ram: vec![0; 0x2000],
-            prg_banks_8k: prg_banks_8k.max(1),
+            prg_banks_8k,
+            chr_bank_count,
+            prg_offsets: [0; 4],
+            chr_offsets: [0; 8],
             chr_banks: [0; 8],
             prg_bank: [0, 0, 0, (prg_banks_8k - 1) as u8],
             mirror_mode: if mirroring == crate::cartridge::Mirroring::Vertical {
@@ -3764,6 +4102,22 @@ impl Mapper019 {
             sound_addr: Cell::new(0),
             sound_auto_inc: false,
             chr_ram: vec![0; 0x2000],
+        };
+        mapper.refresh_bank_offsets();
+        mapper
+    }
+
+    #[inline]
+    fn refresh_bank_offsets(&mut self) {
+        for (dst, &bank) in self.prg_offsets.iter_mut().zip(self.prg_bank.iter()) {
+            *dst = (((bank as usize) & 0x3F) % self.prg_banks_8k) * 0x2000;
+        }
+        if self.chr_bank_count > 0 {
+            for (dst, &bank) in self.chr_offsets.iter_mut().zip(self.chr_banks.iter()) {
+                *dst = ((bank as usize) % self.chr_bank_count) * 0x0400;
+            }
+        } else {
+            self.chr_offsets = [0; 8];
         }
     }
 }
@@ -3790,22 +4144,10 @@ impl Mapper for Mapper019 {
 
             0x6000..=0x7FFF => self.prg_ram[(addr - 0x6000) as usize],
 
-            0x8000..=0x9FFF => {
-                let bank = (self.prg_bank[0] as usize & 0x3F) % self.prg_banks_8k;
-                self.prg_rom[bank * 0x2000 + (addr - 0x8000) as usize]
-            }
-            0xA000..=0xBFFF => {
-                let bank = (self.prg_bank[1] as usize & 0x3F) % self.prg_banks_8k;
-                self.prg_rom[bank * 0x2000 + (addr - 0xA000) as usize]
-            }
-            0xC000..=0xDFFF => {
-                let bank = (self.prg_bank[2] as usize & 0x3F) % self.prg_banks_8k;
-                self.prg_rom[bank * 0x2000 + (addr - 0xC000) as usize]
-            }
-            0xE000..=0xFFFF => {
-                let bank = (self.prg_bank[3] as usize & 0x3F) % self.prg_banks_8k;
-                self.prg_rom[bank * 0x2000 + (addr - 0xE000) as usize]
-            }
+            0x8000..=0x9FFF => self.prg_rom[self.prg_offsets[0] + (addr - 0x8000) as usize],
+            0xA000..=0xBFFF => self.prg_rom[self.prg_offsets[1] + (addr - 0xA000) as usize],
+            0xC000..=0xDFFF => self.prg_rom[self.prg_offsets[2] + (addr - 0xC000) as usize],
+            0xE000..=0xFFFF => self.prg_rom[self.prg_offsets[3] + (addr - 0xE000) as usize],
             _ => 0,
         }
     }
@@ -3837,14 +4179,38 @@ impl Mapper for Mapper019 {
             0x6000..=0x7FFF => self.prg_ram[(addr - 0x6000) as usize] = data,
 
             // CHR bank registers ($8000-$BFFF)
-            0x8000..=0x87FF => self.chr_banks[0] = data,
-            0x8800..=0x8FFF => self.chr_banks[1] = data,
-            0x9000..=0x97FF => self.chr_banks[2] = data,
-            0x9800..=0x9FFF => self.chr_banks[3] = data,
-            0xA000..=0xA7FF => self.chr_banks[4] = data,
-            0xA800..=0xAFFF => self.chr_banks[5] = data,
-            0xB000..=0xB7FF => self.chr_banks[6] = data,
-            0xB800..=0xBFFF => self.chr_banks[7] = data,
+            0x8000..=0x87FF => {
+                self.chr_banks[0] = data;
+                self.refresh_bank_offsets();
+            }
+            0x8800..=0x8FFF => {
+                self.chr_banks[1] = data;
+                self.refresh_bank_offsets();
+            }
+            0x9000..=0x97FF => {
+                self.chr_banks[2] = data;
+                self.refresh_bank_offsets();
+            }
+            0x9800..=0x9FFF => {
+                self.chr_banks[3] = data;
+                self.refresh_bank_offsets();
+            }
+            0xA000..=0xA7FF => {
+                self.chr_banks[4] = data;
+                self.refresh_bank_offsets();
+            }
+            0xA800..=0xAFFF => {
+                self.chr_banks[5] = data;
+                self.refresh_bank_offsets();
+            }
+            0xB000..=0xB7FF => {
+                self.chr_banks[6] = data;
+                self.refresh_bank_offsets();
+            }
+            0xB800..=0xBFFF => {
+                self.chr_banks[7] = data;
+                self.refresh_bank_offsets();
+            }
 
             // Nametable mirroring ($C000-$DFFF) - simplified
             0xC000..=0xC7FF => {} // NT 0
@@ -3853,9 +4219,18 @@ impl Mapper for Mapper019 {
             0xD800..=0xDFFF => {} // NT 3
 
             // PRG bank registers ($E000-$FFFF)
-            0xE000..=0xE7FF => self.prg_bank[0] = data & 0x3F,
-            0xE800..=0xEFFF => self.prg_bank[1] = data & 0x3F,
-            0xF000..=0xF7FF => self.prg_bank[2] = data & 0x3F,
+            0xE000..=0xE7FF => {
+                self.prg_bank[0] = data & 0x3F;
+                self.refresh_bank_offsets();
+            }
+            0xE800..=0xEFFF => {
+                self.prg_bank[1] = data & 0x3F;
+                self.refresh_bank_offsets();
+            }
+            0xF000..=0xF7FF => {
+                self.prg_bank[2] = data & 0x3F;
+                self.refresh_bank_offsets();
+            }
 
             // $F800: Sound address port
             0xF800..=0xFFFF => {
@@ -3864,6 +4239,7 @@ impl Mapper for Mapper019 {
                 self.sound_auto_inc = data & 0x80 != 0;
                 // Last PRG bank is fixed to last
                 self.prg_bank[3] = (self.prg_banks_8k - 1) as u8;
+                self.refresh_bank_offsets();
             }
 
             _ => {}
@@ -3872,7 +4248,7 @@ impl Mapper for Mapper019 {
 
     #[inline]
     fn read_chr(&self, addr: u16) -> u8 {
-        let bank_idx = (addr / 0x0400) as usize;
+        let bank_idx = (addr >> 10) as usize;
         if bank_idx >= 8 {
             return 0;
         }
@@ -3880,17 +4256,15 @@ impl Mapper for Mapper019 {
 
         // If bank value >= 0xE0, use internal CHR RAM (nametable area)
         if bank_val >= 0xE0 {
-            let ram_offset = ((bank_val as usize - 0xE0) * 0x0400 + (addr & 0x03FF) as usize)
-                % self.chr_ram.len();
+            let ram_offset =
+                ((bank_val as usize - 0xE0) * 0x0400 + (addr & 0x03FF) as usize) & 0x1FFF;
             return self.chr_ram[ram_offset];
         }
 
-        let chr_banks_1k = self.chr_rom.len() / 0x0400;
-        if chr_banks_1k == 0 {
+        if self.chr_bank_count == 0 {
             return 0;
         }
-        let bank = (bank_val as usize) % chr_banks_1k;
-        let offset = bank * 0x0400 + (addr & 0x03FF) as usize;
+        let offset = self.chr_offsets[bank_idx] + (addr & 0x03FF) as usize;
         if offset < self.chr_rom.len() {
             self.chr_rom[offset]
         } else {
@@ -3900,15 +4274,15 @@ impl Mapper for Mapper019 {
 
     #[inline]
     fn write_chr(&mut self, addr: u16, data: u8) {
-        let bank_idx = (addr / 0x0400) as usize;
+        let bank_idx = (addr >> 10) as usize;
         if bank_idx >= 8 {
             return;
         }
         let bank_val = self.chr_banks[bank_idx];
 
         if bank_val >= 0xE0 {
-            let ram_offset = ((bank_val as usize - 0xE0) * 0x0400 + (addr & 0x03FF) as usize)
-                % self.chr_ram.len();
+            let ram_offset =
+                ((bank_val as usize - 0xE0) * 0x0400 + (addr & 0x03FF) as usize) & 0x1FFF;
             self.chr_ram[ram_offset] = data;
         } else if self.chr_rom.len() <= 0x2000 {
             self.chr_rom[addr as usize & 0x1FFF] = data;
@@ -3959,8 +4333,7 @@ impl Mapper for Mapper019 {
         self.prg_ram[..len].copy_from_slice(&data[..len]);
     }
 
-    fn save_state(&self) -> Vec<u8> {
-        let mut s = Vec::new();
+    fn save_state_into(&self, s: &mut Vec<u8>) {
         s.extend_from_slice(&self.chr_banks);
         s.extend_from_slice(&self.prg_bank);
         s.push(self.mirror_mode);
@@ -3970,6 +4343,11 @@ impl Mapper for Mapper019 {
         s.push(self.sound_addr.get());
         s.push(if self.sound_auto_inc { 1 } else { 0 });
         s.extend_from_slice(&self.sound_ram);
+    }
+
+    fn save_state(&self) -> Vec<u8> {
+        let mut s = Vec::with_capacity(147);
+        self.save_state_into(&mut s);
         s
     }
 
@@ -3997,6 +4375,7 @@ impl Mapper for Mapper019 {
         if data.len() >= p + 128 {
             self.sound_ram.copy_from_slice(&data[p..p + 128]);
         }
+        self.refresh_bank_offsets();
     }
 }
 
@@ -4012,6 +4391,9 @@ pub struct Mapper085 {
     chr_rom: Vec<u8>,
     prg_ram: Vec<u8>,
     prg_banks_8k: usize,
+    chr_bank_count: usize,
+    prg_offsets: [usize; 4],
+    chr_offsets: [usize; 8],
 
     // PRG banks
     prg_bank: [u8; 3],
@@ -4038,17 +4420,22 @@ pub struct Mapper085 {
 
 impl Mapper085 {
     pub fn new(prg_rom: Vec<u8>, chr_rom: Vec<u8>, mirroring: crate::cartridge::Mirroring) -> Self {
-        let prg_banks_8k = prg_rom.len() / 0x2000;
+        let prg_banks_8k = (prg_rom.len() / 0x2000).max(1);
         let has_chr_ram = chr_rom.is_empty();
-        Mapper085 {
+        let chr_rom = if has_chr_ram {
+            vec![0; 0x2000]
+        } else {
+            chr_rom
+        };
+        let chr_bank_count = chr_rom.len() / 0x0400;
+        let mut mapper = Mapper085 {
             prg_rom,
-            chr_rom: if has_chr_ram {
-                vec![0; 0x2000]
-            } else {
-                chr_rom
-            },
+            chr_rom,
             prg_ram: vec![0; 0x2000],
-            prg_banks_8k: prg_banks_8k.max(1),
+            prg_banks_8k,
+            chr_bank_count,
+            prg_offsets: [0; 4],
+            chr_offsets: [0; 8],
             prg_bank: [0; 3],
             chr_banks: [0; 8],
             mirror_mode: if mirroring == crate::cartridge::Mirroring::Vertical {
@@ -4063,6 +4450,23 @@ impl Mapper085 {
             irq_cycle_mode: false,
             irq_pending_flag: false,
             addr_mask: 0x0018, // Common VRC7 wiring: A3 and A4
+        };
+        mapper.refresh_bank_offsets();
+        mapper
+    }
+
+    #[inline]
+    fn refresh_bank_offsets(&mut self) {
+        self.prg_offsets[0] = ((self.prg_bank[0] as usize) % self.prg_banks_8k) * 0x2000;
+        self.prg_offsets[1] = ((self.prg_bank[1] as usize) % self.prg_banks_8k) * 0x2000;
+        self.prg_offsets[2] = ((self.prg_bank[2] as usize) % self.prg_banks_8k) * 0x2000;
+        self.prg_offsets[3] = (self.prg_banks_8k - 1) * 0x2000;
+        if self.chr_bank_count > 0 {
+            for (dst, &bank) in self.chr_offsets.iter_mut().zip(self.chr_banks.iter()) {
+                *dst = ((bank as usize) % self.chr_bank_count) * 0x0400;
+            }
+        } else {
+            self.chr_offsets = [0; 8];
         }
     }
 
@@ -4091,22 +4495,10 @@ impl Mapper for Mapper085 {
     fn read_prg(&self, addr: u16) -> u8 {
         match addr {
             0x6000..=0x7FFF => self.prg_ram[(addr - 0x6000) as usize],
-            0x8000..=0x9FFF => {
-                let bank = (self.prg_bank[0] as usize) % self.prg_banks_8k;
-                self.prg_rom[bank * 0x2000 + (addr - 0x8000) as usize]
-            }
-            0xA000..=0xBFFF => {
-                let bank = (self.prg_bank[1] as usize) % self.prg_banks_8k;
-                self.prg_rom[bank * 0x2000 + (addr - 0xA000) as usize]
-            }
-            0xC000..=0xDFFF => {
-                let bank = (self.prg_bank[2] as usize) % self.prg_banks_8k;
-                self.prg_rom[bank * 0x2000 + (addr - 0xC000) as usize]
-            }
-            0xE000..=0xFFFF => {
-                let bank = self.prg_banks_8k - 1;
-                self.prg_rom[bank * 0x2000 + (addr - 0xE000) as usize]
-            }
+            0x8000..=0x9FFF => self.prg_rom[self.prg_offsets[0] + (addr - 0x8000) as usize],
+            0xA000..=0xBFFF => self.prg_rom[self.prg_offsets[1] + (addr - 0xA000) as usize],
+            0xC000..=0xDFFF => self.prg_rom[self.prg_offsets[2] + (addr - 0xC000) as usize],
+            0xE000..=0xFFFF => self.prg_rom[self.prg_offsets[3] + (addr - 0xE000) as usize],
             _ => 0,
         }
     }
@@ -4118,25 +4510,58 @@ impl Mapper for Mapper085 {
             0x6000..=0x7FFF => self.prg_ram[(addr - 0x6000) as usize] = data,
 
             // $8000: PRG bank 0
-            0x8000 => self.prg_bank[0] = data & 0x3F,
+            0x8000 => {
+                self.prg_bank[0] = data & 0x3F;
+                self.refresh_bank_offsets();
+            }
             // $8008/$8010: PRG bank 1
-            0x8008 | 0x8010 => self.prg_bank[1] = data & 0x3F,
+            0x8008 | 0x8010 => {
+                self.prg_bank[1] = data & 0x3F;
+                self.refresh_bank_offsets();
+            }
             // $9000: PRG bank 2
-            0x9000 => self.prg_bank[2] = data & 0x3F,
+            0x9000 => {
+                self.prg_bank[2] = data & 0x3F;
+                self.refresh_bank_offsets();
+            }
             // $9008/$9010: Audio register select (FM - skip)
             0x9008 | 0x9010 => {}
             // $9018: Audio data (FM - skip)
             0x9018 => {}
 
             // CHR banks
-            0xA000 => self.chr_banks[0] = data,
-            0xA008 | 0xA010 => self.chr_banks[1] = data,
-            0xB000 => self.chr_banks[2] = data,
-            0xB008 | 0xB010 => self.chr_banks[3] = data,
-            0xC000 => self.chr_banks[4] = data,
-            0xC008 | 0xC010 => self.chr_banks[5] = data,
-            0xD000 => self.chr_banks[6] = data,
-            0xD008 | 0xD010 => self.chr_banks[7] = data,
+            0xA000 => {
+                self.chr_banks[0] = data;
+                self.refresh_bank_offsets();
+            }
+            0xA008 | 0xA010 => {
+                self.chr_banks[1] = data;
+                self.refresh_bank_offsets();
+            }
+            0xB000 => {
+                self.chr_banks[2] = data;
+                self.refresh_bank_offsets();
+            }
+            0xB008 | 0xB010 => {
+                self.chr_banks[3] = data;
+                self.refresh_bank_offsets();
+            }
+            0xC000 => {
+                self.chr_banks[4] = data;
+                self.refresh_bank_offsets();
+            }
+            0xC008 | 0xC010 => {
+                self.chr_banks[5] = data;
+                self.refresh_bank_offsets();
+            }
+            0xD000 => {
+                self.chr_banks[6] = data;
+                self.refresh_bank_offsets();
+            }
+            0xD008 | 0xD010 => {
+                self.chr_banks[7] = data;
+                self.refresh_bank_offsets();
+            }
 
             // $E000: Mirroring
             0xE000 => self.mirror_mode = data & 0x03,
@@ -4166,17 +4591,14 @@ impl Mapper for Mapper085 {
 
     #[inline]
     fn read_chr(&self, addr: u16) -> u8 {
-        let bank_idx = (addr / 0x0400) as usize;
+        if self.chr_bank_count == 0 {
+            return 0;
+        }
+        let bank_idx = (addr >> 10) as usize;
         if bank_idx >= 8 {
             return 0;
         }
-        let bank = self.chr_banks[bank_idx] as usize;
-        let chr_banks = self.chr_rom.len() / 0x0400;
-        if chr_banks == 0 {
-            return 0;
-        }
-        let bank = bank % chr_banks;
-        let offset = bank * 0x0400 + (addr & 0x03FF) as usize;
+        let offset = self.chr_offsets[bank_idx] + (addr & 0x03FF) as usize;
         if offset < self.chr_rom.len() {
             self.chr_rom[offset]
         } else {
@@ -4236,8 +4658,7 @@ impl Mapper for Mapper085 {
         self.prg_ram[..len].copy_from_slice(&data[..len]);
     }
 
-    fn save_state(&self) -> Vec<u8> {
-        let mut s = Vec::new();
+    fn save_state_into(&self, s: &mut Vec<u8>) {
         s.extend_from_slice(&self.prg_bank);
         s.extend_from_slice(&self.chr_banks);
         s.push(self.mirror_mode);
@@ -4247,6 +4668,11 @@ impl Mapper for Mapper085 {
         s.push(if self.irq_enabled { 1 } else { 0 });
         s.push(if self.irq_cycle_mode { 1 } else { 0 });
         s.push(if self.irq_pending_flag { 1 } else { 0 });
+    }
+
+    fn save_state(&self) -> Vec<u8> {
+        let mut s = Vec::with_capacity(19);
+        self.save_state_into(&mut s);
         s
     }
 
@@ -4272,5 +4698,6 @@ impl Mapper for Mapper085 {
         self.irq_cycle_mode = data[p] != 0;
         p += 1;
         self.irq_pending_flag = data[p] != 0;
+        self.refresh_bank_offsets();
     }
 }
