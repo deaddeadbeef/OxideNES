@@ -135,6 +135,7 @@ struct PulseChannel {
     length_halt: bool,
     timer: u16,
     timer_period: u16,
+    sweep_muted: bool,
     envelope: Envelope,
     sweep: Sweep,
 }
@@ -149,16 +150,28 @@ impl PulseChannel {
             length_halt: false,
             timer: 0,
             timer_period: 0,
+            sweep_muted: true,
             envelope: Envelope::new(),
             sweep: Sweep::new(is_pulse1),
         }
+    }
+
+    #[inline(always)]
+    fn refresh_sweep_mute(&mut self) {
+        self.sweep_muted = self.sweep.muting(self.timer_period);
+    }
+
+    #[inline]
+    fn clock_sweep(&mut self) {
+        self.sweep.clock(&mut self.timer_period);
+        self.refresh_sweep_mute();
     }
 
     #[inline]
     fn clock_timer(&mut self) {
         if self.timer == 0 {
             self.timer = self.timer_period;
-            self.duty_pos = (self.duty_pos + 1) % 8;
+            self.duty_pos = (self.duty_pos + 1) & 7;
         } else {
             self.timer -= 1;
         }
@@ -168,7 +181,7 @@ impl PulseChannel {
     fn output(&self) -> u8 {
         if !self.enabled
             || self.length_counter == 0
-            || self.sweep.muting(self.timer_period)
+            || self.sweep_muted
             || DUTY_TABLE[self.duty as usize][self.duty_pos as usize] == 0
         {
             0
@@ -192,9 +205,11 @@ impl PulseChannel {
                 self.sweep.negate = data & 0x08 != 0;
                 self.sweep.shift = data & 0x07;
                 self.sweep.reload = true;
+                self.refresh_sweep_mute();
             }
             2 => {
                 self.timer_period = (self.timer_period & 0xFF00) | data as u16;
+                self.refresh_sweep_mute();
             }
             3 => {
                 self.timer_period = (self.timer_period & 0x00FF) | ((data as u16 & 0x07) << 8);
@@ -203,6 +218,7 @@ impl PulseChannel {
                 }
                 self.duty_pos = 0;
                 self.envelope.start = true;
+                self.refresh_sweep_mute();
             }
             _ => {}
         }
@@ -241,7 +257,7 @@ impl TriangleChannel {
         if self.timer == 0 {
             self.timer = self.timer_period;
             if self.length_counter > 0 && self.linear_counter > 0 {
-                self.sequence_pos = (self.sequence_pos + 1) % 32;
+                self.sequence_pos = (self.sequence_pos + 1) & 31;
             }
         } else {
             self.timer -= 1;
@@ -760,8 +776,8 @@ impl Apu {
             self.noise.length_counter -= 1;
         }
         // Sweep units
-        self.pulse1.sweep.clock(&mut self.pulse1.timer_period);
-        self.pulse2.sweep.clock(&mut self.pulse2.timer_period);
+        self.pulse1.clock_sweep();
+        self.pulse2.clock_sweep();
     }
 
     #[inline]
@@ -886,6 +902,11 @@ impl Apu {
                 self.sample_buffer.push(s as f32 / 32768.0);
             }
         }
+    }
+
+    #[inline]
+    pub fn clear_samples(&mut self) {
+        self.sample_buffer.clear();
     }
 
     pub fn drain_samples(&mut self) -> Vec<f32> {
@@ -1207,6 +1228,8 @@ impl Apu {
         let mut c_bytes = [0u8; 8];
         c_bytes[..usize_bytes].copy_from_slice(&data[pos..pos + usize_bytes]);
         self.cycle = usize::from_le_bytes(c_bytes);
+        self.pulse1.refresh_sweep_mute();
+        self.pulse2.refresh_sweep_mute();
 
         true
     }

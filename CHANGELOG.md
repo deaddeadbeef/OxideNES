@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.3.81] - 2026-12-30
+
+### Changed
+- **Emulator Hot-Path & Per-Frame Deslop**: Precomputed the 8x64 NES emphasis+greyscale palette and replaced `Ppu::mirror_vram_addr` branching with a pure bitwise formula; gated expansion-audio polling in `Bus::tick_apu` on a cached `Cartridge::has_expansion_audio` flag; cached APU pulse sweep mute flags and replaced power-of-two modulos with bitmasks; replaced diagnostic discarded `drain_samples()` calls with zero-allocation `Apu::clear_samples()`.
+- **Cached Mapper Bank Offsets & Direct Save-State Encoding**: Cached PRG/CHR bank offsets across mappers (`Mapper002`, `Mapper003`, `Mapper007`, `Mapper009`, `Mapper010`, `Mapper011`, `Mapper019`, `Mapper024`/`026`, `Mapper034`, `Mapper066`, `Mapper069`, `Mapper071`, `Mapper079`, `Mapper085`, `Mapper206`), eliminated hot-path divisions/modulos, implemented direct `save_state_into`, and streamed `encode_save_state_bytes` into a single preallocated buffer.
+- **Compiled Achievement Conditions & Cached CRT Signal LUTs**: Precompiled achievement condition strings once on load with lazy delta-RAM tracking (`prev_ram` copied only when an unlocked delta achievement exists), and cached CRT signal gamma/phosphor/scanline LUTs in a 2-slot thread-local cache (gameplay and menu/pause) keyed by active parameters with bit-exact output.
+- **Zero-Allocation Menu Loop & Headless Hygiene**: Hoisted `save_state_dir()` outside the main loop, cached built-in cartridge save badges on `MenuState`, skipped redundant `RomShelf` vault counts on idle frames, replaced per-frame `selected_marquee_key` `String` formatting with a `u64` hash, reused `bus.apu.sample_buffer` and `bus.cpu_ram()` in headless runs, and removed unused `socket2` from `[dependencies]`.
+
 ## [0.3.80] - 2026-12-27
 
 ### Fixed

@@ -266,8 +266,9 @@ impl Bus {
 
     #[inline]
     pub fn tick_apu(&mut self) {
-        // Mix in mapper expansion audio (audio_output added by mapper.rs agent)
-        self.apu.external_audio = self.cartridge.mapper.audio_output();
+        if self.cartridge.has_expansion_audio {
+            self.apu.external_audio = self.cartridge.mapper.audio_output();
+        }
         self.apu.tick();
     }
 

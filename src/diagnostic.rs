@@ -5928,14 +5928,14 @@ pub fn run_diagnostic(config: DiagnosticConfig) -> Result<DiagnosticTelemetry, S
                 &bus.ppu.frame_data,
             );
             bus.apu.end_frame();
-            let samples = bus.apu.drain_samples();
-            audio_sample_count += samples.len();
-            for sample in samples {
+            audio_sample_count += bus.apu.sample_buffer.len();
+            for &sample in &bus.apu.sample_buffer {
                 let abs = sample.abs();
                 audio_peak_abs = audio_peak_abs.max(abs);
                 audio_sum_abs += f64::from(abs);
                 audio_sum_squares += f64::from(sample) * f64::from(sample);
             }
+            bus.apu.clear_samples();
             events.push(event_telemetry(EventTelemetryInput {
                 cycle: cycles,
                 frame: frames,
@@ -6084,14 +6084,14 @@ pub fn run_diagnostic(config: DiagnosticConfig) -> Result<DiagnosticTelemetry, S
                     &bus.ppu.frame_data,
                 );
                 bus.apu.end_frame();
-                let samples = bus.apu.drain_samples();
-                audio_sample_count += samples.len();
-                for sample in samples {
+                audio_sample_count += bus.apu.sample_buffer.len();
+                for &sample in &bus.apu.sample_buffer {
                     let abs = sample.abs();
                     audio_peak_abs = audio_peak_abs.max(abs);
                     audio_sum_abs += f64::from(abs);
                     audio_sum_squares += f64::from(sample) * f64::from(sample);
                 }
+                bus.apu.clear_samples();
                 events.push(event_telemetry(EventTelemetryInput {
                     cycle: cycles,
                     frame: frames,
@@ -17931,7 +17931,7 @@ fn try_run_input_mask_sweep_variant_case(
         if bus.ppu.frame_complete() {
             frames += 1;
             bus.apu.end_frame();
-            let _ = bus.apu.drain_samples();
+            bus.apu.clear_samples();
         }
 
         let status = read_ram_byte(&mut bus, STATUS_ADDR);
@@ -18020,7 +18020,7 @@ fn try_run_mapper1_mmc1_variant() -> Result<Mapper1Mmc1Observation, String> {
         if bus.ppu.frame_complete() {
             frames += 1;
             bus.apu.end_frame();
-            let _ = bus.apu.drain_samples();
+            bus.apu.clear_samples();
         }
 
         let status = read_ram_byte(&mut bus, STATUS_ADDR);
@@ -18125,7 +18125,7 @@ fn try_run_mapper1_mmc1_32k_prg_variant() -> Result<Mapper1Mmc1Prg32kObservation
         if bus.ppu.frame_complete() {
             frames += 1;
             bus.apu.end_frame();
-            let _ = bus.apu.drain_samples();
+            bus.apu.clear_samples();
         }
 
         let status = read_ram_byte(&mut bus, STATUS_ADDR);
@@ -18206,7 +18206,7 @@ fn try_run_mapper4_mmc3_variant() -> Result<Mapper4Mmc3Observation, String> {
         if bus.ppu.frame_complete() {
             frames += 1;
             bus.apu.end_frame();
-            let _ = bus.apu.drain_samples();
+            bus.apu.clear_samples();
         }
 
         let status = read_ram_byte(&mut bus, STATUS_ADDR);
@@ -18315,7 +18315,7 @@ fn try_run_mapper4_mmc3_edge_variant() -> Result<Mapper4Mmc3EdgeObservation, Str
         if bus.ppu.frame_complete() {
             frames += 1;
             bus.apu.end_frame();
-            let _ = bus.apu.drain_samples();
+            bus.apu.clear_samples();
         }
 
         let status = read_ram_byte(&mut bus, STATUS_ADDR);
@@ -18420,7 +18420,7 @@ fn try_run_mapper4_mmc3_a12_gate_variant() -> Result<Mapper4Mmc3A12GateObservati
         if bus.ppu.frame_complete() {
             frames += 1;
             bus.apu.end_frame();
-            let _ = bus.apu.drain_samples();
+            bus.apu.clear_samples();
         }
 
         let status = read_ram_byte(&mut bus, STATUS_ADDR);
@@ -18501,7 +18501,7 @@ fn try_run_mapper4_mmc3_sprite_a12_gate_variant(
         if bus.ppu.frame_complete() {
             frames += 1;
             bus.apu.end_frame();
-            let _ = bus.apu.drain_samples();
+            bus.apu.clear_samples();
         }
 
         let status = read_ram_byte(&mut bus, STATUS_ADDR);
@@ -18584,7 +18584,7 @@ fn try_run_mapper4_mmc3_prg_ram_variant() -> Result<Mapper4Mmc3PrgRamObservation
         if bus.ppu.frame_complete() {
             frames += 1;
             bus.apu.end_frame();
-            let _ = bus.apu.drain_samples();
+            bus.apu.clear_samples();
         }
 
         let status = read_ram_byte(&mut bus, STATUS_ADDR);
@@ -18704,7 +18704,7 @@ fn try_run_mapper7_axrom_variant() -> Result<Mapper7AxromObservation, String> {
         if bus.ppu.frame_complete() {
             frames += 1;
             bus.apu.end_frame();
-            let _ = bus.apu.drain_samples();
+            bus.apu.clear_samples();
         }
 
         let status = read_ram_byte(&mut bus, STATUS_ADDR);
@@ -18797,7 +18797,7 @@ fn try_run_mapper3_chr_bank_variant() -> Result<Mapper3ChrBankObservation, Strin
         if bus.ppu.frame_complete() {
             frames += 1;
             bus.apu.end_frame();
-            let _ = bus.apu.drain_samples();
+            bus.apu.clear_samples();
         }
 
         let status = read_ram_byte(&mut bus, STATUS_ADDR);
@@ -18881,7 +18881,7 @@ fn try_run_mapper3_rendered_chr_bank_variant() -> Result<Mapper3RenderedChrBankO
         if bus.ppu.frame_complete() {
             frames += 1;
             bus.apu.end_frame();
-            let _ = bus.apu.drain_samples();
+            bus.apu.clear_samples();
             match bus.cpu_read(MAPPER3_RENDERED_CHR_BANK_OBSERVED_STAGE_ADDR) {
                 1 if bank0_color.is_none() => {
                     bank0_color = Some(sample_frame_color(
@@ -18999,7 +18999,7 @@ fn try_run_ppu_scroll_wrap_variant() -> Result<PpuScrollNametableWrapObservation
                 ));
             }
             bus.apu.end_frame();
-            let _ = bus.apu.drain_samples();
+            bus.apu.clear_samples();
         }
 
         let status = read_ram_byte(&mut bus, STATUS_ADDR);
